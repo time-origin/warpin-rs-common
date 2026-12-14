@@ -92,6 +92,8 @@ pub struct ChatMessage {
     pub multimodal_parts: Option<Vec<Value>>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub tool_call_id: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub name: Option<String>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub tool_calls: Vec<ToolCall>,
 }
@@ -103,6 +105,7 @@ impl ChatMessage {
             content: Some(content.into()),
             multimodal_parts: None,
             tool_call_id: None,
+            name: None,
             tool_calls: Vec::new(),
         }
     }
@@ -113,6 +116,7 @@ impl ChatMessage {
             content: Some(content.into()),
             multimodal_parts: None,
             tool_call_id: None,
+            name: None,
             tool_calls: Vec::new(),
         }
     }
@@ -123,6 +127,7 @@ impl ChatMessage {
             content: text_summary,
             multimodal_parts: Some(parts),
             tool_call_id: None,
+            name: None,
             tool_calls: Vec::new(),
         }
     }
@@ -133,6 +138,7 @@ impl ChatMessage {
             content: Some(content.into()),
             multimodal_parts: None,
             tool_call_id: None,
+            name: None,
             tool_calls: Vec::new(),
         }
     }
@@ -143,6 +149,7 @@ impl ChatMessage {
             content,
             multimodal_parts: None,
             tool_call_id: None,
+            name: None,
             tool_calls,
         }
     }
@@ -153,8 +160,14 @@ impl ChatMessage {
             content: Some(content.into()),
             multimodal_parts: None,
             tool_call_id: Some(tool_call_id.into()),
+            name: None,
             tool_calls: Vec::new(),
         }
+    }
+
+    pub fn with_name(mut self, name: impl Into<String>) -> Self {
+        self.name = Some(name.into());
+        self
     }
 }
 
@@ -783,11 +796,6 @@ fn build_chat_request_body(
             "chat completion model must not be empty",
         ));
     }
-    if req.messages.is_empty() {
-        return Err(AiPlatformError::invalid_request(
-            "chat completion messages must not be empty",
-        ));
-    }
 
     let mut codec = WireToolCodec::from_definitions(&req.tools);
     let wire_messages: Vec<Value> = req
@@ -849,6 +857,14 @@ fn serialize_wire_message(msg: &ChatMessage, codec: &mut WireToolCodec) -> Value
             "tool_call_id".to_string(),
             Value::String(tool_call_id.clone()),
         );
+    }
+    if let Some(name) = &msg.name {
+        let wire_name = if msg.role == "tool" {
+            codec.encode(name)
+        } else {
+            name.clone()
+        };
+        obj.insert("name".to_string(), Value::String(wire_name));
     }
     if !msg.tool_calls.is_empty() {
         let wire_calls: Vec<Value> = msg
