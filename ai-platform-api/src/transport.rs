@@ -79,15 +79,24 @@ pub(crate) fn validate_base_url(raw: &str, allow_plaintext: bool) -> Result<Url,
 
 /// Builds a hardened `reqwest::Client` with redirects disabled and rustls TLS.
 pub(crate) fn build_reqwest_client(
+    target_url: &str,
     connect_timeout: Duration,
     request_timeout: Option<Duration>,
     tls: &TlsOptions,
 ) -> Result<reqwest::Client, AiPlatformError> {
     let mut builder = reqwest::Client::builder()
         .connect_timeout(connect_timeout.max(Duration::from_millis(200)))
+        .tcp_keepalive(Some(Duration::from_secs(30)))
         .redirect(reqwest::redirect::Policy::none());
+    if target_url.starts_with("http://127.0.0.1")
+        || target_url.starts_with("http://localhost")
+        || target_url.starts_with("https://127.0.0.1")
+        || target_url.starts_with("https://localhost")
+    {
+        builder = builder.no_proxy();
+    }
     if let Some(timeout) = request_timeout {
-        builder = builder.timeout(timeout.max(Duration::from_millis(500)));
+        builder = builder.timeout(timeout.max(Duration::from_millis(50)));
     }
     if let Some(pem) = &tls.ca_cert_pem {
         let cert = reqwest::Certificate::from_pem(pem).map_err(|err| {

@@ -174,7 +174,12 @@ async fn probe_http_get(
         }
     }
 
-    let client = build_reqwest_client(Duration::from_secs(10).min(timeout), Some(timeout), tls)?;
+    let client = build_reqwest_client(
+        url,
+        Duration::from_secs(10).min(timeout),
+        Some(timeout),
+        tls,
+    )?;
     let start = Instant::now();
     let send_fut = client.get(url).headers(headers).send();
     let result = tokio::select! {

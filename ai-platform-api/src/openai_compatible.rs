@@ -375,14 +375,14 @@ impl OpenAiCompatibleClient {
 
         // Do NOT set a global request timeout on the reqwest::Client because SSE streams
         // enforce a per-phase headers timeout and a per-chunk idle timeout separately.
-        let http = build_reqwest_client(config.connect_timeout, None, &config.tls)?;
+        let http = build_reqwest_client(&base_trimmed, config.connect_timeout, None, &config.tls)?;
         Ok(Self {
             base_url: base_trimmed,
             chat_url,
             models_url,
             headers,
-            request_timeout: config.request_timeout.max(Duration::from_secs(1)),
-            stream_idle_timeout: config.stream_idle_timeout.max(Duration::from_secs(1)),
+            request_timeout: config.request_timeout.max(Duration::from_millis(50)),
+            stream_idle_timeout: config.stream_idle_timeout.max(Duration::from_millis(50)),
             http,
         })
     }

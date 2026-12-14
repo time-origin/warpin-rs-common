@@ -110,13 +110,13 @@ pub(crate) async fn consume_openai_sse_stream(
                 return Err((AiPlatformError::cancelled("chat SSE stream cancelled"), false));
             }
             _ = tokio::time::sleep_until(idle_deadline) => {
-                let zero_output = accumulated_content.is_empty() && tool_calls_acc.is_empty();
+                // Never auto-retry once HTTP 200 text/event-stream headers were already accepted and stalled.
                 return Err((
                     AiPlatformError::provider_uncertain(format!(
                         "chat SSE stream idle timeout after {}ms without receiving data",
                         idle_timeout.as_millis()
                     )),
-                    zero_output,
+                    false,
                 ));
             }
             _ = async {
