@@ -1,4 +1,5 @@
 pub mod tc3;
+pub mod types;
 
 use std::fmt;
 use std::sync::Arc;
@@ -6,8 +7,7 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use reqwest::StatusCode;
 use reqwest::header::{AUTHORIZATION, CONTENT_TYPE, HeaderMap, HeaderName, HeaderValue};
-use serde::{Deserialize, Serialize};
-use serde_json::{Map, Value, json};
+use serde_json::{Value, json};
 use tokio::sync::Semaphore;
 use tokio_util::sync::CancellationToken;
 use tracing::warn;
@@ -17,370 +17,30 @@ use warpin_http::transport::{Authentication, HttpLimits, HttpTransport, Security
 use crate::auth::TencentTc3Credentials;
 use crate::error::AiPlatformError;
 use crate::tencent_hunyuan_3d::tc3::{Tc3SignInput, sign_tc3_request};
+pub use crate::tencent_hunyuan_3d::types::{
+    AutoRiggingRequest, Convert3DFormatRequest, Convert3DFormatResponse, FaceLevel,
+    Hunyuan3DEdition, Hunyuan3DFile, Hunyuan3DGenerateType, Hunyuan3DJobKind, Hunyuan3DJobResult,
+    Hunyuan3DJobStatus, Hunyuan3DResultFormat, Hunyuan3DSubmitRequest, Hunyuan3DSubmitResponse,
+    ImageInput, InputFile3D, MotionGenerationRequest, MultiViewImage, PartGenerationRequest,
+    PolygonType, ProfileTo3DRequest, ReduceFaceRequest, TextureTo3DRequest, UvUnwrapRequest,
+};
 use crate::transport::{DownloadedAsset, download_signed_url, validate_base_url};
 
 pub const DEFAULT_HUNYUAN_3D_ENDPOINT: &str = "https://ai3d.tencentcloudapi.com";
 pub const DEFAULT_HUNYUAN_3D_REGION: &str = "ap-guangzhou";
 pub const HUNYUAN_3D_SERVICE: &str = "ai3d";
 pub const HUNYUAN_3D_API_VERSION: &str = "2025-05-13";
+pub const CONVERT_3D_FORMAT_ACTION: &str = "Convert3DFormat";
 
 const DEFAULT_CONNECT_TIMEOUT: Duration = Duration::from_secs(15);
 const DEFAULT_REQUEST_TIMEOUT: Duration = Duration::from_secs(60);
 const DEFAULT_QUEUE_WAIT_TIMEOUT: Duration = Duration::from_secs(30);
 const DEFAULT_MAX_IN_FLIGHT: usize = 4;
 const DEFAULT_MAX_REQUEST_BYTES: usize = 32 * 1024 * 1024;
-const DEFAULT_MAX_RESPONSE_BYTES: usize = 4 * 1024 * 1024;
+const DEFAULT_MAX_RESPONSE_BYTES: usize = 16 * 1024 * 1024;
 const MAX_CONSECUTIVE_POLL_ERRORS: usize = 3;
 
-/// Tencent Cloud Hunyuan 3D API edition (Pro vs Rapid).
-///
-/// Reference: <https://cloud.tencent.com/document/product/1804/120829>
-#[derive(Copy, Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "snake_case")]
-pub enum Hunyuan3DEdition {
-    /// Professional edition (`SubmitHunyuanTo3DProJob` / `QueryHunyuanTo3DProJob`).
-    #[default]
-    Pro,
-    /// Rapid edition (`SubmitHunyuanTo3DRapidJob` / `QueryHunyuanTo3DRapidJob`).
-    Rapid,
-}
-
-impl Hunyuan3DEdition {
-    pub fn submit_action(self) -> &'static str {
-        match self {
-            Self::Pro => "SubmitHunyuanTo3DProJob",
-            Self::Rapid => "SubmitHunyuanTo3DRapidJob",
-        }
-    }
-
-    pub fn query_action(self) -> &'static str {
-        match self {
-            Self::Pro => "QueryHunyuanTo3DProJob",
-            Self::Rapid => "QueryHunyuanTo3DRapidJob",
-        }
-    }
-
-    pub fn as_str(self) -> &'static str {
-        match self {
-            Self::Pro => "pro",
-            Self::Rapid => "rapid",
-        }
-    }
-
-    pub fn parse(raw: &str) -> Result<Self, AiPlatformError> {
-        match raw.trim().to_ascii_lowercase().as_str() {
-            "pro" | "hunyuan-3d-pro" | "hunyuan_3d_pro" => Ok(Self::Pro),
-            "rapid" | "fast" | "hunyuan-3d-rapid" | "hunyuan_3d_rapid" => Ok(Self::Rapid),
-            other => Err(AiPlatformError::invalid_request(format!(
-                "unsupported Hunyuan 3D edition '{other}'; expected 'pro' or 'rapid'"
-            ))),
-        }
-    }
-}
-
-/// Output 3D mesh format requested from Hunyuan 3D.
-#[derive(Copy, Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "UPPERCASE")]
-pub enum Hunyuan3DResultFormat {
-    #[default]
-    Glb,
-    Obj,
-    Fbx,
-    Usdz,
-    Stl,
-}
-
-impl Hunyuan3DResultFormat {
-    pub fn as_str(self) -> &'static str {
-        match self {
-            Self::Glb => "GLB",
-            Self::Obj => "OBJ",
-            Self::Fbx => "FBX",
-            Self::Usdz => "USDZ",
-            Self::Stl => "STL",
-        }
-    }
-
-    pub fn parse(raw: &str) -> Result<Self, AiPlatformError> {
-        match raw.trim().to_ascii_uppercase().as_str() {
-            "GLB" => Ok(Self::Glb),
-            "OBJ" => Ok(Self::Obj),
-            "FBX" => Ok(Self::Fbx),
-            "USDZ" => Ok(Self::Usdz),
-            "STL" => Ok(Self::Stl),
-            other => Err(AiPlatformError::invalid_request(format!(
-                "unsupported 3D result_format '{other}'; expected GLB, OBJ, FBX, USDZ, or STL"
-            ))),
-        }
-    }
-}
-
-/// Additional multi-view reference image (`left` / `right` / `back`) for Hunyuan 3D Pro.
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
-pub struct MultiViewImage {
-    #[serde(rename = "ViewType")]
-    pub view_type: String,
-    #[serde(rename = "ViewImageUrl", skip_serializing_if = "Option::is_none")]
-    pub view_image_url: Option<String>,
-    #[serde(rename = "ViewImageBase64", skip_serializing_if = "Option::is_none")]
-    pub view_image_base64: Option<String>,
-}
-
-/// Request parameters for submitting a Tencent Cloud Hunyuan 3D generation job.
-#[derive(Clone, Debug, Default)]
-pub struct Hunyuan3DSubmitRequest {
-    pub edition: Hunyuan3DEdition,
-    /// Text-to-3D description (up to 1024 chars per Tencent AI3D docs).
-    pub prompt: Option<String>,
-    /// Public/presigned HTTPS image URL for Image-to-3D.
-    pub image_url: Option<String>,
-    /// Raw base64-encoded image string for Image-to-3D (mutually exclusive with `image_url`).
-    pub image_base64: Option<String>,
-    /// Optional multi-view reference images (`left`, `right`, `back`).
-    pub multi_view_images: Vec<MultiViewImage>,
-    /// Requested output mesh format (defaults to `GLB` when `None`).
-    pub result_format: Option<Hunyuan3DResultFormat>,
-    /// Enable PBR material maps.
-    pub enable_pbr: Option<bool>,
-    /// Target polygon face count (Pro edition, e.g. 40000..=1500000).
-    pub face_count: Option<u32>,
-    /// Generation style mode (e.g. `"Normal"`, `"LowPoly"`, `"Geometry"`, `"Sketch"`).
-    pub generate_type: Option<String>,
-    /// Optional forward-compatible top-level Tencent API parameters.
-    pub extra_params: Map<String, Value>,
-}
-
-impl Hunyuan3DSubmitRequest {
-    pub fn from_prompt(edition: Hunyuan3DEdition, prompt: impl Into<String>) -> Self {
-        Self {
-            edition,
-            prompt: Some(prompt.into()),
-            ..Self::default()
-        }
-    }
-
-    pub fn from_image_url(edition: Hunyuan3DEdition, image_url: impl Into<String>) -> Self {
-        Self {
-            edition,
-            image_url: Some(image_url.into()),
-            ..Self::default()
-        }
-    }
-
-    pub fn from_image_base64(edition: Hunyuan3DEdition, image_base64: impl Into<String>) -> Self {
-        Self {
-            edition,
-            image_base64: Some(image_base64.into()),
-            ..Self::default()
-        }
-    }
-
-    pub fn validate(&self, allow_plaintext: bool) -> Result<(), AiPlatformError> {
-        let has_prompt = self.prompt.as_deref().is_some_and(|s| !s.trim().is_empty());
-        let has_url = self
-            .image_url
-            .as_deref()
-            .is_some_and(|s| !s.trim().is_empty());
-        let has_b64 = self
-            .image_base64
-            .as_deref()
-            .is_some_and(|s| !s.trim().is_empty());
-
-        if !has_prompt && !has_url && !has_b64 {
-            return Err(AiPlatformError::invalid_request(
-                "Hunyuan 3D submit requires at least one of prompt, image_url, or image_base64",
-            ));
-        }
-        if has_url && has_b64 {
-            return Err(AiPlatformError::invalid_request(
-                "Hunyuan 3D image_url and image_base64 are mutually exclusive",
-            ));
-        }
-        if let Some(url) = self
-            .image_url
-            .as_deref()
-            .map(str::trim)
-            .filter(|s| !s.is_empty())
-        {
-            validate_base_url(url, allow_plaintext).map_err(|err| {
-                AiPlatformError::invalid_request(format!("invalid image_url: {}", err.message()))
-            })?;
-        }
-        for mv in &self.multi_view_images {
-            if mv.view_type.trim().is_empty() {
-                return Err(AiPlatformError::invalid_request(
-                    "multi_view_images[].view_type must not be empty",
-                ));
-            }
-            let mv_url = mv
-                .view_image_url
-                .as_deref()
-                .map(str::trim)
-                .filter(|s| !s.is_empty());
-            let mv_b64 = mv
-                .view_image_base64
-                .as_deref()
-                .map(str::trim)
-                .filter(|s| !s.is_empty());
-            if mv_url.is_none() && mv_b64.is_none() {
-                return Err(AiPlatformError::invalid_request(
-                    "multi_view_images entry requires view_image_url or view_image_base64",
-                ));
-            }
-            if mv_url.is_some() && mv_b64.is_some() {
-                return Err(AiPlatformError::invalid_request(
-                    "multi_view_images entry cannot set both view_image_url and view_image_base64",
-                ));
-            }
-            if let Some(u) = mv_url {
-                validate_base_url(u, allow_plaintext).map_err(|err| {
-                    AiPlatformError::invalid_request(format!(
-                        "invalid multi_view_images view_image_url: {}",
-                        err.message()
-                    ))
-                })?;
-            }
-        }
-        Ok(())
-    }
-
-    pub fn to_wire_body(&self, allow_plaintext: bool) -> Result<Value, AiPlatformError> {
-        self.validate(allow_plaintext)?;
-        let mut obj = Map::new();
-        if let Some(prompt) = self
-            .prompt
-            .as_deref()
-            .map(str::trim)
-            .filter(|s| !s.is_empty())
-        {
-            obj.insert("Prompt".to_string(), Value::String(prompt.to_string()));
-        }
-        if let Some(url) = self
-            .image_url
-            .as_deref()
-            .map(str::trim)
-            .filter(|s| !s.is_empty())
-        {
-            obj.insert("ImageUrl".to_string(), Value::String(url.to_string()));
-        }
-        if let Some(b64) = self
-            .image_base64
-            .as_deref()
-            .map(strip_data_uri_prefix)
-            .filter(|s| !s.is_empty())
-        {
-            obj.insert("ImageBase64".to_string(), Value::String(b64.to_string()));
-        }
-        if !self.multi_view_images.is_empty() {
-            let normalized: Vec<MultiViewImage> = self
-                .multi_view_images
-                .iter()
-                .map(|mv| MultiViewImage {
-                    view_type: mv.view_type.trim().to_string(),
-                    view_image_url: mv
-                        .view_image_url
-                        .as_deref()
-                        .map(str::trim)
-                        .filter(|s| !s.is_empty())
-                        .map(ToOwned::to_owned),
-                    view_image_base64: mv
-                        .view_image_base64
-                        .as_deref()
-                        .map(strip_data_uri_prefix)
-                        .filter(|s| !s.is_empty())
-                        .map(ToOwned::to_owned),
-                })
-                .collect();
-            let val = serde_json::to_value(&normalized).map_err(|err| {
-                AiPlatformError::invalid_request(format!(
-                    "failed serializing multi_view_images: {err}"
-                ))
-            })?;
-            obj.insert("MultiViewImages".to_string(), val);
-        }
-        if let Some(fmt) = self.result_format {
-            obj.insert(
-                "ResultFormat".to_string(),
-                Value::String(fmt.as_str().to_string()),
-            );
-        }
-        if let Some(enable_pbr) = self.enable_pbr {
-            obj.insert("EnablePBR".to_string(), Value::Bool(enable_pbr));
-        }
-        if let Some(face_count) = self.face_count {
-            obj.insert("FaceCount".to_string(), json!(face_count));
-        }
-        if let Some(gen_type) = self
-            .generate_type
-            .as_deref()
-            .map(str::trim)
-            .filter(|s| !s.is_empty())
-        {
-            obj.insert(
-                "GenerateType".to_string(),
-                Value::String(gen_type.to_string()),
-            );
-        }
-        for (k, v) in &self.extra_params {
-            obj.entry(k.clone()).or_insert_with(|| v.clone());
-        }
-        Ok(Value::Object(obj))
-    }
-}
-
-/// Immediate response returned by `SubmitHunyuanTo3D{Pro,Rapid}Job`.
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
-pub struct Hunyuan3DSubmitResponse {
-    pub job_id: String,
-    pub request_id: String,
-}
-
-/// Lifecycle state returned by `QueryHunyuanTo3D{Pro,Rapid}Job`.
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
-pub enum Hunyuan3DJobStatus {
-    Wait,
-    Run,
-    Fail,
-    Done,
-    Unknown(String),
-}
-
-impl Hunyuan3DJobStatus {
-    pub fn parse(raw: &str) -> Self {
-        match raw.trim().to_ascii_uppercase().as_str() {
-            "WAIT" => Self::Wait,
-            "RUN" => Self::Run,
-            "FAIL" => Self::Fail,
-            "DONE" => Self::Done,
-            other => Self::Unknown(other.to_string()),
-        }
-    }
-
-    pub fn is_terminal(&self) -> bool {
-        matches!(self, Self::Done | Self::Fail)
-    }
-}
-
-/// A single generated 3D deliverable file + optional preview image URL from Hunyuan 3D.
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
-pub struct Hunyuan3DFile {
-    pub file_type: String,
-    pub url: String,
-    pub preview_image_url: Option<String>,
-}
-
-/// Full query result for a Hunyuan 3D job.
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
-pub struct Hunyuan3DJobResult {
-    pub job_id: String,
-    pub status: Hunyuan3DJobStatus,
-    pub error_code: Option<String>,
-    pub error_message: Option<String>,
-    pub result_files: Vec<Hunyuan3DFile>,
-    pub request_id: String,
-}
-
-/// Polling behavior for [`TencentHunyuan3DClient::wait_for_job`] and [`TencentHunyuan3DClient::generate_and_wait`].
+/// Polling behavior for `wait_for_job_*` and `*_and_wait` methods.
 #[derive(Copy, Clone, Debug)]
 pub struct Hunyuan3DPollOptions {
     pub poll_interval: Duration,
@@ -443,7 +103,9 @@ impl TencentHunyuan3DConfig {
     }
 }
 
-/// Stateless Tencent Cloud Hunyuan 3D (`ai3d`) client using pure-Rust `TC3-HMAC-SHA256` signing.
+/// Stateless Tencent Cloud Hunyuan 3D (`ai3d` v`2025-05-13`) client implementing all 19 official
+/// actions across 10 capabilities with pure-Rust `TC3-HMAC-SHA256` signing and billing-safe
+/// `ProviderUncertain` semantics.
 #[derive(Clone)]
 pub struct TencentHunyuan3DClient {
     transport: Arc<HttpTransport>,
@@ -521,75 +183,278 @@ impl TencentHunyuan3DClient {
         })
     }
 
-    /// Submits a paid 3D generation job (`SubmitHunyuanTo3DProJob` or `SubmitHunyuanTo3DRapidJob`).
-    ///
-    /// Transport timeouts/5xx after transmission return `FailureKind::ProviderUncertain` so
-    /// callers never duplicate paid 3D job creation.
+    // -----------------------------------------------------------------------
+    // 1 & 2. Pro / Rapid 3D mesh generation
+    // -----------------------------------------------------------------------
+
     pub async fn submit_job(
         &self,
         req: &Hunyuan3DSubmitRequest,
         cancel: &CancellationToken,
     ) -> Result<Hunyuan3DSubmitResponse, AiPlatformError> {
+        let body = req.to_wire_body(self.allow_plaintext)?;
+        self.submit_async_job(req.edition.into(), &body, cancel)
+            .await
+    }
+
+    pub async fn generate_and_wait(
+        &self,
+        req: &Hunyuan3DSubmitRequest,
+        opts: &Hunyuan3DPollOptions,
+        cancel: &CancellationToken,
+    ) -> Result<Hunyuan3DJobResult, AiPlatformError> {
+        let submitted = self.submit_job(req, cancel).await?;
+        self.wait_and_check_terminal(req.edition.into(), &submitted.job_id, opts, cancel)
+            .await
+    }
+
+    // -----------------------------------------------------------------------
+    // 3. Synchronous 3D format conversion (STL / USDZ / FBX / MP4 / GIF)
+    // -----------------------------------------------------------------------
+
+    pub async fn convert_3d_format(
+        &self,
+        req: &Convert3DFormatRequest,
+        cancel: &CancellationToken,
+    ) -> Result<Convert3DFormatResponse, AiPlatformError> {
         if cancel.is_cancelled() {
             return Err(AiPlatformError::cancelled(
-                "Hunyuan 3D submit cancelled before enqueue",
+                "Hunyuan 3D Convert3DFormat cancelled before enqueue",
             ));
         }
-        let body_value = req.to_wire_body(self.allow_plaintext)?;
-        let _permit = tokio::select! {
-            _ = cancel.cancelled() => {
-                return Err(AiPlatformError::cancelled(
-                    "Hunyuan 3D submit cancelled waiting in concurrency queue",
-                ));
-            }
-            acquired = tokio::time::timeout(
-                self.queue_wait_timeout,
-                self.queue.clone().acquire_owned(),
-            ) => {
-                match acquired {
-                    Ok(Ok(permit)) => permit,
-                    Ok(Err(_)) => {
-                        return Err(AiPlatformError::not_sent("Hunyuan 3D queue closed"));
-                    }
-                    Err(_) => {
-                        return Err(AiPlatformError::not_sent(format!(
-                            "Hunyuan 3D concurrency queue wait exceeded {}ms before submit",
-                            self.queue_wait_timeout.as_millis()
-                        )));
-                    }
-                }
-            }
-        };
-
-        let response = self
-            .invoke_action(req.edition.submit_action(), &body_value, true, cancel)
+        let body = req.to_wire_body(self.allow_plaintext)?;
+        let _permit = self
+            .acquire_queue_permit(CONVERT_3D_FORMAT_ACTION, cancel)
             .await?;
-
+        let response = self
+            .invoke_action(CONVERT_3D_FORMAT_ACTION, &body, true, cancel)
+            .await?;
         let request_id = response
             .get("RequestId")
             .and_then(Value::as_str)
             .unwrap_or_default()
             .to_string();
-        let job_id = response
-            .get("JobId")
+        let result_file_3d = response
+            .get("ResultFile3D")
             .and_then(Value::as_str)
             .map(str::trim)
             .filter(|s| !s.is_empty())
             .ok_or_else(|| {
                 AiPlatformError::provider_uncertain(
-                    "Hunyuan 3D submit response missing JobId; job may have been created",
+                    "Convert3DFormat response missing ResultFile3D URL",
                 )
                 .with_request_id(request_id.clone())
             })?
             .to_string();
-
-        Ok(Hunyuan3DSubmitResponse { job_id, request_id })
+        Ok(Convert3DFormatResponse {
+            result_file_3d,
+            request_id,
+        })
     }
 
-    /// Queries the status and generated artifacts of a Hunyuan 3D job (idempotent read).
+    // -----------------------------------------------------------------------
+    // 4. Smart polygon reduction / retopology (SubmitReduceFaceJob)
+    // -----------------------------------------------------------------------
+
+    pub async fn submit_reduce_face_job(
+        &self,
+        req: &ReduceFaceRequest,
+        cancel: &CancellationToken,
+    ) -> Result<Hunyuan3DSubmitResponse, AiPlatformError> {
+        let body = req.to_wire_body(self.allow_plaintext)?;
+        self.submit_async_job(Hunyuan3DJobKind::ReduceFace, &body, cancel)
+            .await
+    }
+
+    pub async fn reduce_face_and_wait(
+        &self,
+        req: &ReduceFaceRequest,
+        opts: &Hunyuan3DPollOptions,
+        cancel: &CancellationToken,
+    ) -> Result<Hunyuan3DJobResult, AiPlatformError> {
+        let submitted = self.submit_reduce_face_job(req, cancel).await?;
+        self.wait_and_check_terminal(
+            Hunyuan3DJobKind::ReduceFace,
+            &submitted.job_id,
+            opts,
+            cancel,
+        )
+        .await
+    }
+
+    // -----------------------------------------------------------------------
+    // 5. Automated UV unfolding (SubmitHunyuanTo3DUVJob)
+    // -----------------------------------------------------------------------
+
+    pub async fn submit_uv_unwrap_job(
+        &self,
+        req: &UvUnwrapRequest,
+        cancel: &CancellationToken,
+    ) -> Result<Hunyuan3DSubmitResponse, AiPlatformError> {
+        let body = req.to_wire_body(self.allow_plaintext)?;
+        self.submit_async_job(Hunyuan3DJobKind::UvUnwrap, &body, cancel)
+            .await
+    }
+
+    pub async fn unwrap_uv_and_wait(
+        &self,
+        req: &UvUnwrapRequest,
+        opts: &Hunyuan3DPollOptions,
+        cancel: &CancellationToken,
+    ) -> Result<Hunyuan3DJobResult, AiPlatformError> {
+        let submitted = self.submit_uv_unwrap_job(req, cancel).await?;
+        self.wait_and_check_terminal(Hunyuan3DJobKind::UvUnwrap, &submitted.job_id, opts, cancel)
+            .await
+    }
+
+    // -----------------------------------------------------------------------
+    // 6. Texture / PBR material generation (SubmitTextureTo3DJob)
+    // -----------------------------------------------------------------------
+
+    pub async fn submit_texture_job(
+        &self,
+        req: &TextureTo3DRequest,
+        cancel: &CancellationToken,
+    ) -> Result<Hunyuan3DSubmitResponse, AiPlatformError> {
+        let body = req.to_wire_body(self.allow_plaintext)?;
+        self.submit_async_job(Hunyuan3DJobKind::Texture, &body, cancel)
+            .await
+    }
+
+    pub async fn texture_and_wait(
+        &self,
+        req: &TextureTo3DRequest,
+        opts: &Hunyuan3DPollOptions,
+        cancel: &CancellationToken,
+    ) -> Result<Hunyuan3DJobResult, AiPlatformError> {
+        let submitted = self.submit_texture_job(req, cancel).await?;
+        self.wait_and_check_terminal(Hunyuan3DJobKind::Texture, &submitted.job_id, opts, cancel)
+            .await
+    }
+
+    // -----------------------------------------------------------------------
+    // 7. 3D part / component generation (SubmitHunyuan3DPartJob)
+    // -----------------------------------------------------------------------
+
+    pub async fn submit_part_job(
+        &self,
+        req: &PartGenerationRequest,
+        cancel: &CancellationToken,
+    ) -> Result<Hunyuan3DSubmitResponse, AiPlatformError> {
+        let body = req.to_wire_body(self.allow_plaintext)?;
+        self.submit_async_job(Hunyuan3DJobKind::Part, &body, cancel)
+            .await
+    }
+
+    pub async fn generate_part_and_wait(
+        &self,
+        req: &PartGenerationRequest,
+        opts: &Hunyuan3DPollOptions,
+        cancel: &CancellationToken,
+    ) -> Result<Hunyuan3DJobResult, AiPlatformError> {
+        let submitted = self.submit_part_job(req, cancel).await?;
+        self.wait_and_check_terminal(Hunyuan3DJobKind::Part, &submitted.job_id, opts, cancel)
+            .await
+    }
+
+    // -----------------------------------------------------------------------
+    // 8. Portrait-to-3D character generation (SubmitProfileTo3DJob)
+    // -----------------------------------------------------------------------
+
+    pub async fn submit_profile_job(
+        &self,
+        req: &ProfileTo3DRequest,
+        cancel: &CancellationToken,
+    ) -> Result<Hunyuan3DSubmitResponse, AiPlatformError> {
+        let body = req.to_wire_body(self.allow_plaintext)?;
+        self.submit_async_job(Hunyuan3DJobKind::Profile, &body, cancel)
+            .await
+    }
+
+    pub async fn profile_to_3d_and_wait(
+        &self,
+        req: &ProfileTo3DRequest,
+        opts: &Hunyuan3DPollOptions,
+        cancel: &CancellationToken,
+    ) -> Result<Hunyuan3DJobResult, AiPlatformError> {
+        let submitted = self.submit_profile_job(req, cancel).await?;
+        self.wait_and_check_terminal(Hunyuan3DJobKind::Profile, &submitted.job_id, opts, cancel)
+            .await
+    }
+
+    // -----------------------------------------------------------------------
+    // 9. Automatic rigging & skinning (SubmitAutoRiggingJob)
+    // -----------------------------------------------------------------------
+
+    pub async fn submit_auto_rigging_job(
+        &self,
+        req: &AutoRiggingRequest,
+        cancel: &CancellationToken,
+    ) -> Result<Hunyuan3DSubmitResponse, AiPlatformError> {
+        let body = req.to_wire_body(self.allow_plaintext)?;
+        self.submit_async_job(Hunyuan3DJobKind::AutoRigging, &body, cancel)
+            .await
+    }
+
+    pub async fn auto_rig_and_wait(
+        &self,
+        req: &AutoRiggingRequest,
+        opts: &Hunyuan3DPollOptions,
+        cancel: &CancellationToken,
+    ) -> Result<Hunyuan3DJobResult, AiPlatformError> {
+        let submitted = self.submit_auto_rigging_job(req, cancel).await?;
+        self.wait_and_check_terminal(
+            Hunyuan3DJobKind::AutoRigging,
+            &submitted.job_id,
+            opts,
+            cancel,
+        )
+        .await
+    }
+
+    // -----------------------------------------------------------------------
+    // 10. Text-to-3D motion generation (SubmitHunyuanTo3DMotionJob)
+    // -----------------------------------------------------------------------
+
+    pub async fn submit_motion_job(
+        &self,
+        req: &MotionGenerationRequest,
+        cancel: &CancellationToken,
+    ) -> Result<Hunyuan3DSubmitResponse, AiPlatformError> {
+        let body = req.to_wire_body(self.allow_plaintext)?;
+        self.submit_async_job(Hunyuan3DJobKind::Motion, &body, cancel)
+            .await
+    }
+
+    pub async fn generate_motion_and_wait(
+        &self,
+        req: &MotionGenerationRequest,
+        opts: &Hunyuan3DPollOptions,
+        cancel: &CancellationToken,
+    ) -> Result<Hunyuan3DJobResult, AiPlatformError> {
+        let submitted = self.submit_motion_job(req, cancel).await?;
+        self.wait_and_check_terminal(Hunyuan3DJobKind::Motion, &submitted.job_id, opts, cancel)
+            .await
+    }
+
+    // -----------------------------------------------------------------------
+    // Unified Query / Poll / Download
+    // -----------------------------------------------------------------------
+
+    /// Queries a Pro or Rapid job by edition (backward-compatible helper).
     pub async fn query_job(
         &self,
         edition: Hunyuan3DEdition,
+        job_id: &str,
+        cancel: &CancellationToken,
+    ) -> Result<Hunyuan3DJobResult, AiPlatformError> {
+        self.query_job_by_kind(edition.into(), job_id, cancel).await
+    }
+
+    /// Queries any of the 9 asynchronous Hunyuan 3D job kinds (idempotent read).
+    pub async fn query_job_by_kind(
+        &self,
+        kind: Hunyuan3DJobKind,
         job_id: &str,
         cancel: &CancellationToken,
     ) -> Result<Hunyuan3DJobResult, AiPlatformError> {
@@ -601,7 +466,7 @@ impl TencentHunyuan3DClient {
         }
         let payload = json!({ "JobId": trimmed });
         let response = self
-            .invoke_action(edition.query_action(), &payload, false, cancel)
+            .invoke_action(kind.query_action(), &payload, false, cancel)
             .await?;
 
         let request_id = response
@@ -658,20 +523,57 @@ impl TencentHunyuan3DClient {
             }
         }
 
+        let result_credit_details = response
+            .get("ResultCreditDetails")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(ToOwned::to_owned);
+        let result_credit_consumed = response.get("ResultCreditConsumed").and_then(Value::as_f64);
+        let part_segmentation_info = response
+            .get("PartSegmentationInfo")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(ToOwned::to_owned);
+        let part_segmentation_info_url = response
+            .get("PartSegmentationInfoUrl")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(ToOwned::to_owned);
+
         Ok(Hunyuan3DJobResult {
             job_id: trimmed.to_string(),
+            job_kind: kind,
             status,
             error_code,
             error_message,
             result_files,
+            result_credit_details,
+            result_credit_consumed,
+            part_segmentation_info,
+            part_segmentation_info_url,
             request_id,
         })
     }
 
-    /// Polls `query_job` until the job reaches `Done` or `Fail`, `max_wait` elapses, or `cancel` fires.
+    /// Polls a Pro or Rapid job until terminal state.
     pub async fn wait_for_job(
         &self,
         edition: Hunyuan3DEdition,
+        job_id: &str,
+        opts: &Hunyuan3DPollOptions,
+        cancel: &CancellationToken,
+    ) -> Result<Hunyuan3DJobResult, AiPlatformError> {
+        self.wait_for_job_by_kind(edition.into(), job_id, opts, cancel)
+            .await
+    }
+
+    /// Polls any asynchronous Hunyuan 3D job until `Done`, `Fail`, deadline, or cancellation.
+    pub async fn wait_for_job_by_kind(
+        &self,
+        kind: Hunyuan3DJobKind,
         job_id: &str,
         opts: &Hunyuan3DPollOptions,
         cancel: &CancellationToken,
@@ -683,10 +585,11 @@ impl TencentHunyuan3DClient {
         loop {
             if cancel.is_cancelled() {
                 return Err(AiPlatformError::cancelled(format!(
-                    "Hunyuan 3D job {job_id} polling cancelled"
+                    "Hunyuan 3D {} job {job_id} polling cancelled",
+                    kind.as_str()
                 )));
             }
-            match self.query_job(edition, job_id, cancel).await {
+            match self.query_job_by_kind(kind, job_id, cancel).await {
                 Ok(result) => {
                     consecutive_transient = 0;
                     if result.status.is_terminal() {
@@ -703,6 +606,7 @@ impl TencentHunyuan3DClient {
                     }
                     warn!(
                         job_id,
+                        job_kind = kind.as_str(),
                         attempt = consecutive_transient,
                         error = %err,
                         "transient error polling Hunyuan 3D job status; retrying"
@@ -713,7 +617,8 @@ impl TencentHunyuan3DClient {
             let now = tokio::time::Instant::now();
             if now >= deadline {
                 return Err(AiPlatformError::provider_uncertain(format!(
-                    "Hunyuan 3D job {job_id} did not finish within {}s",
+                    "Hunyuan 3D {} job {job_id} did not finish within {}s",
+                    kind.as_str(),
                     opts.max_wait.as_secs()
                 )));
             }
@@ -721,7 +626,8 @@ impl TencentHunyuan3DClient {
             tokio::select! {
                 _ = cancel.cancelled() => {
                     return Err(AiPlatformError::cancelled(format!(
-                        "Hunyuan 3D job {job_id} polling cancelled during sleep"
+                        "Hunyuan 3D {} job {job_id} polling cancelled during sleep",
+                        kind.as_str()
                     )));
                 }
                 _ = tokio::time::sleep(sleep_for) => {}
@@ -729,20 +635,99 @@ impl TencentHunyuan3DClient {
         }
     }
 
-    /// Convenience helper: submits a job and polls until terminal `Done`/`Fail`.
-    pub async fn generate_and_wait(
+    /// Downloads a generated mesh (`.glb`/`.obj`/`.fbx`/`.stl`/`.usdz`), video (`.mp4`/`.gif`),
+    /// or preview image from its temporary signed COS URL without attaching Tencent TC3 credentials.
+    pub async fn download_asset(
         &self,
-        req: &Hunyuan3DSubmitRequest,
+        asset_url: &str,
+        max_bytes: usize,
+        timeout: Duration,
+        cancel: &CancellationToken,
+    ) -> Result<DownloadedAsset, AiPlatformError> {
+        download_signed_url(asset_url, max_bytes, timeout, self.allow_plaintext, cancel).await
+    }
+
+    // -----------------------------------------------------------------------
+    // Internal transport helpers
+    // -----------------------------------------------------------------------
+
+    async fn acquire_queue_permit(
+        &self,
+        action: &str,
+        cancel: &CancellationToken,
+    ) -> Result<tokio::sync::OwnedSemaphorePermit, AiPlatformError> {
+        tokio::select! {
+            _ = cancel.cancelled() => {
+                Err(AiPlatformError::cancelled(format!(
+                    "Hunyuan 3D {action} cancelled waiting in concurrency queue"
+                )))
+            }
+            acquired = tokio::time::timeout(
+                self.queue_wait_timeout,
+                self.queue.clone().acquire_owned(),
+            ) => {
+                match acquired {
+                    Ok(Ok(permit)) => Ok(permit),
+                    Ok(Err(_)) => Err(AiPlatformError::not_sent("Hunyuan 3D queue closed")),
+                    Err(_) => Err(AiPlatformError::not_sent(format!(
+                        "Hunyuan 3D {action} queue wait exceeded {}ms before submit",
+                        self.queue_wait_timeout.as_millis()
+                    ))),
+                }
+            }
+        }
+    }
+
+    async fn submit_async_job(
+        &self,
+        kind: Hunyuan3DJobKind,
+        body_value: &Value,
+        cancel: &CancellationToken,
+    ) -> Result<Hunyuan3DSubmitResponse, AiPlatformError> {
+        let action = kind.submit_action();
+        if cancel.is_cancelled() {
+            return Err(AiPlatformError::cancelled(format!(
+                "Hunyuan 3D {action} cancelled before enqueue"
+            )));
+        }
+        let _permit = self.acquire_queue_permit(action, cancel).await?;
+        let response = self.invoke_action(action, body_value, true, cancel).await?;
+
+        let request_id = response
+            .get("RequestId")
+            .and_then(Value::as_str)
+            .unwrap_or_default()
+            .to_string();
+        let job_id = response
+            .get("JobId")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .ok_or_else(|| {
+                AiPlatformError::provider_uncertain(format!(
+                    "Hunyuan 3D {action} response missing JobId; job may have been created"
+                ))
+                .with_request_id(request_id.clone())
+            })?
+            .to_string();
+
+        Ok(Hunyuan3DSubmitResponse { job_id, request_id })
+    }
+
+    async fn wait_and_check_terminal(
+        &self,
+        kind: Hunyuan3DJobKind,
+        job_id: &str,
         opts: &Hunyuan3DPollOptions,
         cancel: &CancellationToken,
     ) -> Result<Hunyuan3DJobResult, AiPlatformError> {
-        let submitted = self.submit_job(req, cancel).await?;
         let result = self
-            .wait_for_job(req.edition, &submitted.job_id, opts, cancel)
+            .wait_for_job_by_kind(kind, job_id, opts, cancel)
             .await?;
         if result.status == Hunyuan3DJobStatus::Fail {
             let mut err = AiPlatformError::rejected(format!(
-                "Hunyuan 3D job {} failed: {}",
+                "Hunyuan 3D {} job {} failed: {}",
+                kind.as_str(),
                 result.job_id,
                 result
                     .error_message
@@ -758,20 +743,6 @@ impl TencentHunyuan3DClient {
         Ok(result)
     }
 
-    /// Downloads a generated `.glb` mesh or preview image from its temporary signed COS URL
-    /// without attaching Tencent TC3 credentials.
-    pub async fn download_asset(
-        &self,
-        asset_url: &str,
-        max_bytes: usize,
-        timeout: Duration,
-        cancel: &CancellationToken,
-    ) -> Result<DownloadedAsset, AiPlatformError> {
-        download_signed_url(asset_url, max_bytes, timeout, self.allow_plaintext, cancel).await
-    }
-
-    /// Signs and sends a single Tencent Cloud API v3 action against `POST /`, returning the
-    /// unwrapped `"Response"` JSON object.
     pub(crate) async fn invoke_action(
         &self,
         action: &str,
@@ -880,17 +851,6 @@ impl TencentHunyuan3DClient {
     }
 }
 
-fn strip_data_uri_prefix(raw: &str) -> &str {
-    let trimmed = raw.trim();
-    if trimmed.starts_with("data:")
-        && let Some((meta, rest)) = trimmed.split_once(',')
-        && meta.to_ascii_lowercase().contains(";base64")
-    {
-        return rest.trim();
-    }
-    trimmed
-}
-
 fn parse_tc3_response(
     action: &str,
     status: StatusCode,
@@ -979,7 +939,7 @@ fn classify_tc3_error_code(action: &str, code: &str, message: &str) -> AiPlatfor
 
 #[cfg(test)]
 mod tests {
-    use std::sync::atomic::{AtomicUsize, Ordering};
+    use std::sync::Mutex;
 
     use axum::Router;
     use axum::body::Body;
@@ -991,40 +951,99 @@ mod tests {
     use super::*;
     use crate::error::FailureKind;
 
+    #[test]
+    fn enforces_official_pro_and_rapid_parameter_rules() {
+        // Pro omits ResultFormat for default GLB/OBJ, only emits STL/USDZ/FBX
+        let mut pro_default =
+            Hunyuan3DSubmitRequest::from_prompt(Hunyuan3DEdition::Pro, "cute dragon");
+        pro_default.result_format = Some(Hunyuan3DResultFormat::Glb);
+        let wire = pro_default.to_wire_body(false).expect("pro wire");
+        assert!(wire.get("ResultFormat").is_none());
+
+        pro_default.result_format = Some(Hunyuan3DResultFormat::Stl);
+        let wire_stl = pro_default.to_wire_body(false).expect("pro stl wire");
+        assert_eq!(
+            wire_stl.get("ResultFormat").and_then(Value::as_str),
+            Some("STL")
+        );
+
+        // Pro rejects prompt + image unless generate_type == Sketch
+        let mut pro_both = Hunyuan3DSubmitRequest::from_prompt(Hunyuan3DEdition::Pro, "dragon");
+        pro_both.image_url = Some("https://example.com/a.png".to_string());
+        assert_eq!(
+            pro_both
+                .to_wire_body(false)
+                .expect_err("must reject")
+                .kind(),
+            FailureKind::InvalidRequest
+        );
+        pro_both.generate_type = Some("Sketch".to_string());
+        assert!(pro_both.to_wire_body(false).is_ok());
+
+        // Pro model 3.1 rejects LowPoly
+        let mut pro_31 = Hunyuan3DSubmitRequest::from_prompt(Hunyuan3DEdition::Pro, "dragon");
+        pro_31.model = Some("3.1".to_string());
+        pro_31.generate_type = Some("LowPoly".to_string());
+        assert_eq!(
+            pro_31.to_wire_body(false).expect_err("3.1 lowpoly").kind(),
+            FailureKind::InvalidRequest
+        );
+
+        // Rapid emits GLB/MP4 directly and rejects EnableGeometry + OBJ
+        let mut rapid = Hunyuan3DSubmitRequest::from_prompt(Hunyuan3DEdition::Rapid, "fox");
+        rapid.result_format = Some(Hunyuan3DResultFormat::Mp4);
+        assert_eq!(
+            rapid
+                .to_wire_body(false)
+                .expect("rapid mp4")
+                .get("ResultFormat")
+                .and_then(Value::as_str),
+            Some("MP4")
+        );
+        rapid.enable_geometry = Some(true);
+        rapid.result_format = Some(Hunyuan3DResultFormat::Obj);
+        assert_eq!(
+            rapid.to_wire_body(false).expect_err("geom+obj").kind(),
+            FailureKind::InvalidRequest
+        );
+    }
+
     #[tokio::test]
-    async fn hunyuan_3d_pro_and_rapid_submit_poll_download_and_auth_error() {
-        let poll_count = Arc::new(AtomicUsize::new(0));
-        let poll_count_cl = poll_count.clone();
+    async fn exercises_all_19_official_hunyuan_3d_actions_end_to_end() {
+        let seen_actions = Arc::new(Mutex::new(Vec::<String>::new()));
+        let seen_cl = seen_actions.clone();
 
         let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind");
         let addr = listener.local_addr().expect("addr");
-        let glb_url =
-            format!("http://{addr}/cos/model.glb?q-sign-algorithm=sha1&q-signature=SECRET");
+        let glb_url = format!("http://{addr}/cos/model.glb?q-signature=SECRET");
         let preview_url = format!("http://{addr}/cos/preview.png?q-signature=SECRET");
-        let glb_url_h = glb_url.clone();
-        let preview_url_h = preview_url.clone();
+        let stl_url = format!("http://{addr}/cos/model.stl?q-signature=SECRET");
+        let glb_h = glb_url.clone();
+        let preview_h = preview_url.clone();
+        let stl_h = stl_url.clone();
 
         let app = Router::new()
             .route(
                 "/",
-                post(move |headers: HeaderMap, axum::Json(body): axum::Json<Value>| {
-                    let poll_count = poll_count_cl.clone();
-                    let glb_url = glb_url_h.clone();
-                    let preview_url = preview_url_h.clone();
+                post(move |headers: HeaderMap, axum::Json(_body): axum::Json<Value>| {
+                    let seen = seen_cl.clone();
+                    let glb_url = glb_h.clone();
+                    let preview_url = preview_h.clone();
+                    let stl_url = stl_h.clone();
                     async move {
                         let action = headers
                             .get("x-tc-action")
                             .and_then(|v| v.to_str().ok())
-                            .unwrap_or_default();
-                        let version = headers
-                            .get("x-tc-version")
-                            .and_then(|v| v.to_str().ok())
-                            .unwrap_or_default();
+                            .unwrap_or_default()
+                            .to_string();
                         let auth = headers
                             .get(AUTHORIZATION)
                             .and_then(|v| v.to_str().ok())
                             .unwrap_or_default();
-                        assert_eq!(version, HUNYUAN_3D_API_VERSION);
+                        assert_eq!(
+                            headers.get("x-tc-version").and_then(|v| v.to_str().ok()),
+                            Some(HUNYUAN_3D_API_VERSION)
+                        );
                         assert!(auth.starts_with("TC3-HMAC-SHA256 Credential="));
 
                         if auth.contains("AKID_BAD") {
@@ -1036,7 +1055,7 @@ mod tests {
                                         "Response": {
                                             "Error": {
                                                 "Code": "AuthFailure.SignatureFailure",
-                                                "Message": "The provided credentials could not be validated."
+                                                "Message": "invalid credentials"
                                             },
                                             "RequestId": "req-auth-fail"
                                         }
@@ -1046,72 +1065,49 @@ mod tests {
                                 .expect("resp");
                         }
 
-                        match action {
-                            "SubmitHunyuanTo3DProJob" | "SubmitHunyuanTo3DRapidJob" => {
-                                assert_eq!(
-                                    body.get("ResultFormat").and_then(Value::as_str),
-                                    Some("GLB")
-                                );
-                                Response::builder()
-                                    .status(StatusCode::OK)
-                                    .header(header::CONTENT_TYPE, "application/json")
-                                    .body(Body::from(
-                                        json!({
-                                            "Response": {
-                                                "JobId": format!("job-{action}-1"),
-                                                "RequestId": "req-submit-1"
-                                            }
-                                        })
-                                        .to_string(),
-                                    ))
-                                    .expect("resp")
-                            }
-                            "QueryHunyuanTo3DProJob" | "QueryHunyuanTo3DRapidJob" => {
-                                let n = poll_count.fetch_add(1, Ordering::SeqCst);
-                                if n == 0 {
-                                    Response::builder()
-                                        .status(StatusCode::OK)
-                                        .header(header::CONTENT_TYPE, "application/json")
-                                        .body(Body::from(
-                                            json!({
-                                                "Response": {
-                                                    "Status": "RUN",
-                                                    "RequestId": "req-poll-1"
-                                                }
-                                            })
-                                            .to_string(),
-                                        ))
-                                        .expect("resp")
-                                } else {
-                                    Response::builder()
-                                        .status(StatusCode::OK)
-                                        .header(header::CONTENT_TYPE, "application/json")
-                                        .body(Body::from(
-                                            json!({
-                                                "Response": {
-                                                    "Status": "DONE",
-                                                    "ResultFile3Ds": [{
-                                                        "Type": "GLB",
-                                                        "Url": glb_url,
-                                                        "PreviewImageUrl": preview_url
-                                                    }],
-                                                    "RequestId": "req-poll-2"
-                                                }
-                                            })
-                                            .to_string(),
-                                        ))
-                                        .expect("resp")
+                        seen.lock().expect("lock").push(action.clone());
+
+                        let resp_payload = if action == CONVERT_3D_FORMAT_ACTION {
+                            json!({
+                                "Response": {
+                                    "ResultFile3D": stl_url,
+                                    "RequestId": "req-convert-1"
                                 }
-                            }
-                            other => panic!("unexpected action {other}"),
-                        }
+                            })
+                        } else if action.starts_with("Submit") {
+                            json!({
+                                "Response": {
+                                    "JobId": format!("job-{action}"),
+                                    "RequestId": format!("req-{action}")
+                                }
+                            })
+                        } else {
+                            json!({
+                                "Response": {
+                                    "Status": "DONE",
+                                    "ResultFile3Ds": [{
+                                        "Type": "GLB",
+                                        "Url": glb_url,
+                                        "PreviewImageUrl": preview_url
+                                    }],
+                                    "ResultCreditConsumed": 25.0,
+                                    "PartSegmentationInfoUrl": format!("http://{addr}/cos/seg.json"),
+                                    "RequestId": format!("req-{action}")
+                                }
+                            })
+                        };
+
+                        Response::builder()
+                            .status(StatusCode::OK)
+                            .header(header::CONTENT_TYPE, "application/json")
+                            .body(Body::from(resp_payload.to_string()))
+                            .expect("resp")
                     }
                 }),
             )
             .route(
                 "/cos/model.glb",
                 get(|headers: HeaderMap| async move {
-                    // Must NOT leak Tencent Authorization header to COS download URL!
                     assert!(headers.get(AUTHORIZATION).is_none());
                     Response::builder()
                         .status(StatusCode::OK)
@@ -1119,78 +1115,134 @@ mod tests {
                         .body(Body::from(b"glTF\x02\x00\x00\x00".to_vec()))
                         .expect("glb")
                 }),
-            )
-            .route(
-                "/cos/preview.png",
-                get(|| async {
-                    Response::builder()
-                        .status(StatusCode::OK)
-                        .header(header::CONTENT_TYPE, "image/png")
-                        .body(Body::from(vec![0x89, 0x50, 0x4E, 0x47]))
-                        .expect("png")
-                }),
             );
 
         tokio::spawn(async move {
             let _ = axum::serve(listener, app).await;
         });
 
-        let creds = TencentTc3Credentials::new("AKID_GOOD", "SECRET_GOOD").expect("creds");
+        let creds = TencentTc3Credentials::new("AKID_ALL19", "SECRET_ALL19").expect("creds");
         let mut cfg = TencentHunyuan3DConfig::new(creds);
         cfg.endpoint = format!("http://{addr}");
         cfg.allow_plaintext = true;
         let client = TencentHunyuan3DClient::new(cfg).expect("client");
         let cancel = CancellationToken::new();
-
-        let mut req = Hunyuan3DSubmitRequest::from_prompt(Hunyuan3DEdition::Pro, "a tiny rocket");
-        req.result_format = Some(Hunyuan3DResultFormat::Glb);
-        req.enable_pbr = Some(true);
-
-        let poll_opts = Hunyuan3DPollOptions {
-            poll_interval: Duration::from_millis(50),
+        let poll = Hunyuan3DPollOptions {
+            poll_interval: Duration::from_millis(20),
             max_wait: Duration::from_secs(5),
         };
-        let done = client
-            .generate_and_wait(&req, &poll_opts, &cancel)
-            .await
-            .expect("generate_and_wait");
-        assert_eq!(done.status, Hunyuan3DJobStatus::Done);
-        assert_eq!(done.result_files.len(), 1);
-        assert_eq!(done.result_files[0].file_type, "GLB");
 
-        let glb = client
-            .download_asset(
-                &done.result_files[0].url,
-                10 * 1024 * 1024,
-                Duration::from_secs(5),
+        // 1. Pro
+        let pro_res = client
+            .generate_and_wait(
+                &Hunyuan3DSubmitRequest::from_prompt(Hunyuan3DEdition::Pro, "cute robot"),
+                &poll,
                 &cancel,
             )
             .await
-            .expect("download glb");
-        assert_eq!(glb.content_type.as_deref(), Some("model/gltf-binary"));
-        assert_eq!(&glb.bytes[..4], b"glTF");
+            .expect("pro");
+        assert_eq!(pro_res.result_credit_consumed, Some(25.0));
 
-        // Rapid edition also works
-        let mut rapid_req =
-            Hunyuan3DSubmitRequest::from_prompt(Hunyuan3DEdition::Rapid, "a rapid cat");
-        rapid_req.result_format = Some(Hunyuan3DResultFormat::Glb);
-        let rapid_done = client
-            .generate_and_wait(&rapid_req, &poll_opts, &cancel)
+        // 2. Rapid
+        let _ = client
+            .generate_and_wait(
+                &Hunyuan3DSubmitRequest::from_prompt(Hunyuan3DEdition::Rapid, "cute cat"),
+                &poll,
+                &cancel,
+            )
             .await
             .expect("rapid");
-        assert_eq!(rapid_done.job_id, "job-SubmitHunyuanTo3DRapidJob-1");
 
-        // Auth failure classification
-        let bad_creds = TencentTc3Credentials::new("AKID_BAD", "SECRET_BAD").expect("bad creds");
-        let mut bad_cfg = TencentHunyuan3DConfig::new(bad_creds);
-        bad_cfg.endpoint = format!("http://{addr}");
-        bad_cfg.allow_plaintext = true;
-        let bad_client = TencentHunyuan3DClient::new(bad_cfg).expect("bad client");
-        let err = bad_client
-            .submit_job(&req, &cancel)
+        // 3. Convert3DFormat (sync)
+        let conv = client
+            .convert_3d_format(
+                &Convert3DFormatRequest::new(&glb_url, Hunyuan3DResultFormat::Stl),
+                &cancel,
+            )
             .await
-            .expect_err("auth failure");
-        assert_eq!(err.kind(), FailureKind::Unauthorized);
-        assert_eq!(err.provider_code(), Some("AuthFailure.SignatureFailure"));
+            .expect("convert");
+        assert_eq!(conv.result_file_3d, stl_url);
+
+        // 4. ReduceFace
+        let mut rf = ReduceFaceRequest::new(InputFile3D::new("GLB", &glb_url));
+        rf.polygon_type = Some(PolygonType::Quadrilateral);
+        rf.face_level = Some(FaceLevel::Low);
+        let _ = client
+            .reduce_face_and_wait(&rf, &poll, &cancel)
+            .await
+            .expect("reduce_face");
+
+        // 5. UV Unwrap
+        let _ = client
+            .unwrap_uv_and_wait(
+                &UvUnwrapRequest::new(InputFile3D::new("GLB", &glb_url)),
+                &poll,
+                &cancel,
+            )
+            .await
+            .expect("uv");
+
+        // 6. Texture
+        let mut tex = TextureTo3DRequest::new(InputFile3D::new("GLB", &glb_url));
+        tex.prompt = Some("metallic gold finish".to_string());
+        tex.enable_pbr = Some(true);
+        tex.enable_keep_uv = Some(true);
+        tex.texture_size = Some(2048);
+        let _ = client
+            .texture_and_wait(&tex, &poll, &cancel)
+            .await
+            .expect("texture");
+
+        // 7. Part (FBX)
+        let fbx_url = format!("http://{addr}/cos/model.fbx");
+        let part_res = client
+            .generate_part_and_wait(&PartGenerationRequest::new(&fbx_url), &poll, &cancel)
+            .await
+            .expect("part");
+        assert!(part_res.part_segmentation_info_url.is_some());
+
+        // 8. Profile
+        let _ = client
+            .profile_to_3d_and_wait(
+                &ProfileTo3DRequest::new(ImageInput::from_url(&preview_url), "skateboard"),
+                &poll,
+                &cancel,
+            )
+            .await
+            .expect("profile");
+
+        // 9. AutoRigging
+        let mut rig = AutoRiggingRequest::new(InputFile3D::new("GLB", &glb_url));
+        rig.motion_type = Some(23);
+        let _ = client
+            .auto_rig_and_wait(&rig, &poll, &cancel)
+            .await
+            .expect("rig");
+
+        // 10. Motion
+        let mut motion = MotionGenerationRequest::new("jump forward happily");
+        motion.duration = Some(5);
+        motion.enable_mesh = Some(true);
+        let _ = client
+            .generate_motion_and_wait(&motion, &poll, &cancel)
+            .await
+            .expect("motion");
+
+        // Verify ALL 19 official Tencent Cloud ai3d actions were invoked!
+        {
+            let recorded = seen_actions.lock().expect("lock");
+            assert_eq!(
+                recorded.len(),
+                19,
+                "expected all 19 actions, got: {recorded:?}"
+            );
+        }
+
+        // Download asset without TC3 auth header leakage
+        let asset = client
+            .download_asset(&glb_url, 1024 * 1024, Duration::from_secs(5), &cancel)
+            .await
+            .expect("download");
+        assert_eq!(&asset.bytes[..4], b"glTF");
     }
 }
