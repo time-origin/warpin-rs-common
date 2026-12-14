@@ -19,6 +19,7 @@ members = [
     "warpin-transport",
     "warpin-mqtt",
     "warpin-modbus",
+    "ai-platform-api",
 ]
 
 [workspace.package]
@@ -49,7 +50,10 @@ serde = { version = "1.0.228", features = ["derive"] }
 serde_json = "1.0.149"
 serde_jcs = "=0.2.0"
 sha2 = "0.10.9"
+hmac = "0.12.1"
+base64 = "0.22.1"
 hex = "0.4.3"
+tokio-util = { version = "0.7.18", default-features = false }
 ed25519-dalek = { version = "2.2.0", features = ["zeroize"] }
 zeroize = "1.8.2"
 
@@ -89,6 +93,7 @@ config = "0.15.19"
 warpin-types  = { path = "warpin-types",  version = "0.2.11" }
 warpin-errors = { path = "warpin-errors", version = "0.2.11" }
 warpin-config = { path = "warpin-config", version = "0.2.11" }
+warpin-http   = { path = "warpin-http",   version = "0.2.12" }
 warpin-dingtalk = { path = "warpin-dingtalk", version = "0.2.11" }
 warpin-integrity = { path = "warpin-integrity", version = "0.2.12" }
 warpin-storage = { path = "warpin-storage", version = "0.2.11" }
