@@ -14,7 +14,7 @@ use tracing::warn;
 use warpin_errors::protocol::Kind as ProtocolKind;
 use warpin_http::transport::{Authentication, HttpLimits, HttpTransport, Security};
 
-use crate::auth::TencentTc3Credentials;
+use crate::auth::{SecretString, TencentTc3Credentials};
 use crate::error::AiPlatformError;
 use crate::tencent_hunyuan_3d::tc3::{Tc3SignInput, sign_tc3_request};
 pub use crate::tencent_hunyuan_3d::types::{
@@ -27,10 +27,13 @@ pub use crate::tencent_hunyuan_3d::types::{
 use crate::transport::{DownloadedAsset, download_signed_url, validate_base_url};
 
 pub const DEFAULT_HUNYUAN_3D_ENDPOINT: &str = "https://ai3d.tencentcloudapi.com";
+pub const DEFAULT_HUNYUAN_3D_OPENAI_ENDPOINT: &str = "https://api.ai3d.cloud.tencent.com";
 pub const DEFAULT_HUNYUAN_3D_REGION: &str = "ap-guangzhou";
 pub const HUNYUAN_3D_SERVICE: &str = "ai3d";
 pub const HUNYUAN_3D_API_VERSION: &str = "2025-05-13";
 pub const CONVERT_3D_FORMAT_ACTION: &str = "Convert3DFormat";
+pub const HUNYUAN_3D_OPENAI_SUBMIT_PATH: &str = "v1/ai3d/submit";
+pub const HUNYUAN_3D_OPENAI_QUERY_PATH: &str = "v1/ai3d/query";
 
 const DEFAULT_CONNECT_TIMEOUT: Duration = Duration::from_secs(15);
 const DEFAULT_REQUEST_TIMEOUT: Duration = Duration::from_secs(60);
@@ -56,12 +59,31 @@ impl Default for Hunyuan3DPollOptions {
     }
 }
 
+/// Authentication and wire mode for [`TencentHunyuan3DClient`].
+#[derive(Clone)]
+pub enum TencentHunyuan3DAuth {
+    /// Full Tencent Cloud API 3.0 (`TC3-HMAC-SHA256`) supporting all 19 official `ai3d/2025-05-13` actions.
+    Tc3(TencentTc3Credentials),
+    /// Official Tencent Hunyuan 3D OpenAI-compatible API Key mode (`Authorization: sk-...` on
+    /// `https://api.ai3d.cloud.tencent.com/v1/ai3d/{submit,query}`), supporting Pro generation only.
+    ApiKey(SecretString),
+}
+
+impl fmt::Debug for TencentHunyuan3DAuth {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Tc3(creds) => f.debug_tuple("Tc3").field(creds).finish(),
+            Self::ApiKey(key) => f.debug_tuple("ApiKey").field(key).finish(),
+        }
+    }
+}
+
 /// Configuration for [`TencentHunyuan3DClient`].
 #[derive(Clone)]
 pub struct TencentHunyuan3DConfig {
     pub endpoint: String,
     pub region: String,
-    pub credentials: TencentTc3Credentials,
+    pub auth: TencentHunyuan3DAuth,
     pub connect_timeout: Duration,
     pub request_timeout: Duration,
     pub max_in_flight: usize,
@@ -77,7 +99,7 @@ impl fmt::Debug for TencentHunyuan3DConfig {
         f.debug_struct("TencentHunyuan3DConfig")
             .field("endpoint", &self.endpoint)
             .field("region", &self.region)
-            .field("credentials", &self.credentials)
+            .field("auth", &self.auth)
             .field("connect_timeout", &self.connect_timeout)
             .field("request_timeout", &self.request_timeout)
             .field("max_in_flight", &self.max_in_flight)
@@ -87,11 +109,29 @@ impl fmt::Debug for TencentHunyuan3DConfig {
 }
 
 impl TencentHunyuan3DConfig {
+    /// Creates a full-capability TC3-HMAC-SHA256 configuration targeting `https://ai3d.tencentcloudapi.com`.
     pub fn new(credentials: TencentTc3Credentials) -> Self {
         Self {
             endpoint: DEFAULT_HUNYUAN_3D_ENDPOINT.to_string(),
             region: DEFAULT_HUNYUAN_3D_REGION.to_string(),
-            credentials,
+            auth: TencentHunyuan3DAuth::Tc3(credentials),
+            connect_timeout: DEFAULT_CONNECT_TIMEOUT,
+            request_timeout: DEFAULT_REQUEST_TIMEOUT,
+            max_in_flight: DEFAULT_MAX_IN_FLIGHT,
+            queue_wait_timeout: DEFAULT_QUEUE_WAIT_TIMEOUT,
+            max_request_bytes: DEFAULT_MAX_REQUEST_BYTES,
+            max_response_bytes: DEFAULT_MAX_RESPONSE_BYTES,
+            allow_plaintext: false,
+        }
+    }
+
+    /// Creates an OpenAI-compatible API Key (`sk-...`) configuration targeting
+    /// `https://api.ai3d.cloud.tencent.com` (Pro generation submit/query only).
+    pub fn with_api_key(api_key: impl Into<SecretString>) -> Self {
+        Self {
+            endpoint: DEFAULT_HUNYUAN_3D_OPENAI_ENDPOINT.to_string(),
+            region: DEFAULT_HUNYUAN_3D_REGION.to_string(),
+            auth: TencentHunyuan3DAuth::ApiKey(api_key.into()),
             connect_timeout: DEFAULT_CONNECT_TIMEOUT,
             request_timeout: DEFAULT_REQUEST_TIMEOUT,
             max_in_flight: DEFAULT_MAX_IN_FLIGHT,
@@ -104,7 +144,8 @@ impl TencentHunyuan3DConfig {
 }
 
 /// Stateless Tencent Cloud Hunyuan 3D (`ai3d` v`2025-05-13`) client implementing all 19 official
-/// actions across 10 capabilities with pure-Rust `TC3-HMAC-SHA256` signing and billing-safe
+/// actions across 10 capabilities (via pure-Rust `TC3-HMAC-SHA256` signing) as well as the
+/// official OpenAI-compatible API key Pro submit/query endpoints, with billing-safe
 /// `ProviderUncertain` semantics.
 #[derive(Clone)]
 pub struct TencentHunyuan3DClient {
@@ -113,7 +154,7 @@ pub struct TencentHunyuan3DClient {
     queue_wait_timeout: Duration,
     host: String,
     region: String,
-    credentials: TencentTc3Credentials,
+    auth: TencentHunyuan3DAuth,
     allow_plaintext: bool,
 }
 
@@ -122,7 +163,7 @@ impl fmt::Debug for TencentHunyuan3DClient {
         f.debug_struct("TencentHunyuan3DClient")
             .field("host", &self.host)
             .field("region", &self.region)
-            .field("credentials", &self.credentials)
+            .field("auth", &self.auth)
             .field("allow_plaintext", &self.allow_plaintext)
             .finish()
     }
@@ -172,13 +213,21 @@ impl TencentHunyuan3DClient {
                 ))
             })?;
 
+        if let TencentHunyuan3DAuth::ApiKey(ref key) = config.auth
+            && (key.is_empty() || key.expose_secret().chars().any(char::is_control))
+        {
+            return Err(AiPlatformError::configuration(
+                "Hunyuan 3D OpenAI-compatible api_key must be non-empty without control characters",
+            ));
+        }
+
         Ok(Self {
             transport: Arc::new(transport),
             queue: Arc::new(Semaphore::new(max_in_flight)),
             queue_wait_timeout: config.queue_wait_timeout.max(Duration::from_millis(50)),
             host,
             region,
-            credentials: config.credentials,
+            auth: config.auth,
             allow_plaintext: config.allow_plaintext,
         })
     }
@@ -755,60 +804,89 @@ impl TencentHunyuan3DClient {
                 "failed serializing Hunyuan 3D payload: {err}"
             ))
         })?;
-        let timestamp = SystemTime::now()
-            .duration_since(UNIX_EPOCH)
-            .map_err(|_| AiPlatformError::configuration("system clock precedes UNIX_EPOCH"))?
-            .as_secs() as i64;
 
-        let signed = sign_tc3_request(&Tc3SignInput {
-            host: &self.host,
-            service: HUNYUAN_3D_SERVICE,
-            region: &self.region,
-            action,
-            version: HUNYUAN_3D_API_VERSION,
-            timestamp,
-            payload: &payload_bytes,
-            credentials: &self.credentials,
-        })?;
+        let (request_path, headers) = match &self.auth {
+            TencentHunyuan3DAuth::Tc3(credentials) => {
+                let timestamp = SystemTime::now()
+                    .duration_since(UNIX_EPOCH)
+                    .map_err(|_| {
+                        AiPlatformError::configuration("system clock precedes UNIX_EPOCH")
+                    })?
+                    .as_secs() as i64;
 
-        let mut headers = HeaderMap::new();
-        headers.insert(
-            CONTENT_TYPE,
-            HeaderValue::from_str(&signed.content_type)
-                .map_err(|_| AiPlatformError::configuration("invalid TC3 content-type"))?,
-        );
-        headers.insert(
-            AUTHORIZATION,
-            HeaderValue::from_str(&signed.authorization)
-                .map_err(|_| AiPlatformError::configuration("invalid TC3 authorization header"))?,
-        );
-        headers.insert(
-            HeaderName::from_static("x-tc-action"),
-            HeaderValue::from_str(&signed.x_tc_action)
-                .map_err(|_| AiPlatformError::configuration("invalid X-TC-Action"))?,
-        );
-        headers.insert(
-            HeaderName::from_static("x-tc-version"),
-            HeaderValue::from_str(&signed.x_tc_version)
-                .map_err(|_| AiPlatformError::configuration("invalid X-TC-Version"))?,
-        );
-        headers.insert(
-            HeaderName::from_static("x-tc-timestamp"),
-            HeaderValue::from_str(&signed.x_tc_timestamp)
-                .map_err(|_| AiPlatformError::configuration("invalid X-TC-Timestamp"))?,
-        );
-        headers.insert(
-            HeaderName::from_static("x-tc-region"),
-            HeaderValue::from_str(&signed.x_tc_region)
-                .map_err(|_| AiPlatformError::configuration("invalid X-TC-Region"))?,
-        );
-        if let Some(tok) = &signed.x_tc_token {
-            headers.insert(
-                HeaderName::from_static("x-tc-token"),
-                HeaderValue::from_str(tok)
-                    .map_err(|_| AiPlatformError::configuration("invalid X-TC-Token"))?,
-            );
-        }
+                let signed = sign_tc3_request(&Tc3SignInput {
+                    host: &self.host,
+                    service: HUNYUAN_3D_SERVICE,
+                    region: &self.region,
+                    action,
+                    version: HUNYUAN_3D_API_VERSION,
+                    timestamp,
+                    payload: &payload_bytes,
+                    credentials,
+                })?;
+
+                let mut headers = HeaderMap::new();
+                headers.insert(
+                    CONTENT_TYPE,
+                    HeaderValue::from_str(&signed.content_type)
+                        .map_err(|_| AiPlatformError::configuration("invalid TC3 content-type"))?,
+                );
+                headers.insert(
+                    AUTHORIZATION,
+                    HeaderValue::from_str(&signed.authorization).map_err(|_| {
+                        AiPlatformError::configuration("invalid TC3 authorization header")
+                    })?,
+                );
+                headers.insert(
+                    HeaderName::from_static("x-tc-action"),
+                    HeaderValue::from_str(&signed.x_tc_action)
+                        .map_err(|_| AiPlatformError::configuration("invalid X-TC-Action"))?,
+                );
+                headers.insert(
+                    HeaderName::from_static("x-tc-version"),
+                    HeaderValue::from_str(&signed.x_tc_version)
+                        .map_err(|_| AiPlatformError::configuration("invalid X-TC-Version"))?,
+                );
+                headers.insert(
+                    HeaderName::from_static("x-tc-timestamp"),
+                    HeaderValue::from_str(&signed.x_tc_timestamp)
+                        .map_err(|_| AiPlatformError::configuration("invalid X-TC-Timestamp"))?,
+                );
+                headers.insert(
+                    HeaderName::from_static("x-tc-region"),
+                    HeaderValue::from_str(&signed.x_tc_region)
+                        .map_err(|_| AiPlatformError::configuration("invalid X-TC-Region"))?,
+                );
+                if let Some(tok) = &signed.x_tc_token {
+                    headers.insert(
+                        HeaderName::from_static("x-tc-token"),
+                        HeaderValue::from_str(tok)
+                            .map_err(|_| AiPlatformError::configuration("invalid X-TC-Token"))?,
+                    );
+                }
+                ("", headers)
+            }
+            TencentHunyuan3DAuth::ApiKey(api_key) => {
+                let path = match action {
+                    "SubmitHunyuanTo3DProJob" => HUNYUAN_3D_OPENAI_SUBMIT_PATH,
+                    "QueryHunyuanTo3DProJob" => HUNYUAN_3D_OPENAI_QUERY_PATH,
+                    other => {
+                        return Err(AiPlatformError::invalid_request(format!(
+                            "Hunyuan 3D action '{other}' requires Tencent Cloud API 3.0 TC3 credentials (SecretId + SecretKey); OpenAI-compatible API key mode ({DEFAULT_HUNYUAN_3D_OPENAI_ENDPOINT}) only supports SubmitHunyuanTo3DProJob and QueryHunyuanTo3DProJob"
+                        )));
+                    }
+                };
+                let mut headers = HeaderMap::new();
+                headers.insert(CONTENT_TYPE, HeaderValue::from_static("application/json"));
+                headers.insert(
+                    AUTHORIZATION,
+                    HeaderValue::from_str(api_key.expose_secret().trim()).map_err(|_| {
+                        AiPlatformError::configuration("invalid Hunyuan 3D API key header")
+                    })?,
+                );
+                (path, headers)
+            }
+        };
 
         let response = tokio::select! {
             _ = cancel.cancelled() => {
@@ -816,7 +894,7 @@ impl TencentHunyuan3DClient {
                     "Hunyuan 3D {action} cancelled during send"
                 )));
             }
-            res = self.transport.request(reqwest::Method::POST, "", headers, payload_bytes) => {
+            res = self.transport.request(reqwest::Method::POST, request_path, headers, payload_bytes) => {
                 res.map_err(|err| match err.kind {
                     ProtocolKind::Connection | ProtocolKind::Capacity => {
                         AiPlatformError::not_sent(format!(
@@ -857,8 +935,19 @@ fn parse_tc3_response(
     bytes: &[u8],
 ) -> Result<Value, AiPlatformError> {
     if !status.is_success() {
-        let preview = String::from_utf8_lossy(&bytes[..bytes.len().min(240)]).to_string();
-        let err = match status {
+        let parsed_err = serde_json::from_slice::<Value>(bytes).ok();
+        let openai_code = parsed_err
+            .as_ref()
+            .and_then(|v| v.pointer("/error/code"))
+            .and_then(Value::as_str)
+            .map(ToOwned::to_owned);
+        let preview = parsed_err
+            .as_ref()
+            .and_then(|v| v.pointer("/error/message"))
+            .and_then(Value::as_str)
+            .map(ToOwned::to_owned)
+            .unwrap_or_else(|| String::from_utf8_lossy(&bytes[..bytes.len().min(240)]).to_string());
+        let mut err = match status {
             StatusCode::UNAUTHORIZED | StatusCode::FORBIDDEN => AiPlatformError::unauthorized(
                 format!("Hunyuan 3D {action} HTTP {}: {preview}", status.as_u16()),
             ),
@@ -873,8 +962,12 @@ fn parse_tc3_response(
                 "Hunyuan 3D {action} HTTP {}: {preview}",
                 s.as_u16()
             )),
-        };
-        return Err(err.with_status_code(status.as_u16()));
+        }
+        .with_status_code(status.as_u16());
+        if let Some(code) = openai_code {
+            err = err.with_provider_code(code);
+        }
+        return Err(err);
     }
 
     let root: Value = serde_json::from_slice(bytes).map_err(|err| {
@@ -1244,5 +1337,123 @@ mod tests {
             .await
             .expect("download");
         assert_eq!(&asset.bytes[..4], b"glTF");
+    }
+
+    #[tokio::test]
+    async fn openai_compatible_api_key_mode_submits_queries_and_guards_non_pro_actions() {
+        let app = Router::new()
+            .route(
+                "/v1/ai3d/submit",
+                post(|headers: axum::http::HeaderMap, body: axum::body::Bytes| async move {
+                    let auth = headers
+                        .get(AUTHORIZATION)
+                        .and_then(|v| v.to_str().ok())
+                        .unwrap_or_default();
+                    if auth != "sk-ai3d-valid" {
+                        return Response::builder()
+                            .status(401)
+                            .header("content-type", "application/json")
+                            .body(Body::from(
+                                r#"{"error":{"code":"invalid_api_key","message":"Incorrect API key"}}"#,
+                            ))
+                            .expect("resp");
+                    }
+                    let req: Value = serde_json::from_slice(&body).expect("json");
+                    assert_eq!(req["Prompt"], "cute duck");
+                    Response::builder()
+                        .status(200)
+                        .header("content-type", "application/json")
+                        .body(Body::from(
+                            r#"{"Response":{"JobId":"job-openai-1","RequestId":"req-oa-1"}}"#,
+                        ))
+                        .expect("resp")
+                }),
+            )
+            .route(
+                "/v1/ai3d/query",
+                post(|headers: axum::http::HeaderMap, body: axum::body::Bytes| async move {
+                    let auth = headers
+                        .get(AUTHORIZATION)
+                        .and_then(|v| v.to_str().ok())
+                        .unwrap_or_default();
+                    if auth != "sk-ai3d-valid" {
+                        return Response::builder()
+                            .status(401)
+                            .header("content-type", "application/json")
+                            .body(Body::from(
+                                r#"{"error":{"code":"invalid_api_key","message":"Incorrect API key"}}"#,
+                            ))
+                            .expect("resp");
+                    }
+                    let req: Value = serde_json::from_slice(&body).expect("json");
+                    if req["JobId"] == "probe-connectivity-check" {
+                        return Response::builder()
+                            .status(200)
+                            .header("content-type", "application/json")
+                            .body(Body::from(
+                                r#"{"Response":{"RequestId":"req-oa-p","Error":{"Code":"FailedOperation.JobNotFound","Message":"not found"}}}"#,
+                            ))
+                            .expect("resp");
+                    }
+                    Response::builder()
+                        .status(200)
+                        .header("content-type", "application/json")
+                        .body(Body::from(
+                            r#"{"Response":{"Status":"DONE","ResultFile3Ds":[{"Type":"GLB","Url":"https://example.com/a.glb"}],"RequestId":"req-oa-2"}}"#,
+                        ))
+                        .expect("resp")
+                }),
+            );
+
+        let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind");
+        let addr = listener.local_addr().expect("addr");
+        tokio::spawn(async move {
+            let _ = axum::serve(listener, app).await;
+        });
+
+        let cancel = CancellationToken::new();
+        let mut cfg = TencentHunyuan3DConfig::with_api_key("sk-ai3d-valid");
+        cfg.endpoint = format!("http://{addr}");
+        cfg.allow_plaintext = true;
+        let client = TencentHunyuan3DClient::new(cfg).expect("client");
+
+        // 1. Pro submit & poll works via /v1/ai3d/submit + /v1/ai3d/query
+        let req = Hunyuan3DSubmitRequest::from_prompt(Hunyuan3DEdition::Pro, "cute duck");
+        let res = client
+            .generate_and_wait(
+                &req,
+                &Hunyuan3DPollOptions {
+                    poll_interval: Duration::from_millis(20),
+                    max_wait: Duration::from_secs(5),
+                },
+                &cancel,
+            )
+            .await
+            .expect("pro generate via api key");
+        assert_eq!(res.job_id, "job-openai-1");
+        assert_eq!(res.result_files.len(), 1);
+
+        // 2. Non-Pro actions fail fast locally with InvalidRequest explaining TC3 requirement
+        let uv_err = client
+            .submit_uv_unwrap_job(
+                &UvUnwrapRequest::new(InputFile3D::new("GLB", "https://example.com/a.glb")),
+                &cancel,
+            )
+            .await
+            .expect_err("uv must require TC3");
+        assert_eq!(uv_err.kind(), FailureKind::InvalidRequest);
+        assert!(uv_err.message().contains("TC3"));
+
+        // 3. Invalid sk- key maps cleanly to Unauthorized with provider_code=invalid_api_key
+        let mut bad_cfg = TencentHunyuan3DConfig::with_api_key("sk-ai3d-wrong");
+        bad_cfg.endpoint = format!("http://{addr}");
+        bad_cfg.allow_plaintext = true;
+        let bad_client = TencentHunyuan3DClient::new(bad_cfg).expect("bad client");
+        let auth_err = bad_client
+            .query_job(Hunyuan3DEdition::Pro, "job-openai-1", &cancel)
+            .await
+            .expect_err("401");
+        assert_eq!(auth_err.kind(), FailureKind::Unauthorized);
+        assert_eq!(auth_err.provider_code(), Some("invalid_api_key"));
     }
 }

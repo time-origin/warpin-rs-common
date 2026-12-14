@@ -233,19 +233,29 @@ async fn probe_tencent_hunyuan_3d(
         DEFAULT_HUNYUAN_3D_REGION, Hunyuan3DEdition, TencentHunyuan3DClient, TencentHunyuan3DConfig,
     };
 
-    let credentials = match &req.auth {
-        ProviderAuth::TencentTc3(creds) => creds.clone(),
+    let mut cfg = match &req.auth {
+        ProviderAuth::TencentTc3(creds) => TencentHunyuan3DConfig::new(creds.clone()),
         ProviderAuth::Bearer(secret) | ProviderAuth::ApiKeyHeader { key: secret, .. } => {
-            crate::auth::TencentTc3Credentials::parse(secret.expose_secret())?
+            if let Ok(creds) = crate::auth::TencentTc3Credentials::parse(secret.expose_secret()) {
+                TencentHunyuan3DConfig::new(creds)
+            } else if !secret.is_empty() {
+                TencentHunyuan3DConfig::with_api_key(secret.clone())
+            } else {
+                return Err(AiPlatformError::configuration(
+                    "Tencent Hunyuan 3D probe requires TC3 credentials or an OpenAI-compatible API key",
+                ));
+            }
         }
         ProviderAuth::None => {
             return Err(AiPlatformError::configuration(
-                "Tencent Hunyuan 3D probe requires TC3 secret_id and secret_key",
+                "Tencent Hunyuan 3D probe requires TC3 secret_id/secret_key or an OpenAI-compatible API key",
             ));
         }
     };
-
-    let mut cfg = TencentHunyuan3DConfig::new(credentials);
+    let is_openai_key = matches!(
+        cfg.auth,
+        crate::tencent_hunyuan_3d::TencentHunyuan3DAuth::ApiKey(_)
+    );
     if !req.base_url.trim().is_empty() {
         cfg.endpoint = req.base_url.trim().to_string();
     }
@@ -272,23 +282,26 @@ async fn probe_tencent_hunyuan_3d(
         .await;
     let latency_ms = start.elapsed().as_millis() as u64;
 
+    let auth_label = if is_openai_key { "API key" } else { "TC3" };
     match res {
         Ok(_) => Ok(ProbeOutcome {
             success: true,
             latency_ms,
             status_code: Some(200),
-            message: "HTTP 200 (Tencent Cloud ai3d reachable and TC3 auth verified)".to_string(),
+            message: format!(
+                "HTTP 200 (Tencent Cloud ai3d reachable and {auth_label} auth verified)"
+            ),
         }),
         Err(err) if err.is_cancelled() => Err(err),
         Err(err) => match err.kind() {
-            // Non-auth business rejection (e.g. InvalidParameter / ResourceNotFound for sentinel JobId)
-            // proves Tencent Cloud verified our TC3 signature and reached the ai3d service!
+            // Non-auth business rejection (e.g. InvalidParameter / JobNotFound for sentinel JobId)
+            // proves Tencent Cloud verified our credentials and reached the ai3d service!
             FailureKind::Rejected => Ok(ProbeOutcome {
                 success: true,
                 latency_ms,
                 status_code: err.status_code().or(Some(200)),
                 message: format!(
-                    "Tencent Cloud ai3d TC3 auth verified ({})",
+                    "Tencent Cloud ai3d {auth_label} auth verified ({})",
                     err.provider_code().unwrap_or("sentinel_rejected")
                 ),
             }),
