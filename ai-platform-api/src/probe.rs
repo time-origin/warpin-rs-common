@@ -22,14 +22,27 @@ pub enum ProviderKind {
 impl ProviderKind {
     /// Resolves a control-plane `api_format` string into a [`ProviderKind`].
     pub fn from_api_format(api_format: &str) -> Self {
-        match api_format.trim().to_ascii_lowercase().as_str() {
-            "bailian_image" | "dashscope_image" | "dashscope" | "bailian" | "wanx" => {
-                Self::BailianImage
-            }
-            "tencent_ai3d" | "tencent_hunyuan_3d" | "hunyuan_3d" | "hunyuan3d" | "ai3d" => {
-                Self::TencentHunyuan3D
-            }
-            _ => Self::OpenAiCompatible,
+        let normalized = api_format.trim().to_ascii_lowercase();
+        if matches!(
+            normalized.as_str(),
+            "bailian_image"
+                | "dashscope_image"
+                | "dashscope_image_sync"
+                | "dashscope"
+                | "bailian"
+                | "wanx"
+        ) || normalized.starts_with("dashscope_")
+            || normalized.starts_with("bailian_")
+            || normalized.starts_with("wanx")
+        {
+            Self::BailianImage
+        } else if matches!(
+            normalized.as_str(),
+            "tencent_ai3d" | "tencent_hunyuan_3d" | "hunyuan_3d" | "hunyuan3d" | "ai3d"
+        ) {
+            Self::TencentHunyuan3D
+        } else {
+            Self::OpenAiCompatible
         }
     }
 }
@@ -117,7 +130,7 @@ async fn probe_bailian(
         )
     } else {
         let base_trimmed = parsed.as_str().trim_end_matches('/');
-        if base_trimmed.ends_with("/compatible-mode/v1") || base_trimmed.ends_with("/v1") {
+        if base_trimmed.ends_with("/compatible-mode/v1") {
             format!("{base_trimmed}/models")
         } else {
             let host = parsed
@@ -404,11 +417,15 @@ mod tests {
         .expect("openai probe");
         assert!(openai_out.success);
 
-        // 2. Bailian Image
+        // 2. Bailian Image (including DashScope /api/v1 base_url normalization)
+        assert_eq!(
+            ProviderKind::from_api_format("dashscope_image_sync"),
+            ProviderKind::BailianImage
+        );
         let bailian_out = probe_provider(
             &ProbeRequest {
                 kind: ProviderKind::BailianImage,
-                base_url: format!("http://{addr}"),
+                base_url: format!("http://{addr}/api/v1"),
                 region: None,
                 auth: ProviderAuth::bearer("sk-bailian-ok"),
                 timeout: Duration::from_secs(5),
