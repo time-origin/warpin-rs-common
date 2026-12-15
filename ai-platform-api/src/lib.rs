@@ -8,6 +8,7 @@ pub mod auth;
 #[cfg(feature = "bailian")]
 pub mod bailian_image;
 pub mod error;
+pub mod glb;
 #[cfg(feature = "openai-compat")]
 pub mod openai_compatible;
 pub mod probe;
@@ -17,4 +18,5 @@ pub mod transport;
 
 pub use auth::{ProviderAuth, SecretString, TencentTc3Credentials};
 pub use error::{AiPlatformError, FailureKind};
+pub use glb::{WhiteMeshOptions, WhiteMeshResult, extract_white_mesh_glb, strip_glb_textures_to_white_mesh};
 pub use transport::{DownloadedAsset, TlsOptions};
