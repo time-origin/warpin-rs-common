@@ -42,6 +42,14 @@ fn ssrf_guard_blocks_loopback_private_link_local_metadata_ipv6_and_internal_suff
         "::ffff:127.0.0.1",
         "::ffff:169.254.169.254",
         "::ffff:10.0.0.5",
+        "64:ff9b::169.254.169.254",
+        "64:ff9b::127.0.0.1",
+        "64:ff9b:1::1",
+        "::ffff:0:127.0.0.1",
+        "2002:7f00:0001::",
+        "100::1",
+        "2001::1",
+        "2001:2::1",
     ];
     for raw in blocked_ips {
         let ip: IpAddr = raw.parse().expect("valid ip");
@@ -68,6 +76,14 @@ fn ssrf_guard_blocks_loopback_private_link_local_metadata_ipv6_and_internal_suff
         "control.default.svc.cluster.local",
         "127.0.0.1",
         "169.254.169.254",
+        "fe80::1%eth0",
+        "[fe80::1%25eth0]",
+        "127.1",
+        "10.1",
+        "169.254.43518",
+        "0177.0.0.1",
+        "0x7f.1",
+        "2130706433",
     ];
     for h in blocked_hosts {
         assert!(is_blocked_host(h), "expected blocked host: {h}");
@@ -346,18 +362,24 @@ async fn all_four_search_providers_parse_mock_responses_and_fallback_works() {
         domain_filter: None,
     };
 
-    let bocha = BochaSearchProvider::new("test-key").with_base_url(&base);
+    let bocha = BochaSearchProvider::new("secret-bocha-key").with_base_url(&base);
+    assert!(!format!("{bocha:?}").contains("secret-bocha-key"));
+    assert!(format!("{bocha:?}").contains("[REDACTED]"));
     let r = bocha.search(&req).await.expect("bocha");
     assert_eq!(r.provider, "bocha");
     assert_eq!(r.trust_boundary, TrustBoundary::UntrustedExternal);
     assert_eq!(r.hits[0].url, "https://bocha.example.org/1");
 
-    let tavily = TavilySearchProvider::new("test-key").with_base_url(&base);
+    let tavily = TavilySearchProvider::new("secret-tavily-key").with_base_url(&base);
+    assert!(!format!("{tavily:?}").contains("secret-tavily-key"));
+    assert!(format!("{tavily:?}").contains("[REDACTED]"));
     let r = tavily.search(&req).await.expect("tavily");
     assert_eq!(r.provider, "tavily");
     assert_eq!(r.hits[0].url, "https://tavily.example.org/1");
 
-    let brave = BraveSearchProvider::new("test-key").with_base_url(&base);
+    let brave = BraveSearchProvider::new("secret-brave-key").with_base_url(&base);
+    assert!(!format!("{brave:?}").contains("secret-brave-key"));
+    assert!(format!("{brave:?}").contains("[REDACTED]"));
     let r = brave.search(&req).await.expect("brave");
     assert_eq!(r.provider, "brave");
     assert_eq!(r.hits[0].url, "https://brave.example.org/1");

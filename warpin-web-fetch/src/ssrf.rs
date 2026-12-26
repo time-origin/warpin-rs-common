@@ -57,6 +57,34 @@ fn is_blocked_ipv6(ip: Ipv6Addr) -> bool {
         );
         return is_blocked_ipv4(v4);
     }
+    // SIIT IPv4-translated ::ffff:0:0:0/96
+    if segs[0..4] == [0, 0, 0, 0] && segs[4] == 0xffff && segs[5] == 0 {
+        return true;
+    }
+    // NAT64 well-known 64:ff9b::/96 and local-use 64:ff9b:1::/48
+    if segs[0] == 0x0064 && segs[1] == 0xff9b && (segs[2] == 0x0001 || segs[2..6] == [0, 0, 0, 0]) {
+        return true;
+    }
+    // Discard-only 100::/64
+    if segs[0] == 0x0100 && segs[1..4] == [0, 0, 0] {
+        return true;
+    }
+    // Teredo 2001::/32
+    if segs[0] == 0x2001 && segs[1] == 0x0000 {
+        return true;
+    }
+    // Benchmarking 2001:2::/48
+    if segs[0] == 0x2001 && segs[1] == 0x0002 && segs[2] == 0x0000 {
+        return true;
+    }
+    // ORCHID / ORCHIDv2 2001:10::/28, 2001:20::/28
+    if segs[0] == 0x2001 && ((segs[1] & 0xfff0) == 0x0010 || (segs[1] & 0xfff0) == 0x0020) {
+        return true;
+    }
+    // 6to4 2002::/16 (embeds arbitrary IPv4, e.g. 2002:7f00:0001::)
+    if segs[0] == 0x2002 {
+        return true;
+    }
     ip.is_loopback() // ::1
         || ip.is_unspecified() // ::
         || ip.is_multicast() // ff00::/8
@@ -87,21 +115,29 @@ pub fn is_blocked_host(host: &str) -> bool {
         .and_then(|s| s.strip_suffix(']'))
         .unwrap_or(&trimmed);
 
+    // Reject IPv6 zone IDs (e.g. fe80::1%eth0, [fe80::1%25eth0]) and percent-encoded hosts
+    if unbracketed.contains('%') {
+        return true;
+    }
+
     if let Ok(ip) = unbracketed.parse::<IpAddr>() {
         return is_blocked_ip(ip);
     }
-    // Reject single-integer / octal / hex IPv4 encodings like 2130706433 or 0x7f000001
-    if unbracketed.bytes().all(|b| b.is_ascii_digit())
-        || unbracketed.starts_with("0x")
-        || unbracketed.split('.').all(|part| {
-            !part.is_empty()
-                && part
-                    .bytes()
-                    .all(|b| b.is_ascii_digit() || b == b'x' || b == b'X' || b.is_ascii_hexdigit())
-        }) && unbracketed
-            .split('.')
-            .any(|p| p.starts_with('0') && p.len() > 1)
-    {
+
+    // Reject single-integer, 2/3-part shorthand IPv4 (e.g. 127.1, 10.1, 169.254.43518),
+    // octal (0177.0.0.1), or hex (0x7f.1, 0x7f000001) IPv4 encodings.
+    let parts: Vec<&str> = unbracketed.split('.').collect();
+    let is_numeric_ipv4_label = |part: &str| -> bool {
+        if part.is_empty() {
+            return false;
+        }
+        if let Some(hex) = part.strip_prefix("0x").or_else(|| part.strip_prefix("0X")) {
+            !hex.is_empty() && hex.bytes().all(|b| b.is_ascii_hexdigit())
+        } else {
+            part.bytes().all(|b| b.is_ascii_digit())
+        }
+    };
+    if !parts.is_empty() && parts.iter().all(|p| is_numeric_ipv4_label(p)) {
         return true;
     }
 

@@ -8,6 +8,7 @@ use warpin_harness_core::{
 };
 
 use crate::text::decode_text_bytes;
+use crate::zip_guard::validate_zip_archive_guarded;
 use crate::{ExtractError, ExtractInput, ExtractResult, ExtractStatus, FileExtractor, SniffResult};
 
 /// Zero-indexed inclusive spreadsheet cell range parsed from A1 notation.
@@ -223,6 +224,17 @@ fn extract_csv(
     })
 }
 
+fn guard_zip_backed_workbook(bytes: &[u8]) -> Result<(), ExtractError> {
+    if bytes.len() >= 4
+        && bytes[0] == b'P'
+        && bytes[1] == b'K'
+        && matches!((bytes[2], bytes[3]), (3, 4) | (5, 6) | (7, 8))
+    {
+        validate_zip_archive_guarded(bytes)?;
+    }
+    Ok(())
+}
+
 fn extract_workbook(
     sniff: &SniffResult,
     bytes: &[u8],
@@ -230,6 +242,7 @@ fn extract_workbook(
     max_cells: usize,
     a1: Option<A1Range>,
 ) -> Result<ExtractResult, ExtractError> {
+    guard_zip_backed_workbook(bytes)?;
     let mut workbook = open_workbook_auto_from_rs(Cursor::new(bytes))
         .map_err(|e| ExtractError::MalformedContent(format!("spreadsheet open failed: {e}")))?;
 
@@ -425,6 +438,7 @@ impl FileExtractor for SpreadsheetExtractor {
         if sniff.media_type == "text/csv" {
             probe.sheet_names = vec!["CSV".to_owned()];
         } else {
+            guard_zip_backed_workbook(bytes)?;
             let workbook = open_workbook_auto_from_rs(Cursor::new(bytes)).map_err(|e| {
                 ExtractError::MalformedContent(format!("spreadsheet open failed: {e}"))
             })?;

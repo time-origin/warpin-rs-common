@@ -116,6 +116,26 @@ fn presign_put_rejects_invalid_keys_and_ttl_bounds() {
             )
             .is_err()
     );
+    // Sub-second expiry that truncates to current second MUST be rejected (deterministic across second boundary)
+    let mut now = SystemTime::now();
+    if now
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap()
+        .subsec_millis()
+        >= 900
+    {
+        std::thread::sleep(Duration::from_millis(120));
+        now = SystemTime::now();
+    }
+    assert!(
+        store
+            .presign_put(
+                &ObjectPath::from("valid/a.bin"),
+                None,
+                now + Duration::from_micros(100),
+            )
+            .is_err()
+    );
 
     // Invalid content_type (CRLF injection or empty) rejected
     assert!(

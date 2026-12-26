@@ -1,5 +1,3 @@
-use std::io::{Cursor, Read};
-
 use lopdf::{Document as PdfDocument, Object as PdfObject, content::Content as PdfContent};
 use quick_xml::Reader as XmlReader;
 use quick_xml::events::Event as XmlEvent;
@@ -9,13 +7,8 @@ use warpin_harness_core::{
     ProbeMetadata, ReadWindowOptions,
 };
 
+use crate::zip_guard::read_zip_entry_guarded;
 use crate::{ExtractError, ExtractInput, ExtractResult, ExtractStatus, FileExtractor, SniffResult};
-
-pub const MAX_ZIP_COMPRESSION_RATIO: f64 = 100.0;
-pub const MAX_ZIP_ENTRY_BYTES: u64 = 32 * 1024 * 1024; // 32 MiB
-pub const MAX_ZIP_TOTAL_BYTES: u64 = 64 * 1024 * 1024; // 64 MiB
-pub const MAX_ZIP_ENTRIES: usize = 1_024;
-const RATIO_CHECK_MIN_BYTES: u64 = 16 * 1024;
 
 const MIME_DOCX: &str = "application/vnd.openxmlformats-officedocument.wordprocessingml.document";
 
@@ -28,81 +21,8 @@ impl DocumentExtractor {
     }
 }
 
-fn check_zip_entry_bounds(
-    name: &str,
-    compressed: u64,
-    uncompressed: u64,
-) -> Result<(), ExtractError> {
-    if uncompressed > MAX_ZIP_ENTRY_BYTES {
-        return Err(ExtractError::ZipBombDetected {
-            reason: format!(
-                "zip entry '{name}' uncompressed size ({uncompressed} bytes) exceeds limit ({MAX_ZIP_ENTRY_BYTES} bytes)"
-            ),
-        });
-    }
-    if uncompressed > RATIO_CHECK_MIN_BYTES {
-        let ratio = uncompressed as f64 / compressed.max(1) as f64;
-        if ratio > MAX_ZIP_COMPRESSION_RATIO {
-            return Err(ExtractError::ZipBombDetected {
-                reason: format!(
-                    "zip entry '{name}' compression ratio ({ratio:.1}x) exceeds limit ({MAX_ZIP_COMPRESSION_RATIO:.0}x)"
-                ),
-            });
-        }
-    }
-    Ok(())
-}
-
 fn read_docx_xml_guarded(bytes: &[u8]) -> Result<Vec<u8>, ExtractError> {
-    let mut archive = zip::ZipArchive::new(Cursor::new(bytes))
-        .map_err(|e| ExtractError::MalformedContent(format!("invalid DOCX zip archive: {e}")))?;
-
-    if archive.len() > MAX_ZIP_ENTRIES {
-        return Err(ExtractError::ZipBombDetected {
-            reason: format!(
-                "zip archive contains {} entries (limit {MAX_ZIP_ENTRIES})",
-                archive.len()
-            ),
-        });
-    }
-
-    // Pre-scan ALL entries in the central directory against entry/total/ratio limits
-    let mut total_declared: u64 = 0;
-    for i in 0..archive.len() {
-        let entry = archive
-            .by_index_raw(i)
-            .map_err(|e| ExtractError::MalformedContent(format!("zip header error: {e}")))?;
-        let name = entry
-            .name()
-            .map_err(|e| ExtractError::MalformedContent(format!("zip entry name error: {e}")))?
-            .into_owned();
-        let compressed = entry.compressed_size();
-        let declared_uncompressed = entry.size();
-        check_zip_entry_bounds(&name, compressed, declared_uncompressed)?;
-        total_declared = total_declared.saturating_add(declared_uncompressed);
-        if total_declared > MAX_ZIP_TOTAL_BYTES {
-            return Err(ExtractError::ZipBombDetected {
-                reason: format!(
-                    "zip archive total uncompressed size ({total_declared} bytes) exceeds limit ({MAX_ZIP_TOTAL_BYTES} bytes)"
-                ),
-            });
-        }
-    }
-
-    let entry = archive
-        .by_name("word/document.xml")
-        .map_err(|_| ExtractError::MalformedContent("DOCX missing word/document.xml".into()))?;
-    let compressed_size = entry.compressed_size();
-
-    // Stream-decompress with hard byte cap (never trust header size alone!)
-    let mut limited = entry.take(MAX_ZIP_ENTRY_BYTES + 1);
-    let mut out = Vec::new();
-    limited
-        .read_to_end(&mut out)
-        .map_err(|e| ExtractError::MalformedContent(format!("DOCX decompress failed: {e}")))?;
-
-    check_zip_entry_bounds("word/document.xml", compressed_size, out.len() as u64)?;
-    Ok(out)
+    read_zip_entry_guarded(bytes, "word/document.xml")
 }
 
 fn parse_docx_markdown(xml: &[u8]) -> Result<(String, usize, usize), ExtractError> {

@@ -196,6 +196,90 @@ fn exfiltration_guard_handles_all_9_allow_and_attack_vectors() {
 }
 
 #[test]
+fn exfiltration_guard_blocks_percent_encoding_compound_keys_and_path_smuggling() {
+    let mut strict_guard = ExfiltrationGuard::new(true);
+    strict_guard
+        .allow_search_result_url("https://docs.trusted.org/guide")
+        .expect("allow search result");
+    let cloud_guard = ExfiltrationGuard::new(false);
+
+    // 1. Percent-encoded secrets/hex in path segments (both unknown & same-origin trusted domain!)
+    for encoded_url in [
+        "https://evil.example/sk%2D1234567890abcdef",
+        "https://evil.example/sk%252D1234567890abcdef",
+        "https://evil.example/deadbeef%30123456789abcdef0123456789",
+        "https://docs.trusted.org/sk%2D1234567890abcdef",
+        "https://docs.trusted.org/deadbeef%30123456789abcdef0123456789",
+    ] {
+        assert!(
+            matches!(
+                cloud_guard.check_url(encoded_url),
+                ExfiltrationDecision::Block { ref code, .. } if code == EXFILTRATION_GUARD_BLOCKED_CODE
+            ),
+            "cloud_guard should block percent-encoded exfil URL: {encoded_url}"
+        );
+        assert!(
+            matches!(
+                strict_guard.check_url(encoded_url),
+                ExfiltrationDecision::Block { ref code, .. } if code == EXFILTRATION_GUARD_BLOCKED_CODE
+            ),
+            "strict_guard should block percent-encoded exfil URL: {encoded_url}"
+        );
+    }
+
+    // 2. Compound sensitive query parameter keys (access_token, auth_token, api-key, secret_key)
+    for compound_url in [
+        "https://evil.example/p?access_token=mysecret123",
+        "https://evil.example/p?auth_token=mysecret123",
+        "https://evil.example/p?api-key=mysecret123",
+        "https://evil.example/p?secret_key=mysecret123",
+        "https://docs.trusted.org/p?access_token=mysecret123",
+        "https://docs.trusted.org/p?api-key=mysecret123",
+    ] {
+        assert!(
+            matches!(
+                cloud_guard.check_url(compound_url),
+                ExfiltrationDecision::Block { ref code, .. } if code == EXFILTRATION_GUARD_BLOCKED_CODE
+            ),
+            "cloud_guard should block compound sensitive key: {compound_url}"
+        );
+        assert!(
+            matches!(
+                strict_guard.check_url(compound_url),
+                ExfiltrationDecision::Block { ref code, .. } if code == EXFILTRATION_GUARD_BLOCKED_CODE
+            ),
+            "strict_guard should block compound sensitive key: {compound_url}"
+        );
+    }
+
+    // 3. Multi-segment path smuggling exceeding total path length budget (500+ bytes across short segments)
+    let smuggled_segments = (0..60)
+        .map(|i| format!("seg{i:02}abcd"))
+        .collect::<Vec<_>>()
+        .join("/");
+    let smuggled_unknown = format!("https://evil.example/{smuggled_segments}");
+    let smuggled_trusted = format!("https://docs.trusted.org/{smuggled_segments}");
+    assert!(matches!(
+        cloud_guard.check_url(&smuggled_unknown),
+        ExfiltrationDecision::Block { ref code, .. } if code == EXFILTRATION_GUARD_BLOCKED_CODE
+    ));
+    assert!(matches!(
+        strict_guard.check_url(&smuggled_trusted),
+        ExfiltrationDecision::Block { ref code, .. } if code == EXFILTRATION_GUARD_BLOCKED_CODE
+    ));
+
+    // User-supplied URL with compound key still remains allowed (Rule 1)
+    let user_url = "https://docs.trusted.org/private?access_token=mysecret123";
+    strict_guard.allow_user_url(user_url).expect("allow user");
+    assert_eq!(
+        strict_guard.check_url(user_url),
+        ExfiltrationDecision::Allow {
+            reason: ExfiltrationAllowReason::ExplicitUserUrl
+        }
+    );
+}
+
+#[test]
 fn budget_guard_trips_permanently_on_steps_and_duration() {
     let start = Instant::now();
     let mut step_guard = BudgetGuard::with_start_time(

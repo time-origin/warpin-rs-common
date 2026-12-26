@@ -715,3 +715,147 @@ async fn content_extract_tool_registers_and_executes_in_harness_registry() {
     assert_eq!(out.trust_boundary, TrustBoundary::TrustedLocal);
     assert!(out.data["content_text"].as_str().unwrap().contains("Hello"));
 }
+
+fn make_zip_bomb_xlsx(uncompressed_size: usize) -> Vec<u8> {
+    let mut buf = Cursor::new(Vec::new());
+    {
+        let mut zw = zip::ZipWriter::new(&mut buf);
+        let opts =
+            SimpleFileOptions::default().compression_method(zip::CompressionMethod::Deflated);
+        zw.start_file("[Content_Types].xml", opts).unwrap();
+        zw.write_all(br#"<Types/>"#).unwrap();
+        zw.start_file("xl/workbook.xml", opts).unwrap();
+        zw.write_all(br#"<workbook/>"#).unwrap();
+        zw.start_file("xl/worksheets/sheet1.xml", opts).unwrap();
+        let chunk = vec![b'0'; 64 * 1024];
+        let mut remaining = uncompressed_size;
+        while remaining > 0 {
+            let n = remaining.min(chunk.len());
+            zw.write_all(&chunk[..n]).unwrap();
+            remaining -= n;
+        }
+        zw.finish().unwrap();
+    }
+    buf.into_inner()
+}
+
+/// Patches the ZIP central directory & local file header uncompressed/compressed size fields
+/// for a target filename to simulate a malicious header-spoofed zip bomb.
+fn spoof_zip_entry_sizes(
+    mut archive_bytes: Vec<u8>,
+    entry_name: &[u8],
+    spoof_compressed: Option<u32>,
+    spoof_uncompressed: Option<u32>,
+) -> Vec<u8> {
+    // Patch Central Directory File Header (PK\x01\x02):
+    // compressed_size at +20..+24, uncompressed_size at +24..+28, name starts at +46
+    let mut i = 0;
+    while i + 46 + entry_name.len() <= archive_bytes.len() {
+        if &archive_bytes[i..i + 4] == b"PK\x01\x02" {
+            let name_len =
+                u16::from_le_bytes([archive_bytes[i + 28], archive_bytes[i + 29]]) as usize;
+            if i + 46 + name_len <= archive_bytes.len()
+                && &archive_bytes[i + 46..i + 46 + name_len] == entry_name
+            {
+                if let Some(c) = spoof_compressed {
+                    archive_bytes[i + 20..i + 24].copy_from_slice(&c.to_le_bytes());
+                }
+                if let Some(u) = spoof_uncompressed {
+                    archive_bytes[i + 24..i + 28].copy_from_slice(&u.to_le_bytes());
+                }
+            }
+        }
+        if &archive_bytes[i..i + 4] == b"PK\x03\x04" {
+            let name_len =
+                u16::from_le_bytes([archive_bytes[i + 26], archive_bytes[i + 27]]) as usize;
+            if i + 30 + name_len <= archive_bytes.len()
+                && &archive_bytes[i + 30..i + 30 + name_len] == entry_name
+            {
+                if let Some(c) = spoof_compressed {
+                    archive_bytes[i + 18..i + 22].copy_from_slice(&c.to_le_bytes());
+                }
+                if let Some(u) = spoof_uncompressed {
+                    archive_bytes[i + 22..i + 26].copy_from_slice(&u.to_le_bytes());
+                }
+            }
+        }
+        i += 1;
+    }
+    archive_bytes
+}
+
+#[test]
+fn zip_bomb_guards_block_xlsx_and_spoofed_header_docx_and_oversized_images() {
+    let registry = ExtractorRegistry::default_registry();
+
+    // 1. XLSX Zip-Bomb MUST be rejected by BOTH probe() and extract() BEFORE calamine allocates
+    let xlsx_bomb = make_zip_bomb_xlsx(5 * 1024 * 1024);
+    assert!(
+        matches!(
+            registry.probe(Some("bomb.xlsx"), None, &xlsx_bomb),
+            Err(ExtractError::ZipBombDetected { .. })
+        ),
+        "probe() must reject XLSX zip bomb"
+    );
+    assert!(
+        matches!(
+            registry.extract(&ExtractInput {
+                file_name: Some("bomb.xlsx"),
+                declared_mime: None,
+                bytes: &xlsx_bomb,
+                window: None,
+            }),
+            Err(ExtractError::ZipBombDetected { .. })
+        ),
+        "extract() must reject XLSX zip bomb"
+    );
+
+    // 2. Spoofed-header DOCX zip bomb: central directory claims tiny uncompressed_size=100 while stream expands to 5 MiB
+    let base_bomb = make_zip_bomb_docx(5 * 1024 * 1024);
+    let spoofed_uncompressed =
+        spoof_zip_entry_sizes(base_bomb.clone(), b"word/document.xml", None, Some(100));
+    let res1 = registry.extract(&ExtractInput {
+        file_name: Some("spoofed_uncompressed.docx"),
+        declared_mime: None,
+        bytes: &spoofed_uncompressed,
+        window: None,
+    });
+    assert!(
+        matches!(res1, Err(ExtractError::ZipBombDetected { .. })),
+        "spoofed uncompressed_size zip bomb must be rejected via streaming cap, got {res1:?}"
+    );
+
+    // 3. Spoofed-header DOCX zip bomb: central directory forges compressed_size > archive_len (e.g. 500 KiB on ~5 KiB file)
+    let spoofed_compressed = spoof_zip_entry_sizes(
+        base_bomb,
+        b"word/document.xml",
+        Some(500_000),
+        Some(1_000_000),
+    );
+    let res2 = registry.extract(&ExtractInput {
+        file_name: Some("spoofed_compressed.docx"),
+        declared_mime: None,
+        bytes: &spoofed_compressed,
+        window: None,
+    });
+    assert!(
+        matches!(res2, Err(ExtractError::ZipBombDetected { .. })),
+        "forged compressed_size > archive.len() must be rejected, got {res2:?}"
+    );
+
+    // 4. Oversized PNG IHDR claiming 20_000 x 20_000 dimensions MUST fail decode limits without allocating
+    let mut forged_png = make_png(8, 8);
+    // PNG IHDR starts at byte 8: 4-byte length + "IHDR" + 4-byte width (bytes 16..20) + 4-byte height (bytes 20..24)
+    forged_png[16..20].copy_from_slice(&20_000u32.to_be_bytes());
+    forged_png[20..24].copy_from_slice(&20_000u32.to_be_bytes());
+    let img_res = registry.extract(&ExtractInput {
+        file_name: Some("giant.png"),
+        declared_mime: Some("image/png"),
+        bytes: &forged_png,
+        window: None,
+    });
+    assert!(
+        matches!(img_res, Err(ExtractError::MalformedContent(_))),
+        "oversized PNG dimensions must fail bounded image::Limits, got {img_res:?}"
+    );
+}

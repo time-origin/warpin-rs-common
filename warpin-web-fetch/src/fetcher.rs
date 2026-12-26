@@ -62,6 +62,7 @@ impl WebFetcher {
     fn with_guard(config: WebFetcherConfig, guard: SsrfGuard) -> Result<Self, WebFetchError> {
         let resolver = Arc::new(SsrfDnsResolver::new(guard.clone()));
         let client = reqwest::Client::builder()
+            .no_proxy()
             .connect_timeout(config.connect_timeout)
             .timeout(config.request_timeout)
             .redirect(reqwest::redirect::Policy::none())

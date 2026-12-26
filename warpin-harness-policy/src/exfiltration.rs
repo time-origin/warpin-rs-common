@@ -40,6 +40,7 @@ pub enum PolicyError {
 pub struct ExfiltrationConfig {
     pub max_unknown_query_len: usize,
     pub max_unknown_path_segment_len: usize,
+    pub max_unknown_path_len: usize,
     pub strict_allowlist_for_local_access: bool,
 }
 
@@ -48,6 +49,7 @@ impl Default for ExfiltrationConfig {
         Self {
             max_unknown_query_len: 64,
             max_unknown_path_segment_len: 80,
+            max_unknown_path_len: 256,
             strict_allowlist_for_local_access: true,
         }
     }
@@ -235,6 +237,54 @@ fn base64_blob_regex() -> &'static Regex {
     RE.get_or_init(|| Regex::new(r"^[A-Za-z0-9+/_=-]{28,}$").expect("valid b64 regex"))
 }
 
+fn hex_val(byte: u8) -> Option<u8> {
+    match byte {
+        b'0'..=b'9' => Some(byte - b'0'),
+        b'a'..=b'f' => Some(byte - b'a' + 10),
+        b'A'..=b'F' => Some(byte - b'A' + 10),
+        _ => None,
+    }
+}
+
+fn percent_decode_once(input: &str) -> String {
+    let bytes = input.as_bytes();
+    let mut out = Vec::with_capacity(bytes.len());
+    let mut i = 0;
+    while i < bytes.len() {
+        if bytes[i] == b'%'
+            && i + 2 < bytes.len()
+            && let (Some(hi), Some(lo)) = (hex_val(bytes[i + 1]), hex_val(bytes[i + 2]))
+        {
+            out.push((hi << 4) | lo);
+            i += 3;
+            continue;
+        }
+        out.push(bytes[i]);
+        i += 1;
+    }
+    String::from_utf8_lossy(&out).into_owned()
+}
+
+/// Decodes percent-encoding up to two passes to catch single and double percent-encoded smuggling.
+fn percent_decode_nested(input: &str) -> String {
+    let first = percent_decode_once(input);
+    if first == input {
+        return first;
+    }
+    percent_decode_once(&first)
+}
+
+fn is_sensitive_param_key(key: &str) -> bool {
+    let decoded = percent_decode_nested(key).trim().to_ascii_lowercase();
+    if SENSITIVE_PARAM_KEYS.contains(&decoded.as_str()) {
+        return true;
+    }
+    decoded
+        .split(['_', '-', '.'])
+        .filter(|tok| !tok.is_empty())
+        .any(|tok| SENSITIVE_PARAM_KEYS.contains(&tok))
+}
+
 fn looks_like_encoded_blob(value: &str) -> bool {
     let v = value.trim();
     if hex_blob_regex().is_match(v) {
@@ -251,6 +301,14 @@ fn looks_like_encoded_blob(value: &str) -> bool {
     false
 }
 
+fn matches_secret_or_blob(raw: &str) -> bool {
+    if secret_regex().is_match(raw) || looks_like_encoded_blob(raw) {
+        return true;
+    }
+    let decoded = percent_decode_nested(raw);
+    decoded != raw && (secret_regex().is_match(&decoded) || looks_like_encoded_blob(&decoded))
+}
+
 fn detect_exfiltration_signal(url: &Url, config: &ExfiltrationConfig) -> Option<String> {
     // 1. Subdomain DNS-tunneling / encoded label check
     if let Some(host) = url.host_str() {
@@ -263,7 +321,7 @@ fn detect_exfiltration_signal(url: &Url, config: &ExfiltrationConfig) -> Option<
         }
     }
 
-    // 2. Query string length & parameter inspection
+    // 2. Query string length & parameter inspection (including compound keys and percent-decoded values)
     if let Some(query) = url.query() {
         if query.len() > config.max_unknown_query_len {
             return Some(format!(
@@ -272,32 +330,50 @@ fn detect_exfiltration_signal(url: &Url, config: &ExfiltrationConfig) -> Option<
                 config.max_unknown_query_len
             ));
         }
-        if secret_regex().is_match(query) {
+        let decoded_query = percent_decode_nested(query);
+        if secret_regex().is_match(query) || secret_regex().is_match(&decoded_query) {
             return Some("query matches known credential/token pattern".into());
         }
         for (k, v) in url.query_pairs() {
-            let key_lower = k.trim().to_ascii_lowercase();
             let val = v.trim();
-            if SENSITIVE_PARAM_KEYS.contains(&key_lower.as_str()) && val.len() >= 6 {
-                return Some(format!("sensitive query parameter '{key_lower}'"));
+            if is_sensitive_param_key(&k) && val.len() >= 6 {
+                return Some(format!("sensitive query parameter '{k}'"));
             }
-            if secret_regex().is_match(val) || looks_like_encoded_blob(val) {
+            if matches_secret_or_blob(val) {
                 return Some(format!("encoded or secret-like value in query param '{k}'"));
             }
         }
     }
 
-    // 3. Path segment inspection
+    // 3. Total path length & per-segment inspection (raw + percent-decoded)
+    let raw_path = url.path();
+    let decoded_path = percent_decode_nested(raw_path);
+    if raw_path.len() > config.max_unknown_path_len
+        || decoded_path.len() > config.max_unknown_path_len
+    {
+        return Some(format!(
+            "URL path length ({}) exceeds limit ({})",
+            raw_path.len().max(decoded_path.len()),
+            config.max_unknown_path_len
+        ));
+    }
+    if secret_regex().is_match(raw_path) || secret_regex().is_match(&decoded_path) {
+        return Some("URL path matches known credential/token pattern".into());
+    }
+
     if let Some(segments) = url.path_segments() {
         for seg in segments {
-            if seg.len() > config.max_unknown_path_segment_len {
+            let decoded_seg = percent_decode_nested(seg);
+            if seg.len() > config.max_unknown_path_segment_len
+                || decoded_seg.len() > config.max_unknown_path_segment_len
+            {
                 return Some(format!(
                     "path segment length ({}) exceeds limit ({})",
-                    seg.len(),
+                    seg.len().max(decoded_seg.len()),
                     config.max_unknown_path_segment_len
                 ));
             }
-            if secret_regex().is_match(seg) || looks_like_encoded_blob(seg) {
+            if matches_secret_or_blob(seg) {
                 return Some("encoded or secret-like blob in URL path".into());
             }
         }

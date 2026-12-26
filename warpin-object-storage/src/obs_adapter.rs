@@ -361,6 +361,17 @@ impl ObsObjectStore {
         if ttl > MAX_PRESIGN_PUT_TTL {
             return Err(error("OBS presigned PUT TTL exceeds maximum allowed window"));
         }
+        let now_secs = now
+            .duration_since(UNIX_EPOCH)
+            .map_err(|_| error("system clock is invalid"))?
+            .as_secs();
+        let expires = expires_at
+            .duration_since(UNIX_EPOCH)
+            .map_err(|_| error("OBS URL expiry is invalid"))?
+            .as_secs();
+        if expires <= now_secs {
+            return Err(error("OBS URL expiry must be at least 1 whole second in the future"));
+        }
         let mut required_headers = BTreeMap::new();
         let signed_content_type = match content_type {
             Some(ct) => {
@@ -375,10 +386,6 @@ impl ObsObjectStore {
             }
             None => String::new(),
         };
-        let expires = expires_at
-            .duration_since(UNIX_EPOCH)
-            .map_err(|_| error("OBS URL expiry is invalid"))?
-            .as_secs();
         let (mut url, mut resource) = self.target(key, None)?;
         if let Some(token) = &self.credentials.security_token {
             resource.push_str("?x-obs-security-token=");

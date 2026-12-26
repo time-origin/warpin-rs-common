@@ -13,6 +13,8 @@ use crate::{ExtractError, ExtractInput, ExtractResult, ExtractStatus, FileExtrac
 pub const IMAGE_MAX_EDGE_LOW: u32 = 768;
 pub const IMAGE_MAX_EDGE_MEDIUM: u32 = 1280;
 pub const IMAGE_MAX_EDGE_HIGH: u32 = 2048;
+pub const IMAGE_MAX_DECODE_DIMENSION: u32 = 16_384;
+pub const IMAGE_MAX_DECODE_ALLOC_BYTES: u64 = 64 * 1024 * 1024; // 64 MiB
 
 #[derive(Clone, Copy, Debug, Default)]
 pub struct ImageNormalizer;
@@ -55,7 +57,14 @@ fn verify_and_decode(
         )));
     }
 
-    let mut decoder = ImageReader::with_format(Cursor::new(bytes), guessed)
+    let mut limits = image::Limits::default();
+    limits.max_image_width = Some(IMAGE_MAX_DECODE_DIMENSION);
+    limits.max_image_height = Some(IMAGE_MAX_DECODE_DIMENSION);
+    limits.max_alloc = Some(IMAGE_MAX_DECODE_ALLOC_BYTES);
+
+    let mut reader = ImageReader::with_format(Cursor::new(bytes), guessed);
+    reader.limits(limits);
+    let mut decoder = reader
         .into_decoder()
         .map_err(|e| ExtractError::MalformedContent(format!("image decoder init failed: {e}")))?;
     let orientation = decoder

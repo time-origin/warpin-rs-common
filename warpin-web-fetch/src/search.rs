@@ -1,3 +1,4 @@
+use std::fmt;
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -83,11 +84,21 @@ fn normalized_query(req: &SearchRequest) -> Result<(String, usize), WebFetchErro
     Ok((effective_query, count))
 }
 
-#[derive(Clone, Debug)]
+#[derive(Clone)]
 pub struct BochaSearchProvider {
     api_key: String,
     base_url: String,
     timeout: Duration,
+}
+
+impl fmt::Debug for BochaSearchProvider {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("BochaSearchProvider")
+            .field("api_key", &"[REDACTED]")
+            .field("base_url", &self.base_url)
+            .field("timeout", &self.timeout)
+            .finish()
+    }
 }
 
 impl BochaSearchProvider {
@@ -212,11 +223,21 @@ impl SearchProvider for BochaSearchProvider {
     }
 }
 
-#[derive(Clone, Debug)]
+#[derive(Clone)]
 pub struct TavilySearchProvider {
     api_key: String,
     base_url: String,
     timeout: Duration,
+}
+
+impl fmt::Debug for TavilySearchProvider {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("TavilySearchProvider")
+            .field("api_key", &"[REDACTED]")
+            .field("base_url", &self.base_url)
+            .field("timeout", &self.timeout)
+            .finish()
+    }
 }
 
 impl TavilySearchProvider {
@@ -341,11 +362,21 @@ impl SearchProvider for TavilySearchProvider {
     }
 }
 
-#[derive(Clone, Debug)]
+#[derive(Clone)]
 pub struct BraveSearchProvider {
     api_key: String,
     base_url: String,
     timeout: Duration,
+}
+
+impl fmt::Debug for BraveSearchProvider {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("BraveSearchProvider")
+            .field("api_key", &"[REDACTED]")
+            .field("base_url", &self.base_url)
+            .field("timeout", &self.timeout)
+            .finish()
+    }
 }
 
 impl BraveSearchProvider {
