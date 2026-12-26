@@ -1,0 +1,32 @@
+[package]
+name = "warpin-web-fetch"
+version = "0.1.0"
+edition.workspace = true
+license.workspace = true
+authors.workspace = true
+repository.workspace = true
+description = "Pluggable web search providers, connection-layer SSRF guard, HTML-to-Markdown extraction, and tenant-scoped LRU caching for the Warpin Harness SDK"
+readme = "README.md"
+keywords = ["web-search", "ssrf", "readability", "markdown", "harness"]
+categories = ["web-programming::http-client", "parsing"]
+include = ["src/**", "tests/**", "Cargo.toml", "LICENSE", "README.md"]
+
+[dependencies]
+async-trait.workspace = true
+bytes.workspace = true
+chrono.workspace = true
+futures.workspace = true
+lru = "0.19"
+regex = "1.13"
+reqwest = { workspace = true, features = ["stream"] }
+scraper = { version = "0.29", default-features = false, features = ["errors"] }
+serde.workspace = true
+serde_json.workspace = true
+thiserror.workspace = true
+tokio.workspace = true
+tracing.workspace = true
+url.workspace = true
+warpin-harness-core.workspace = true
+
+[dev-dependencies]
+axum.workspace = true

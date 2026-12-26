@@ -20,6 +20,10 @@ members = [
     "warpin-mqtt",
     "warpin-modbus",
     "ai-platform-api",
+    "warpin-harness-core",
+    "warpin-harness-policy",
+    "warpin-content-extract",
+    "warpin-web-fetch",
 ]
 
 [workspace.package]
@@ -97,6 +101,10 @@ warpin-http   = { path = "warpin-http",   version = "0.2.12" }
 warpin-dingtalk = { path = "warpin-dingtalk", version = "0.2.11" }
 warpin-integrity = { path = "warpin-integrity", version = "0.2.12" }
 warpin-storage = { path = "warpin-storage", version = "0.2.11" }
+warpin-harness-core = { path = "warpin-harness-core", version = "0.1.0" }
+warpin-harness-policy = { path = "warpin-harness-policy", version = "0.1.0" }
+warpin-content-extract = { path = "warpin-content-extract", version = "0.1.0" }
+warpin-web-fetch = { path = "warpin-web-fetch", version = "0.1.0" }
 
 # Protocol adapters retain their distinct delivery semantics.
 rumqttc = { version = "0.25.1", default-features = false, features = ["use-native-tls"] }

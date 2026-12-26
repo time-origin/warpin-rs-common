@@ -82,6 +82,34 @@ impl fmt::Display for ObsObjectStore {
     }
 }
 
+/// Maximum allowed TTL for short-lived presigned PUT URLs (1 hour).
+pub const MAX_PRESIGN_PUT_TTL: Duration = Duration::from_secs(3600);
+
+/// A short-lived presigned upload credential. Its Debug representation never reveals the URL.
+pub struct ObsUploadUrl {
+    url: Url,
+    pub expires_at: SystemTime,
+    required_headers: BTreeMap<String, String>,
+}
+impl ObsUploadUrl {
+    pub fn url(&self) -> &Url {
+        &self.url
+    }
+
+    pub fn required_headers(&self) -> &BTreeMap<String, String> {
+        &self.required_headers
+    }
+}
+impl fmt::Debug for ObsUploadUrl {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("ObsUploadUrl")
+            .field("url", &"[REDACTED]")
+            .field("expires_at", &self.expires_at)
+            .field("required_header_count", &self.required_headers.len())
+            .finish()
+    }
+}
+
 /// A short-lived access credential. Its Debug representation never reveals the URL.
 pub struct ObsDownloadUrl {
     url: Url,
@@ -314,6 +342,105 @@ impl ObsObjectStore {
             .append_pair("Signature", &signature);
         Ok(ObsDownloadUrl { url, expires_at })
     }
+
+    /// Issues a short-lived Huawei OBS presigned `PUT` URL with strict key, content-type, and TTL validation.
+    pub fn presign_put(
+        &self,
+        key: &Path,
+        content_type: Option<&str>,
+        expires_at: SystemTime,
+    ) -> object_store::Result<ObsUploadUrl> {
+        validate_presign_key(key.as_ref())?;
+        let now = SystemTime::now();
+        if expires_at <= now {
+            return Err(error("OBS URL expiry must be in the future"));
+        }
+        let ttl = expires_at
+            .duration_since(now)
+            .map_err(|_| error("OBS URL expiry is invalid"))?;
+        if ttl > MAX_PRESIGN_PUT_TTL {
+            return Err(error("OBS presigned PUT TTL exceeds maximum allowed window"));
+        }
+        let mut required_headers = BTreeMap::new();
+        let signed_content_type = match content_type {
+            Some(ct) => {
+                let ct = ct.trim();
+                if ct.is_empty() || !ct.is_ascii() || ct.bytes().any(|b| b.is_ascii_control()) {
+                    return Err(error("OBS presigned PUT content-type is invalid"));
+                }
+                // Verify it is a valid HTTP header value (rejects CRLF / invalid bytes)
+                let _ = header(ct)?;
+                required_headers.insert("content-type".to_owned(), ct.to_owned());
+                ct.to_owned()
+            }
+            None => String::new(),
+        };
+        let expires = expires_at
+            .duration_since(UNIX_EPOCH)
+            .map_err(|_| error("OBS URL expiry is invalid"))?
+            .as_secs();
+        let (mut url, mut resource) = self.target(key, None)?;
+        if let Some(token) = &self.credentials.security_token {
+            resource.push_str("?x-obs-security-token=");
+            resource.push_str(token);
+            url.query_pairs_mut()
+                .append_pair("x-obs-security-token", token);
+        }
+        let canonical = format!("PUT\n\n{signed_content_type}\n{expires}\n{resource}");
+        let signature = self.signature(&canonical)?;
+        url.query_pairs_mut()
+            .append_pair("AccessKeyId", &self.credentials.access_key_id)
+            .append_pair("Expires", &expires.to_string())
+            .append_pair("Signature", &signature);
+        Ok(ObsUploadUrl {
+            url,
+            expires_at,
+            required_headers,
+        })
+    }
+
+    /// Validates a raw bucket-relative key string (rejecting empty keys, `..`, leading/trailing slashes,
+    /// backslashes, and control characters) and TTL before issuing a presigned `PUT` URL.
+    pub fn presign_put_key(
+        &self,
+        raw_key: &str,
+        content_type: Option<&str>,
+        ttl: Duration,
+    ) -> object_store::Result<ObsUploadUrl> {
+        validate_presign_key(raw_key)?;
+        if ttl.is_zero() || ttl > MAX_PRESIGN_PUT_TTL {
+            return Err(error("OBS presigned PUT TTL is out of bounds"));
+        }
+        let path = Path::parse(raw_key).map_err(|_| error("OBS object key is invalid"))?;
+        let expires_at = SystemTime::now()
+            .checked_add(ttl)
+            .ok_or_else(|| error("OBS URL expiry overflow"))?;
+        self.presign_put(&path, content_type, expires_at)
+    }
+
+    /// Reads at most `max_bytes` from byte 0 using HTTP Range without buffering the full object.
+    pub async fn read_head_range(
+        &self,
+        key: &Path,
+        version: Option<&str>,
+        max_bytes: u64,
+    ) -> object_store::Result<Bytes> {
+        validate_presign_key(key.as_ref())?;
+        if max_bytes == 0 {
+            return Err(error("OBS head range max_bytes must be non-zero"));
+        }
+        let result = self
+            .get_opts(
+                key,
+                GetOptions {
+                    range: Some(object_store::GetRange::Bounded(0..max_bytes)),
+                    version: version.map(str::to_owned),
+                    ..Default::default()
+                },
+            )
+            .await?;
+        result.bytes().await
+    }
 }
 
 #[async_trait]
@@ -520,6 +647,23 @@ impl ObjectStore for ObsObjectStore {
     async fn copy_opts(&self, _: &Path, _: &Path, _: CopyOptions) -> object_store::Result<()> {
         Err(unsupported("copy"))
     }
+}
+
+fn validate_presign_key(raw_key: &str) -> object_store::Result<()> {
+    if raw_key.is_empty()
+        || raw_key.len() > 1024
+        || raw_key.starts_with('/')
+        || raw_key.ends_with('/')
+        || raw_key.contains("//")
+        || raw_key.contains('\\')
+        || raw_key.bytes().any(|b| b.is_ascii_control())
+        || raw_key
+            .split('/')
+            .any(|seg| seg.is_empty() || matches!(seg, "." | ".."))
+    {
+        return Err(error("OBS object key is invalid"));
+    }
+    Ok(())
 }
 
 fn header(value: &str) -> object_store::Result<HeaderValue> {

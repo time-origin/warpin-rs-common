@@ -154,3 +154,35 @@ async fn actual_http_range_preserves_full_key_and_uses_real_response_range() {
     // The ObjectStore convenience methods use the same implementation.
     let _trait_object: &dyn ObjectStore = &store;
 }
+
+#[tokio::test]
+async fn read_head_range_fetches_only_requested_prefix_bytes_without_full_buffer() {
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let address = listener.local_addr().unwrap();
+    let task = tokio::spawn(async move {
+        let (mut socket, _) = listener.accept().await.unwrap();
+        let mut received = Vec::new();
+        let mut buffer = [0; 1024];
+        while !received.windows(4).any(|w| w == b"\r\n\r\n") {
+            let n = socket.read(&mut buffer).await.unwrap();
+            assert_ne!(n, 0);
+            received.extend_from_slice(&buffer[..n]);
+        }
+        let received = String::from_utf8(received).unwrap().to_ascii_lowercase();
+        assert!(received.starts_with("get /tenant/a/big.png "));
+        assert!(received.contains("range: bytes=0-7\r\n"));
+        // Simulate a 10 MiB object where only the first 8 magic bytes are returned
+        let mut response = b"HTTP/1.1 206 Partial Content\r\nContent-Length: 8\r\nContent-Range: bytes 0-7/10485760\r\nLast-Modified: Mon, 09 Nov 2026 10:00:00 GMT\r\nETag: \"png-etag\"\r\nConnection: close\r\n\r\n".to_vec();
+        response.extend_from_slice(b"\x89PNG\r\n\x1a\n");
+        socket.write_all(&response).await.unwrap();
+    });
+    let mut store = store();
+    store.base = Url::parse(&format!("http://{address}/")).unwrap();
+    let head = store
+        .read_head_range(&Path::from("tenant/a/big.png"), None, 8)
+        .await
+        .expect("read_head_range");
+    assert_eq!(head.as_ref(), b"\x89PNG\r\n\x1a\n");
+    task.await.unwrap();
+}

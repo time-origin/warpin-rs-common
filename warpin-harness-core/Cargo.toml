@@ -1,0 +1,23 @@
+[package]
+name = "warpin-harness-core"
+version = "0.1.0"
+edition.workspace = true
+license.workspace = true
+authors.workspace = true
+repository.workspace = true
+description = "Core traits, tool registry, resource envelopes, read window budgets, and scope contracts for the Warpin Harness SDK"
+readme = "README.md"
+keywords = ["agent", "harness", "tools", "sdk", "multimodal"]
+categories = ["development-tools", "api-bindings"]
+include = ["src/**", "tests/**", "Cargo.toml", "LICENSE", "README.md"]
+
+[dependencies]
+async-trait.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+thiserror.workspace = true
+tokio-util.workspace = true
+uuid.workspace = true
+
+[dev-dependencies]
+tokio.workspace = true
