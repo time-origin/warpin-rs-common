@@ -19,6 +19,9 @@ pub enum CodeToolError {
     #[error("direct mutation of .git internals is forbidden: '{path}'")]
     GitInternalMutationForbidden { path: String },
 
+    #[error("direct mutation of .warpin-checkpoints store is forbidden: '{path}'")]
+    CheckpointStoreMutationForbidden { path: String },
+
     #[error("path not found: '{path}'")]
     NotFound { path: String },
 
@@ -115,6 +118,12 @@ impl From<CodeToolError> for HarnessError {
                 code: "GIT_INTERNAL_MUTATION_FORBIDDEN".to_owned(),
                 message: err.to_string(),
             },
+            CodeToolError::CheckpointStoreMutationForbidden { .. } => {
+                HarnessError::PolicyDenied {
+                    code: "CHECKPOINT_STORE_MUTATION_FORBIDDEN".to_owned(),
+                    message: err.to_string(),
+                }
+            }
             CodeToolError::InvalidRoot { .. }
             | CodeToolError::InvalidWorktreeName { .. }
             | CodeToolError::InvalidPath { .. }

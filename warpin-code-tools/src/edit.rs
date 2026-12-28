@@ -1,5 +1,5 @@
-use std::fs::Permissions;
-use std::io::Write;
+use std::fs::{File, Permissions};
+use std::io::{BufReader, Read, Write};
 use std::path::Path;
 
 use serde::{Deserialize, Serialize};
@@ -269,10 +269,7 @@ pub fn write_file(
                         path: resolved.rel_path,
                     });
                 }
-                let raw = std::fs::read(&resolved.abs_path).map_err(|err| {
-                    CodeToolError::io(format!("reading '{}'", resolved.rel_path), err)
-                })?;
-                let actual_sha = sha256_hex(&raw);
+                let actual_sha = sha256_file_streaming(&resolved.abs_path)?;
                 if let Some(expected_raw) = req.expected_sha256.as_deref() {
                     let expected = expected_raw.trim().to_ascii_lowercase();
                     if expected != actual_sha {
@@ -282,7 +279,13 @@ pub fn write_file(
                         });
                     }
                 }
-                let text = String::from_utf8(raw).ok();
+                let text = if meta.len() as usize <= MAX_EDIT_FILE_BYTES {
+                    std::fs::read(&resolved.abs_path)
+                        .ok()
+                        .and_then(|raw| String::from_utf8(raw).ok())
+                } else {
+                    None
+                };
                 (false, Some(actual_sha), text, Some(meta.permissions()))
             }
             Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
@@ -359,9 +362,7 @@ pub fn delete_file(
         .map_err(|err| CodeToolError::io(format!("stat '{}'", resolved.rel_path), err))?;
 
     if meta.file_type().is_file() {
-        let bytes = std::fs::read(&resolved.abs_path)
-            .map_err(|err| CodeToolError::io(format!("reading '{}'", resolved.rel_path), err))?;
-        let actual_sha = sha256_hex(&bytes);
+        let actual_sha = sha256_file_streaming(&resolved.abs_path)?;
         if let Some(expected_raw) = req.expected_sha256.as_deref() {
             let expected = expected_raw.trim().to_ascii_lowercase();
             if expected != actual_sha {
@@ -410,6 +411,24 @@ pub fn delete_file(
 
 pub(crate) fn sha256_hex(bytes: &[u8]) -> String {
     hex::encode(Sha256::digest(bytes))
+}
+
+pub(crate) fn sha256_file_streaming(abs_path: &Path) -> Result<String, CodeToolError> {
+    let file = File::open(abs_path)
+        .map_err(|err| CodeToolError::io(format!("opening '{}' for sha256", abs_path.display()), err))?;
+    let mut reader = BufReader::new(file);
+    let mut hasher = Sha256::new();
+    let mut buf = [0u8; 8_192];
+    loop {
+        let n = reader.read(&mut buf).map_err(|err| {
+            CodeToolError::io(format!("hashing '{}'", abs_path.display()), err)
+        })?;
+        if n == 0 {
+            break;
+        }
+        hasher.update(&buf[..n]);
+    }
+    Ok(hex::encode(hasher.finalize()))
 }
 
 pub(crate) fn atomic_write_bytes(

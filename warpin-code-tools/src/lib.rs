@@ -34,7 +34,9 @@ pub use harness_tool::{
     DeleteFileTool, EditFileTool, FindFilesTool, GitDiffTool, GitStatusTool, GitWorktreeTool,
     ReadFileWindowTool, SearchTextTool, WriteFileTool, register_code_tools,
 };
-pub use jail::{ResolvedPath, WORKTREES_DIR_NAME, WorkspaceJail, validate_worktree_name};
+pub use jail::{
+    CHECKPOINTS_DIR_NAME, ResolvedPath, WORKTREES_DIR_NAME, WorkspaceJail, validate_worktree_name,
+};
 pub use read::{
     CodeOutlineRequest, CodeOutlineResult, DEFAULT_OUTLINE_MAX_SYMBOLS, DEFAULT_READ_MAX_BYTES,
     DEFAULT_READ_MAX_LINES, HARD_OUTLINE_MAX_SYMBOLS, HARD_READ_MAX_BYTES, HARD_READ_MAX_LINES,

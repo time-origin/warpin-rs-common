@@ -9,7 +9,10 @@ use tempfile::TempDir;
 use uuid::Uuid;
 
 use crate::edit::{atomic_write_bytes, sha256_hex};
-use crate::jail::{WORKTREES_DIR_NAME, strip_windows_verbatim_prefix, validate_worktree_name};
+use crate::jail::{
+    CHECKPOINTS_DIR_NAME, WORKTREES_DIR_NAME, parse_rel_components, strip_windows_verbatim_prefix,
+    validate_worktree_name,
+};
 use crate::read::floor_char_boundary;
 use crate::search::collect_workspace_files;
 use crate::{CodeToolError, WorkspaceJail};
@@ -334,10 +337,8 @@ pub fn git_diff(
             args.push((*e).to_owned());
         }
         args.extend(scope_args.iter().cloned());
-        if !clean_paths.is_empty() {
-            args.push("--".to_owned());
-            args.extend(clean_paths.iter().cloned());
-        }
+        args.push("--".to_owned());
+        args.extend(clean_paths.iter().cloned());
         args
     };
 
@@ -395,6 +396,13 @@ pub fn git_worktree(
     req: &GitWorktreeRequest,
 ) -> Result<GitWorktreeResult, CodeToolError> {
     let ctx = resolve_git_context(jail)?;
+    if ctx.main_repo_root != jail.root() && jail.repo_root() != Some(ctx.main_repo_root.as_path())
+    {
+        return Err(CodeToolError::PathEscape {
+            path: ctx.main_repo_root.display().to_string(),
+            reason: "git main repository root is outside workspace jail".to_owned(),
+        });
+    }
 
     match req {
         GitWorktreeRequest::List => {
@@ -442,7 +450,7 @@ pub fn git_worktree(
             }
 
             let target_path = worktrees_dir.join(name);
-            if target_path.exists() {
+            if std::fs::symlink_metadata(&target_path).is_ok() {
                 return Err(CodeToolError::AlreadyExists {
                     path: format!("{WORKTREES_DIR_NAME}/{name}"),
                 });
@@ -498,9 +506,24 @@ pub fn git_worktree(
         GitWorktreeRequest::Remove { name, force } => {
             validate_worktree_name(name)?;
             let target_path = ctx.main_repo_root.join(WORKTREES_DIR_NAME).join(name);
-            if !target_path.exists() {
-                return Err(CodeToolError::NotFound {
+            let target_meta = match std::fs::symlink_metadata(&target_path) {
+                Ok(meta) => meta,
+                Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
+                    return Err(CodeToolError::NotFound {
+                        path: format!("{WORKTREES_DIR_NAME}/{name}"),
+                    });
+                }
+                Err(err) => {
+                    return Err(CodeToolError::io(
+                        format!("inspecting worktree '{name}'"),
+                        err,
+                    ));
+                }
+            };
+            if target_meta.file_type().is_symlink() {
+                return Err(CodeToolError::PathEscape {
                     path: format!("{WORKTREES_DIR_NAME}/{name}"),
+                    reason: "refusing to remove symlinked worktree path".to_owned(),
                 });
             }
             let canonical_target = std::fs::canonicalize(&target_path).map_err(|err| {
@@ -552,6 +575,7 @@ pub fn git_worktree(
             if *force {
                 args.push("--force".to_owned());
             }
+            args.push("--".to_owned());
             args.push(target_arg);
             run_git_bytes(&ctx.main_repo_root, &args, &[])?;
 
@@ -745,6 +769,8 @@ fn checkpoint_restore_git(
             checkpoint_id: checkpoint_id.to_owned(),
         })?;
 
+    validate_git_oid_hex(&target.tree_sha, "tree_sha")?;
+
     // Verify target anonymous tree object still exists in Git ODB.
     let obj_type = run_git_bytes(
         &ctx.work_tree,
@@ -805,19 +831,51 @@ fn checkpoint_restore_git(
     restored_files.sort();
     restored_files.dedup();
 
+    // Preflight-verify ALL paths to be removed or checked out have no symlinked ancestor dirs.
+    let target_tree_bytes = run_git_bytes(
+        &ctx.work_tree,
+        &[
+            "-c",
+            "core.quotepath=false",
+            "ls-tree",
+            "-r",
+            "--name-only",
+            "-z",
+            &target.tree_sha,
+        ],
+        &[],
+    )?;
+    for rel in &removed_files {
+        if !is_protected_restore_rel(rel) {
+            verify_no_symlink_ancestors(&ctx.work_tree, rel)?;
+        }
+    }
+    for rel in &restored_files {
+        if !is_protected_restore_rel(rel) {
+            verify_no_symlink_ancestors(&ctx.work_tree, rel)?;
+        }
+    }
+    for rel in parse_nul_strings(&target_tree_bytes) {
+        if !is_protected_restore_rel(&rel) {
+            verify_no_symlink_ancestors(&ctx.work_tree, &rel)?;
+        }
+    }
+
     // 3. Remove post-checkpoint non-ignored files safely (never `.git/` or `.worktrees/`).
     for rel in &removed_files {
         if is_protected_restore_rel(rel) {
             continue;
         }
-        let abs = ctx.work_tree.join(rel);
-        if let Ok(meta) = std::fs::symlink_metadata(&abs)
-            && (meta.file_type().is_file() || meta.file_type().is_symlink())
-        {
-            std::fs::remove_file(&abs).map_err(|err| {
-                CodeToolError::io(format!("removing post-checkpoint file '{rel}'"), err)
-            })?;
-            prune_empty_ancestors(&ctx.work_tree, abs.parent());
+        if let Some((canonical_parent, leaf)) = resolve_verified_existing_parent(&ctx.work_tree, rel)? {
+            let abs = canonical_parent.join(&leaf);
+            if let Ok(meta) = std::fs::symlink_metadata(&abs)
+                && (meta.file_type().is_file() || meta.file_type().is_symlink())
+            {
+                std::fs::remove_file(&abs).map_err(|err| {
+                    CodeToolError::io(format!("removing post-checkpoint file '{rel}'"), err)
+                })?;
+                prune_empty_ancestors(&ctx.work_tree, Some(&canonical_parent));
+            }
         }
     }
 
@@ -826,11 +884,13 @@ fn checkpoint_restore_git(
         if is_protected_restore_rel(rel) {
             continue;
         }
-        let abs = ctx.work_tree.join(rel);
-        if let Ok(meta) = std::fs::symlink_metadata(&abs)
-            && meta.file_type().is_dir()
-        {
-            let _ = std::fs::remove_dir(&abs);
+        if let Some((canonical_parent, leaf)) = resolve_verified_existing_parent(&ctx.work_tree, rel)? {
+            let abs = canonical_parent.join(&leaf);
+            if let Ok(meta) = std::fs::symlink_metadata(&abs)
+                && meta.file_type().is_dir()
+            {
+                let _ = std::fs::remove_dir(&abs);
+            }
         }
     }
 
@@ -875,6 +935,7 @@ fn nongit_checkpoint_index_path(jail: &WorkspaceJail) -> PathBuf {
 
 fn ensure_nongit_checkpoint_store(jail: &WorkspaceJail) -> Result<PathBuf, CodeToolError> {
     let dir = nongit_checkpoint_dir(jail);
+    verify_nongit_store_confined(jail, &dir)?;
     std::fs::create_dir_all(dir.join("blobs"))
         .map_err(|err| CodeToolError::io("creating non-git checkpoint blobs dir", err))?;
     std::fs::create_dir_all(dir.join("trees"))
@@ -941,7 +1002,7 @@ fn checkpoint_create_nongit(
     let prev_map: BTreeMap<String, String> = index
         .checkpoints
         .last()
-        .and_then(|last| load_nongit_manifest(&store_dir, &last.tree_sha).ok())
+        .and_then(|last| load_nongit_manifest(jail, &store_dir, &last.tree_sha).ok())
         .map(|m| {
             m.entries
                 .into_iter()
@@ -992,6 +1053,8 @@ fn checkpoint_restore_nongit(
     checkpoint_id: &str,
 ) -> Result<CheckpointRestoreResult, CodeToolError> {
     let store_dir = nongit_checkpoint_dir(jail);
+    verify_nongit_store_confined(jail, &store_dir)?;
+
     let index = load_checkpoint_index(&nongit_checkpoint_index_path(jail))?;
     let target = index
         .checkpoints
@@ -1001,10 +1064,22 @@ fn checkpoint_restore_nongit(
         .ok_or_else(|| CodeToolError::CheckpointNotFound {
             checkpoint_id: checkpoint_id.to_owned(),
         })?;
-    let target_manifest = load_nongit_manifest(&store_dir, &target.tree_sha)?;
+    let target_manifest = load_nongit_manifest(jail, &store_dir, &target.tree_sha)?;
+
+    // All-or-nothing preflight validation BEFORE creating safety snapshot or mutating disk:
+    // verify every blob exists (non-symlink, matching SHA-256) and every restore target path
+    // has zero symlink ancestors and zero symlink leaf.
+    let mut verified_blobs: BTreeMap<String, Vec<u8>> = BTreeMap::new();
+    for entry in &target_manifest.entries {
+        verify_nongit_restore_write_target(jail.root(), &entry.rel_path)?;
+        if !verified_blobs.contains_key(&entry.blob_sha256) {
+            let blob_bytes = read_verified_nongit_blob(&store_dir, &entry.blob_sha256)?;
+            verified_blobs.insert(entry.blob_sha256.clone(), blob_bytes);
+        }
+    }
 
     let safety = checkpoint_create_nongit(jail, &format!("auto-before-restore-{checkpoint_id}"))?;
-    let safety_manifest = load_nongit_manifest(&store_dir, &safety.tree_sha)?;
+    let safety_manifest = load_nongit_manifest(jail, &store_dir, &safety.tree_sha)?;
 
     let target_map: BTreeMap<String, &NonGitTreeEntry> = target_manifest
         .entries
@@ -1017,15 +1092,28 @@ fn checkpoint_restore_nongit(
         .map(|e| (e.rel_path.clone(), e))
         .collect();
 
+    // Preflight-verify all post-checkpoint files to be removed have no symlink ancestors.
+    for rel in safety_map.keys() {
+        if !target_map.contains_key(rel) && !is_protected_restore_rel(rel) {
+            verify_no_symlink_ancestors(jail.root(), rel)?;
+        }
+    }
+
     let mut removed_files = Vec::new();
     for rel in safety_map.keys() {
         if !target_map.contains_key(rel) && !is_protected_restore_rel(rel) {
-            let abs = jail.root().join(rel);
-            if abs.exists() {
-                std::fs::remove_file(&abs).map_err(|err| {
-                    CodeToolError::io(format!("removing post-checkpoint file '{rel}'"), err)
-                })?;
-                prune_empty_ancestors(jail.root(), abs.parent());
+            if let Some((canonical_parent, leaf)) =
+                resolve_verified_existing_parent(jail.root(), rel)?
+            {
+                let abs = canonical_parent.join(&leaf);
+                if let Ok(meta) = std::fs::symlink_metadata(&abs)
+                    && (meta.file_type().is_file() || meta.file_type().is_symlink())
+                {
+                    std::fs::remove_file(&abs).map_err(|err| {
+                        CodeToolError::io(format!("removing post-checkpoint file '{rel}'"), err)
+                    })?;
+                    prune_empty_ancestors(jail.root(), Some(&canonical_parent));
+                }
             }
             removed_files.push(rel.clone());
         }
@@ -1036,16 +1124,92 @@ fn checkpoint_restore_nongit(
         if is_protected_restore_rel(&entry.rel_path) {
             continue;
         }
+        verify_nongit_restore_write_target(jail.root(), &entry.rel_path)?;
         let needs_restore = safety_map
             .get(&entry.rel_path)
             .is_none_or(|s| s.blob_sha256 != entry.blob_sha256);
-        let blob_bytes = std::fs::read(store_dir.join("blobs").join(&entry.blob_sha256))
-            .map_err(|err| CodeToolError::io("reading checkpoint blob", err))?;
-        let dest = jail.root().join(&entry.rel_path);
-        if let Some(parent) = dest.parent() {
-            std::fs::create_dir_all(parent)
-                .map_err(|err| CodeToolError::io("creating restore parent dir", err))?;
+        let blob_bytes = verified_blobs
+            .get(&entry.blob_sha256)
+            .ok_or_else(|| CodeToolError::InvalidInput {
+                message: format!("missing verified checkpoint blob '{}'", entry.blob_sha256),
+            })?;
+
+        let components = parse_rel_components(&entry.rel_path, false)?;
+        let (leaf, parent_comps) = components.split_last().ok_or_else(|| {
+            CodeToolError::InvalidPath {
+                path: entry.rel_path.clone(),
+                reason: "empty checkpoint entry path".to_owned(),
+            }
+        })?;
+
+        let mut parent_dir = jail.root().to_path_buf();
+        for comp in parent_comps {
+            parent_dir.push(comp);
+            match std::fs::symlink_metadata(&parent_dir) {
+                Ok(meta) => {
+                    if meta.file_type().is_symlink() {
+                        return Err(CodeToolError::PathEscape {
+                            path: entry.rel_path.clone(),
+                            reason: format!("ancestor '{comp}' is a symlink"),
+                        });
+                    }
+                    if !meta.file_type().is_dir() {
+                        return Err(CodeToolError::NotADirectory {
+                            path: entry.rel_path.clone(),
+                        });
+                    }
+                }
+                Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
+                    std::fs::create_dir(&parent_dir).map_err(|e| {
+                        CodeToolError::io(
+                            format!("creating restore parent dir for '{}'", entry.rel_path),
+                            e,
+                        )
+                    })?;
+                }
+                Err(err) => {
+                    return Err(CodeToolError::io(
+                        format!("inspecting restore parent for '{}'", entry.rel_path),
+                        err,
+                    ));
+                }
+            }
         }
+
+        let canonical_parent = std::fs::canonicalize(&parent_dir).map_err(|err| {
+            CodeToolError::io(
+                format!("canonicalizing restore parent for '{}'", entry.rel_path),
+                err,
+            )
+        })?;
+        if !canonical_parent.starts_with(jail.root()) {
+            return Err(CodeToolError::PathEscape {
+                path: entry.rel_path.clone(),
+                reason: "restore parent directory escapes workspace root".to_owned(),
+            });
+        }
+
+        let dest = canonical_parent.join(leaf);
+        if let Ok(meta) = std::fs::symlink_metadata(&dest) {
+            if meta.file_type().is_symlink() {
+                return Err(CodeToolError::PathEscape {
+                    path: entry.rel_path.clone(),
+                    reason: "refusing to overwrite symlink during checkpoint restore".to_owned(),
+                });
+            }
+            if meta.file_type().is_dir() {
+                std::fs::remove_dir(&dest).map_err(|err| {
+                    CodeToolError::io(
+                        format!(
+                            "removing obstructing directory at '{}' during restore",
+                            entry.rel_path
+                        ),
+                        err,
+                    )
+                })?;
+            }
+        }
+
         #[cfg(unix)]
         let perms = {
             use std::os::unix::fs::PermissionsExt;
@@ -1053,7 +1217,7 @@ fn checkpoint_restore_nongit(
         };
         #[cfg(not(unix))]
         let perms = None;
-        atomic_write_bytes(&dest, &blob_bytes, false, perms)?;
+        atomic_write_bytes(&dest, blob_bytes, false, perms)?;
         if needs_restore {
             restored_files.push(entry.rel_path.clone());
         }
@@ -1073,15 +1237,83 @@ fn checkpoint_restore_nongit(
 }
 
 fn load_nongit_manifest(
+    jail: &WorkspaceJail,
     store_dir: &Path,
     tree_sha: &str,
 ) -> Result<NonGitTreeManifest, CodeToolError> {
+    validate_sha256_hex(tree_sha, "tree_sha")?;
     let path = store_dir.join("trees").join(format!("{tree_sha}.json"));
+    let meta = std::fs::symlink_metadata(&path)
+        .map_err(|err| CodeToolError::io(format!("inspecting tree manifest '{tree_sha}'"), err))?;
+    if meta.file_type().is_symlink() || !meta.file_type().is_file() {
+        return Err(CodeToolError::PathEscape {
+            path: path.display().to_string(),
+            reason: "checkpoint tree manifest must be a regular file inside store".to_owned(),
+        });
+    }
     let raw = std::fs::read(&path)
         .map_err(|err| CodeToolError::io(format!("reading tree manifest '{tree_sha}'"), err))?;
-    serde_json::from_slice(&raw).map_err(|err| CodeToolError::InvalidInput {
-        message: format!("corrupt checkpoint tree manifest '{tree_sha}': {err}"),
-    })
+    let manifest: NonGitTreeManifest =
+        serde_json::from_slice(&raw).map_err(|err| CodeToolError::InvalidInput {
+            message: format!("corrupt checkpoint tree manifest '{tree_sha}': {err}"),
+        })?;
+    for entry in &manifest.entries {
+        validate_sha256_hex(&entry.blob_sha256, "blob_sha256")?;
+        let normalized = jail.normalize_rel_path(&entry.rel_path)?;
+        if normalized != entry.rel_path || is_protected_restore_rel(&normalized) {
+            return Err(CodeToolError::PathEscape {
+                path: entry.rel_path.clone(),
+                reason: "checkpoint manifest contains unsafe or protected path".to_owned(),
+            });
+        }
+    }
+    Ok(manifest)
+}
+
+fn verify_nongit_store_confined(jail: &WorkspaceJail, store_dir: &Path) -> Result<(), CodeToolError> {
+    if let Ok(meta) = std::fs::symlink_metadata(store_dir) {
+        if meta.file_type().is_symlink() {
+            return Err(CodeToolError::PathEscape {
+                path: CHECKPOINTS_DIR_NAME.to_owned(),
+                reason: "checkpoint store directory must not be a symlink".to_owned(),
+            });
+        }
+        let canonical = std::fs::canonicalize(store_dir)
+            .map_err(|err| CodeToolError::io("canonicalizing checkpoint store", err))?;
+        if !canonical.starts_with(jail.root()) {
+            return Err(CodeToolError::PathEscape {
+                path: CHECKPOINTS_DIR_NAME.to_owned(),
+                reason: "checkpoint store escapes workspace root".to_owned(),
+            });
+        }
+    }
+    Ok(())
+}
+
+fn read_verified_nongit_blob(
+    store_dir: &Path,
+    blob_sha256: &str,
+) -> Result<Vec<u8>, CodeToolError> {
+    validate_sha256_hex(blob_sha256, "blob_sha256")?;
+    let blob_path = store_dir.join("blobs").join(blob_sha256);
+    let meta = std::fs::symlink_metadata(&blob_path)
+        .map_err(|err| CodeToolError::io(format!("inspecting checkpoint blob '{blob_sha256}'"), err))?;
+    if meta.file_type().is_symlink() || !meta.file_type().is_file() {
+        return Err(CodeToolError::PathEscape {
+            path: blob_path.display().to_string(),
+            reason: "checkpoint blob must be a regular file inside store".to_owned(),
+        });
+    }
+    let bytes = std::fs::read(&blob_path)
+        .map_err(|err| CodeToolError::io(format!("reading checkpoint blob '{blob_sha256}'"), err))?;
+    let actual_sha = sha256_hex(&bytes);
+    if actual_sha != blob_sha256 {
+        return Err(CodeToolError::Sha256Conflict {
+            expected: blob_sha256.to_owned(),
+            actual: actual_sha,
+        });
+    }
+    Ok(bytes)
 }
 
 // ── Shared helpers ──
@@ -1114,6 +1346,12 @@ fn resolve_git_context(jail: &WorkspaceJail) -> Result<GitRepoContext, CodeToolE
     }
 
     let work_tree = canonicalize_git_path(&cwd, raw_top)?;
+    // Strictly confine Git operations to `jail.root()`: never walk up into a parent Git repo!
+    if work_tree != jail.root() {
+        return Err(CodeToolError::NotAGitRepository {
+            path: jail.root().display().to_string(),
+        });
+    }
     let git_dir = canonicalize_git_path(&cwd, raw_git_dir)?;
     let git_common_dir = canonicalize_git_path(&cwd, raw_common_dir)?;
 
@@ -1346,13 +1584,31 @@ fn ensure_worktrees_excluded(git_common_dir: &Path) -> Result<(), CodeToolError>
 }
 
 fn load_checkpoint_index(path: &Path) -> Result<CheckpointIndex, CodeToolError> {
+    match std::fs::symlink_metadata(path) {
+        Ok(meta) => {
+            if meta.file_type().is_symlink() || !meta.file_type().is_file() {
+                return Err(CodeToolError::PathEscape {
+                    path: path.display().to_string(),
+                    reason: "checkpoint index must be a regular file".to_owned(),
+                });
+            }
+        }
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
+            return Ok(CheckpointIndex {
+                version: 1,
+                checkpoints: Vec::new(),
+            });
+        }
+        Err(err) => {
+            return Err(CodeToolError::io(
+                format!("inspecting checkpoint index '{}'", path.display()),
+                err,
+            ));
+        }
+    }
     match std::fs::read(path) {
         Ok(raw) => serde_json::from_slice(&raw).map_err(|err| CodeToolError::InvalidInput {
             message: format!("corrupt checkpoint index '{}': {err}", path.display()),
-        }),
-        Err(err) if err.kind() == std::io::ErrorKind::NotFound => Ok(CheckpointIndex {
-            version: 1,
-            checkpoints: Vec::new(),
         }),
         Err(err) => Err(CodeToolError::io(
             format!("reading checkpoint index '{}'", path.display()),
@@ -1378,18 +1634,22 @@ fn generate_checkpoint_id(now: DateTime<Utc>) -> String {
 }
 
 fn validate_git_ref_token(value: &str, field: &str) -> Result<(), CodeToolError> {
-    let trimmed = value.trim();
-    if trimmed.is_empty() {
+    if value.is_empty() {
         return Err(CodeToolError::InvalidInput {
             message: format!("{field} must not be empty"),
         });
     }
-    if trimmed.starts_with('-') {
+    if value != value.trim() {
+        return Err(CodeToolError::InvalidInput {
+            message: format!("{field} must not contain leading or trailing whitespace"),
+        });
+    }
+    if value.starts_with('-') {
         return Err(CodeToolError::InvalidInput {
             message: format!("{field} must not start with '-'"),
         });
     }
-    if trimmed
+    if value
         .bytes()
         .any(|b| b < 0x20 || b == 0x7f || b.is_ascii_whitespace())
     {
@@ -1398,6 +1658,158 @@ fn validate_git_ref_token(value: &str, field: &str) -> Result<(), CodeToolError>
         });
     }
     Ok(())
+}
+
+fn validate_sha256_hex(val: &str, field: &str) -> Result<(), CodeToolError> {
+    let bytes = val.as_bytes();
+    if bytes.len() != 64 || !bytes.iter().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f')) {
+        return Err(CodeToolError::InvalidInput {
+            message: format!("{field} must be a 64-character lowercase hex SHA-256 digest"),
+        });
+    }
+    Ok(())
+}
+
+fn validate_git_oid_hex(val: &str, field: &str) -> Result<(), CodeToolError> {
+    let bytes = val.as_bytes();
+    if !(bytes.len() == 40 || bytes.len() == 64)
+        || !bytes.iter().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'))
+    {
+        return Err(CodeToolError::InvalidInput {
+            message: format!("{field} must be a 40- or 64-character lowercase hex Git object ID"),
+        });
+    }
+    Ok(())
+}
+
+/// Walks every existing intermediate ancestor directory of `rel` under `root`, rejecting
+/// any symlink ancestor or canonical path escaping `root`.
+fn verify_no_symlink_ancestors(root: &Path, rel: &str) -> Result<(), CodeToolError> {
+    let components = parse_rel_components(rel, false)?;
+    if components.len() <= 1 {
+        return Ok(());
+    }
+    let mut current = root.to_path_buf();
+    for comp in &components[..components.len() - 1] {
+        current.push(comp);
+        match std::fs::symlink_metadata(&current) {
+            Ok(meta) => {
+                if meta.file_type().is_symlink() {
+                    return Err(CodeToolError::PathEscape {
+                        path: rel.to_owned(),
+                        reason: format!("ancestor directory '{comp}' is a symlink"),
+                    });
+                }
+                if !meta.file_type().is_dir() {
+                    return Err(CodeToolError::NotADirectory {
+                        path: rel.to_owned(),
+                    });
+                }
+                let canonical = std::fs::canonicalize(&current).map_err(|err| {
+                    CodeToolError::io(format!("canonicalizing ancestor of '{rel}'"), err)
+                })?;
+                if !canonical.starts_with(root) {
+                    return Err(CodeToolError::PathEscape {
+                        path: rel.to_owned(),
+                        reason: "ancestor directory escapes workspace root".to_owned(),
+                    });
+                }
+            }
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => break,
+            Err(err) => {
+                return Err(CodeToolError::io(
+                    format!("inspecting ancestor '{comp}' of '{rel}'"),
+                    err,
+                ));
+            }
+        }
+    }
+    Ok(())
+}
+
+/// Verifies no symlink ancestors AND rejects a symlink at the leaf path before writing
+/// a restored file in non-Git checkpoint restore.
+fn verify_nongit_restore_write_target(root: &Path, rel: &str) -> Result<(), CodeToolError> {
+    verify_no_symlink_ancestors(root, rel)?;
+    let components = parse_rel_components(rel, false)?;
+    let mut current = root.to_path_buf();
+    for comp in &components {
+        current.push(comp);
+    }
+    match std::fs::symlink_metadata(&current) {
+        Ok(meta) => {
+            if meta.file_type().is_symlink() {
+                return Err(CodeToolError::PathEscape {
+                    path: rel.to_owned(),
+                    reason: "refusing to overwrite symlink during checkpoint restore".to_owned(),
+                });
+            }
+        }
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => {}
+        Err(err) => {
+            return Err(CodeToolError::io(
+                format!("inspecting restore destination '{rel}'"),
+                err,
+            ));
+        }
+    }
+    Ok(())
+}
+
+/// Resolves the existing parent directory of `rel` under `root`, verifying component-wise
+/// that no intermediate ancestor is a symlink and that the canonical parent starts with `root`.
+/// Returns `Ok(None)` if an intermediate ancestor does not exist on disk.
+fn resolve_verified_existing_parent(
+    root: &Path,
+    rel: &str,
+) -> Result<Option<(PathBuf, String)>, CodeToolError> {
+    let components = parse_rel_components(rel, false)?;
+    let (leaf, parent_comps) = components.split_last().ok_or_else(|| {
+        CodeToolError::InvalidPath {
+            path: rel.to_owned(),
+            reason: "empty relative path".to_owned(),
+        }
+    })?;
+
+    let mut current = root.to_path_buf();
+    for comp in parent_comps {
+        current.push(comp);
+        match std::fs::symlink_metadata(&current) {
+            Ok(meta) => {
+                if meta.file_type().is_symlink() {
+                    return Err(CodeToolError::PathEscape {
+                        path: rel.to_owned(),
+                        reason: format!("ancestor directory '{comp}' is a symlink"),
+                    });
+                }
+                if !meta.file_type().is_dir() {
+                    return Err(CodeToolError::NotADirectory {
+                        path: rel.to_owned(),
+                    });
+                }
+            }
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
+                return Ok(None);
+            }
+            Err(err) => {
+                return Err(CodeToolError::io(
+                    format!("inspecting ancestor '{comp}' of '{rel}'"),
+                    err,
+                ));
+            }
+        }
+    }
+
+    let canonical_parent = std::fs::canonicalize(&current).map_err(|err| {
+        CodeToolError::io(format!("canonicalizing parent of '{rel}'"), err)
+    })?;
+    if !canonical_parent.starts_with(root) {
+        return Err(CodeToolError::PathEscape {
+            path: rel.to_owned(),
+            reason: "parent directory escapes workspace root".to_owned(),
+        });
+    }
+    Ok(Some((canonical_parent, leaf.clone())))
 }
 
 fn parse_nul_strings(bytes: &[u8]) -> Vec<String> {
@@ -1504,5 +1916,26 @@ mod tests {
         assert_eq!(stats.get("new/file.rs"), Some(&(10, 2)));
         assert_eq!(stats.get("bin.dat"), Some(&(0, 0)));
         assert_eq!(stats.get("src/lib.rs"), Some(&(5, 1)));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn resolve_verified_existing_parent_rejects_symlink_ancestor() {
+        use std::os::unix::fs::symlink;
+
+        let outside = TempDir::new().unwrap();
+        std::fs::write(outside.path().join("victim.txt"), "keep").unwrap();
+        let root = TempDir::new().unwrap();
+        let canonical_root = std::fs::canonicalize(root.path()).unwrap();
+        symlink(outside.path(), canonical_root.join("sub")).unwrap();
+
+        assert!(matches!(
+            verify_no_symlink_ancestors(&canonical_root, "sub/victim.txt"),
+            Err(CodeToolError::PathEscape { .. })
+        ));
+        assert!(matches!(
+            resolve_verified_existing_parent(&canonical_root, "sub/victim.txt"),
+            Err(CodeToolError::PathEscape { .. })
+        ));
     }
 }

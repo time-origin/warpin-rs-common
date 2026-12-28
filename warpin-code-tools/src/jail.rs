@@ -6,6 +6,9 @@ use crate::CodeToolError;
 /// Strict subdirectory under a Git repository root where linked worktrees are confined.
 pub const WORKTREES_DIR_NAME: &str = ".worktrees";
 
+/// Internal directory used by non-Git checkpoint fallback (protected from direct mutation).
+pub const CHECKPOINTS_DIR_NAME: &str = ".warpin-checkpoints";
+
 /// Canonicalized absolute path paired with its normalized POSIX-style relative path.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct ResolvedPath {
@@ -285,19 +288,38 @@ impl WorkspaceJail {
         Ok(parts.join("/"))
     }
 
-    fn canonical_is_git_internal(&self, canonical: &Path) -> bool {
-        if let Ok(rel) = canonical.strip_prefix(&self.root)
-            && path_has_git_component(rel)
-        {
-            return true;
+    fn canonical_internal_mutation_error(
+        &self,
+        canonical: &Path,
+        normalized_rel: &str,
+    ) -> Option<CodeToolError> {
+        if let Ok(rel) = canonical.strip_prefix(&self.root) {
+            if path_has_component_ci(rel, ".git") {
+                return Some(CodeToolError::GitInternalMutationForbidden {
+                    path: normalized_rel.to_owned(),
+                });
+            }
+            if path_has_component_ci(rel, CHECKPOINTS_DIR_NAME) {
+                return Some(CodeToolError::CheckpointStoreMutationForbidden {
+                    path: normalized_rel.to_owned(),
+                });
+            }
         }
         if let Some(repo_root) = &self.repo_root
             && let Ok(rel) = canonical.strip_prefix(repo_root)
-            && path_has_git_component(rel)
         {
-            return true;
+            if path_has_component_ci(rel, ".git") {
+                return Some(CodeToolError::GitInternalMutationForbidden {
+                    path: normalized_rel.to_owned(),
+                });
+            }
+            if path_has_component_ci(rel, CHECKPOINTS_DIR_NAME) {
+                return Some(CodeToolError::CheckpointStoreMutationForbidden {
+                    path: normalized_rel.to_owned(),
+                });
+            }
         }
-        false
+        None
     }
 
     fn classify_symlink_escape(
@@ -315,12 +337,17 @@ impl WorkspaceJail {
                     reason: format!("symlink target '{}' escapes workspace root", target.display()),
                 };
             }
-            if let Ok(rel) = resolved_lexical.strip_prefix(&self.root)
-                && path_has_git_component(rel)
-            {
-                return CodeToolError::GitInternalMutationForbidden {
-                    path: raw_rel.to_owned(),
-                };
+            if let Ok(rel) = resolved_lexical.strip_prefix(&self.root) {
+                if path_has_component_ci(rel, ".git") {
+                    return CodeToolError::GitInternalMutationForbidden {
+                        path: raw_rel.to_owned(),
+                    };
+                }
+                if path_has_component_ci(rel, CHECKPOINTS_DIR_NAME) {
+                    return CodeToolError::CheckpointStoreMutationForbidden {
+                        path: raw_rel.to_owned(),
+                    };
+                }
             }
         }
         CodeToolError::InvalidPath {
@@ -337,10 +364,17 @@ impl WorkspaceJail {
     ) -> Result<ResolvedPath, CodeToolError> {
         let normalized_rel = components.join("/");
 
-        if mode.is_mutating() && components_have_git_internal(components) {
-            return Err(CodeToolError::GitInternalMutationForbidden {
-                path: normalized_rel,
-            });
+        if mode.is_mutating() {
+            if components_have_component_ci(components, ".git") {
+                return Err(CodeToolError::GitInternalMutationForbidden {
+                    path: normalized_rel,
+                });
+            }
+            if components_have_component_ci(components, CHECKPOINTS_DIR_NAME) {
+                return Err(CodeToolError::CheckpointStoreMutationForbidden {
+                    path: normalized_rel,
+                });
+            }
         }
 
         let mut current = self.root.clone();
@@ -381,10 +415,10 @@ impl WorkspaceJail {
                         reason: "parent directory escapes workspace root".to_owned(),
                     });
                 }
-                if self.canonical_is_git_internal(&canonical_parent) {
-                    return Err(CodeToolError::GitInternalMutationForbidden {
-                        path: normalized_rel,
-                    });
+                if let Some(err) =
+                    self.canonical_internal_mutation_error(&canonical_parent, &normalized_rel)
+                {
+                    return Err(err);
                 }
                 return Ok(ResolvedPath {
                     abs_path: canonical_parent.join(comp),
@@ -403,10 +437,13 @@ impl WorkspaceJail {
                                         reason: "symlink target escapes workspace root".to_owned(),
                                     });
                                 }
-                                if mode.is_mutating() && self.canonical_is_git_internal(&resolved) {
-                                    return Err(CodeToolError::GitInternalMutationForbidden {
-                                        path: normalized_rel,
-                                    });
+                                if mode.is_mutating()
+                                    && let Some(err) = self.canonical_internal_mutation_error(
+                                        &resolved,
+                                        &normalized_rel,
+                                    )
+                                {
+                                    return Err(err);
                                 }
                                 current = resolved;
                             }
@@ -419,7 +456,8 @@ impl WorkspaceJail {
                                 );
                                 match escape_err {
                                     CodeToolError::PathEscape { .. }
-                                    | CodeToolError::GitInternalMutationForbidden { .. } => {
+                                    | CodeToolError::GitInternalMutationForbidden { .. }
+                                    | CodeToolError::CheckpointStoreMutationForbidden { .. } => {
                                         return Err(escape_err);
                                     }
                                     other => {
@@ -462,10 +500,11 @@ impl WorkspaceJail {
                                 reason: "existing ancestor escapes workspace root".to_owned(),
                             });
                         }
-                        if self.canonical_is_git_internal(&canonical_existing) {
-                            return Err(CodeToolError::GitInternalMutationForbidden {
-                                path: normalized_rel,
-                            });
+                        if let Some(err) = self.canonical_internal_mutation_error(
+                            &canonical_existing,
+                            &normalized_rel,
+                        ) {
+                            return Err(err);
                         }
                         let mut target = canonical_existing;
                         for rem in &components[idx..] {
@@ -497,10 +536,10 @@ impl WorkspaceJail {
                 reason: "resolved path escapes workspace root".to_owned(),
             });
         }
-        if mode.is_mutating() && self.canonical_is_git_internal(&canonical) {
-            return Err(CodeToolError::GitInternalMutationForbidden {
-                path: normalized_rel,
-            });
+        if mode.is_mutating()
+            && let Some(err) = self.canonical_internal_mutation_error(&canonical, &normalized_rel)
+        {
+            return Err(err);
         }
 
         let meta = std::fs::metadata(&canonical)
@@ -630,13 +669,13 @@ pub(crate) fn parse_rel_components(
     Ok(out)
 }
 
-fn components_have_git_internal(components: &[String]) -> bool {
-    components.iter().any(|c| c.eq_ignore_ascii_case(".git"))
+fn components_have_component_ci(components: &[String], target: &str) -> bool {
+    components.iter().any(|c| c.eq_ignore_ascii_case(target))
 }
 
-fn path_has_git_component(path: &Path) -> bool {
+fn path_has_component_ci(path: &Path, target: &str) -> bool {
     path.components().any(|comp| match comp {
-        Component::Normal(os) => os.to_string_lossy().eq_ignore_ascii_case(".git"),
+        Component::Normal(os) => os.to_string_lossy().eq_ignore_ascii_case(target),
         _ => false,
     })
 }

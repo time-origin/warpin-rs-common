@@ -1496,3 +1496,321 @@ fn unborn_git_repo_status_and_checkpoint_roundtrip() {
     );
 }
 
+// ── 6. Wave 2 security audit regression tests (P0 #1, P0 #2, P1 #5, P2) ──
+
+#[test]
+fn p0_subdir_jail_never_escapes_to_parent_git_repo() {
+    let repo = init_git_repo();
+    fs::write(repo.path().join("root_secret.txt"), "root-v1\n").unwrap();
+    fs::create_dir_all(repo.path().join("pkg_a/src")).unwrap();
+    fs::write(repo.path().join("pkg_a/src/app.rs"), "pub fn v1() {}\n").unwrap();
+    run_git(repo.path(), &["add", "."]);
+    run_git(repo.path(), &["commit", "-m", "initial monorepo"]);
+
+    // Root the jail strictly at the subdirectory `<repo>/pkg_a`
+    let sub_jail = WorkspaceJail::new(repo.path().join("pkg_a")).unwrap();
+
+    // Git tools must NOT walk up into the ancestor Git repository
+    assert!(matches!(
+        git_status(&sub_jail),
+        Err(CodeToolError::NotAGitRepository { .. })
+    ));
+    assert!(matches!(
+        git_diff(&sub_jail, &GitDiffRequest::default()),
+        Err(CodeToolError::NotAGitRepository { .. })
+    ));
+    assert!(matches!(
+        git_worktree(&sub_jail, &GitWorktreeRequest::List),
+        Err(CodeToolError::NotAGitRepository { .. })
+    ));
+    assert!(matches!(
+        git_worktree(
+            &sub_jail,
+            &GitWorktreeRequest::Create {
+                name: "escape-wt".to_owned(),
+                branch: None,
+                base_ref: None,
+            }
+        ),
+        Err(CodeToolError::NotAGitRepository { .. })
+    ));
+    assert!(!repo.path().join(".worktrees").exists());
+
+    // Checkpoints safely fall back to jail-confined `<repo>/pkg_a/.warpin-checkpoints/`
+    let cp = checkpoint_create(&sub_jail, "pkg-a-v1").unwrap();
+    assert!(cp.base_head.is_none());
+    assert_eq!(cp.file_count, 1);
+    assert!(!repo.path().join(".git/warpin-checkpoints").exists());
+
+    // Mutate BOTH parent repo files and subdirectory files
+    fs::write(repo.path().join("root_secret.txt"), "root-v2\n").unwrap();
+    fs::write(repo.path().join("parent_added.txt"), "must-stay\n").unwrap();
+    fs::write(repo.path().join("pkg_a/src/app.rs"), "pub fn v2() {}\n").unwrap();
+    fs::write(repo.path().join("pkg_a/inside_added.txt"), "remove-me\n").unwrap();
+
+    // Restore operates strictly inside `<repo>/pkg_a` — parent repo is 100% untouched!
+    checkpoint_restore(&sub_jail, &cp.checkpoint_id).unwrap();
+    assert_eq!(
+        fs::read_to_string(repo.path().join("pkg_a/src/app.rs")).unwrap(),
+        "pub fn v1() {}\n"
+    );
+    assert!(!repo.path().join("pkg_a/inside_added.txt").exists());
+    assert_eq!(
+        fs::read_to_string(repo.path().join("root_secret.txt")).unwrap(),
+        "root-v2\n"
+    );
+    assert!(repo.path().join("parent_added.txt").exists());
+
+    // Direct `WorkspaceJail::new` on a linked worktree (without `repo_root` authorization)
+    // must NOT be allowed to mutate the parent repo via `git_worktree`
+    let root_jail = WorkspaceJail::new(repo.path()).unwrap();
+    git_worktree(
+        &root_jail,
+        &GitWorktreeRequest::Create {
+            name: "wt-sub".to_owned(),
+            branch: None,
+            base_ref: None,
+        },
+    )
+    .unwrap();
+    let isolated_wt_jail = WorkspaceJail::new(repo.path().join(".worktrees/wt-sub")).unwrap();
+    assert!(matches!(
+        git_worktree(&isolated_wt_jail, &GitWorktreeRequest::List),
+        Err(CodeToolError::PathEscape { .. })
+    ));
+    // Whereas an explicitly authorized `WorkspaceJail::with_worktree` succeeds
+    let auth_wt_jail = WorkspaceJail::with_worktree(repo.path(), ".worktrees/wt-sub").unwrap();
+    assert!(git_worktree(&auth_wt_jail, &GitWorktreeRequest::List).is_ok());
+}
+
+#[test]
+fn p0_nongit_checkpoint_protects_store_and_rejects_tampered_manifests() {
+    let dir = TempDir::new().unwrap();
+    fs::write(dir.path().join("app.txt"), "v1\n").unwrap();
+    let jail = WorkspaceJail::new(dir.path()).unwrap();
+
+    let cp = checkpoint_create(&jail, "v1").unwrap();
+
+    // WorkspaceJail blocks direct mutation of `.warpin-checkpoints`
+    for target in [
+        ".warpin-checkpoints/index.json",
+        ".WARPIN-CHECKPOINTS/index.json",
+        ".warpin-checkpoints/trees/evil.json",
+    ] {
+        assert!(
+            matches!(
+                write_file(
+                    &jail,
+                    &WriteFileRequest {
+                        rel_path: target.to_owned(),
+                        content: "tampered".to_owned(),
+                        create_only: false,
+                        expected_sha256: None,
+                        max_bytes: None,
+                    }
+                ),
+                Err(CodeToolError::CheckpointStoreMutationForbidden { .. })
+            ),
+            "expected CheckpointStoreMutationForbidden for write {target:?}"
+        );
+        assert!(
+            matches!(
+                delete_file(
+                    &jail,
+                    &DeleteFileRequest {
+                        rel_path: target.to_owned(),
+                        expected_sha256: None,
+                    }
+                ),
+                Err(CodeToolError::CheckpointStoreMutationForbidden { .. })
+            ),
+            "expected CheckpointStoreMutationForbidden for delete {target:?}"
+        );
+    }
+
+    let store = dir.path().join(".warpin-checkpoints");
+    let orig_index = fs::read_to_string(store.join("index.json")).unwrap();
+    let tree_path = store.join("trees").join(format!("{}.json", cp.tree_sha));
+    let orig_tree = fs::read_to_string(&tree_path).unwrap();
+
+    // 1. Tampered traversal `tree_sha` in `index.json` -> rejected before path join
+    let bad_index = orig_index.replace(&cp.tree_sha, "../../outside");
+    fs::write(store.join("index.json"), &bad_index).unwrap();
+    assert!(matches!(
+        checkpoint_restore(&jail, &cp.checkpoint_id),
+        Err(CodeToolError::InvalidInput { .. })
+    ));
+    fs::write(store.join("index.json"), &orig_index).unwrap();
+
+    // 2. Tampered traversal `rel_path` in tree manifest -> PathEscape
+    let bad_rel_tree = orig_tree.replace("\"app.txt\"", "\"../../escaped.txt\"");
+    fs::write(&tree_path, &bad_rel_tree).unwrap();
+    assert!(matches!(
+        checkpoint_restore(&jail, &cp.checkpoint_id),
+        Err(CodeToolError::PathEscape { .. })
+    ));
+
+    // 3. Tampered traversal `blob_sha256` in tree manifest -> InvalidInput
+    let tree_json: serde_json::Value = serde_json::from_str(&orig_tree).unwrap();
+    let real_blob_sha = tree_json["entries"][0]["blob_sha256"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    let bad_blob_tree = orig_tree.replace(&real_blob_sha, "../outside_blob");
+    fs::write(&tree_path, &bad_blob_tree).unwrap();
+    assert!(matches!(
+        checkpoint_restore(&jail, &cp.checkpoint_id),
+        Err(CodeToolError::InvalidInput { .. })
+    ));
+
+    // 4. Tampered blob bytes failing SHA-256 verification -> Sha256Conflict
+    fs::write(&tree_path, &orig_tree).unwrap();
+    let blob_path = store.join("blobs").join(&real_blob_sha);
+    fs::write(&blob_path, b"corrupted payload").unwrap();
+    assert!(matches!(
+        checkpoint_restore(&jail, &cp.checkpoint_id),
+        Err(CodeToolError::Sha256Conflict { .. })
+    ));
+}
+
+#[cfg(unix)]
+#[test]
+fn p0_nongit_checkpoint_restore_blocks_symlink_dir_and_leaf_escapes() {
+    use std::os::unix::fs::symlink;
+
+    let outside = TempDir::new().unwrap();
+    let victim = outside.path().join("victim.txt");
+    fs::write(&victim, "outside-secret\n").unwrap();
+
+    let dir = TempDir::new().unwrap();
+    fs::create_dir_all(dir.path().join("sub")).unwrap();
+    fs::write(dir.path().join("sub/file.txt"), "checkpoint-data\n").unwrap();
+    let jail = WorkspaceJail::new(dir.path()).unwrap();
+
+    let cp = checkpoint_create(&jail, "before-symlink-attack").unwrap();
+
+    // Attack 1: replace `sub/` directory with symlink pointing outside jail
+    fs::remove_dir_all(dir.path().join("sub")).unwrap();
+    symlink(outside.path(), dir.path().join("sub")).unwrap();
+
+    assert!(matches!(
+        checkpoint_restore(&jail, &cp.checkpoint_id),
+        Err(CodeToolError::PathEscape { .. })
+    ));
+    assert!(!outside.path().join("file.txt").exists());
+    assert_eq!(fs::read_to_string(&victim).unwrap(), "outside-secret\n");
+
+    // Attack 2: restore real `sub/` directory, but replace `sub/file.txt` with symlink to `victim`
+    fs::remove_file(dir.path().join("sub")).unwrap();
+    fs::create_dir_all(dir.path().join("sub")).unwrap();
+    symlink(&victim, dir.path().join("sub/file.txt")).unwrap();
+
+    assert!(matches!(
+        checkpoint_restore(&jail, &cp.checkpoint_id),
+        Err(CodeToolError::PathEscape { .. })
+    ));
+    assert_eq!(fs::read_to_string(&victim).unwrap(), "outside-secret\n");
+}
+
+#[cfg(unix)]
+#[test]
+fn p1_git_checkpoint_restore_blocks_symlink_ancestor_escape() {
+    use std::os::unix::fs::symlink;
+
+    let outside = TempDir::new().unwrap();
+    let outside_file = outside.path().join("data.txt");
+    fs::write(&outside_file, "outside-untouched\n").unwrap();
+
+    let repo = init_git_repo();
+    fs::create_dir_all(repo.path().join("sub")).unwrap();
+    fs::write(repo.path().join("sub/data.txt"), "repo-v1\n").unwrap();
+    run_git(repo.path(), &["add", "."]);
+    run_git(repo.path(), &["commit", "-m", "initial"]);
+
+    let jail = WorkspaceJail::new(repo.path()).unwrap();
+    let cp = checkpoint_create(&jail, "v1").unwrap();
+
+    // Replace `sub/` with a symlink pointing outside the repository
+    fs::remove_dir_all(repo.path().join("sub")).unwrap();
+    symlink(outside.path(), repo.path().join("sub")).unwrap();
+
+    assert!(matches!(
+        checkpoint_restore(&jail, &cp.checkpoint_id),
+        Err(CodeToolError::PathEscape { .. })
+    ));
+    assert_eq!(
+        fs::read_to_string(&outside_file).unwrap(),
+        "outside-untouched\n"
+    );
+}
+
+#[test]
+fn p2_git_ref_whitespace_and_dangling_worktree_guards() {
+    let repo = init_git_repo();
+    fs::write(repo.path().join("a.txt"), "hello\n").unwrap();
+    run_git(repo.path(), &["add", "."]);
+    run_git(repo.path(), &["commit", "-m", "initial"]);
+
+    let jail = WorkspaceJail::new(repo.path()).unwrap();
+
+    // Leading/trailing whitespace in git refs must be rejected explicitly
+    for bad_ref in [" HEAD", "HEAD ", "\tHEAD", "HEAD\n"] {
+        assert!(matches!(
+            git_diff(
+                &jail,
+                &GitDiffRequest {
+                    mode: GitDiffMode::BaseRef,
+                    base_ref: Some(bad_ref.to_owned()),
+                    ..Default::default()
+                }
+            ),
+            Err(CodeToolError::InvalidInput { .. })
+        ));
+    }
+
+    assert!(matches!(
+        git_worktree(
+            &jail,
+            &GitWorktreeRequest::Create {
+                name: "wt-ws".to_owned(),
+                branch: Some(" feat/ws".to_owned()),
+                base_ref: None,
+            }
+        ),
+        Err(CodeToolError::InvalidInput { .. })
+    ));
+
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::symlink;
+        fs::create_dir_all(repo.path().join(".worktrees")).unwrap();
+        symlink(
+            repo.path().join("nonexistent_target"),
+            repo.path().join(".worktrees/dangling-wt"),
+        )
+        .unwrap();
+        assert!(matches!(
+            git_worktree(
+                &jail,
+                &GitWorktreeRequest::Create {
+                    name: "dangling-wt".to_owned(),
+                    branch: None,
+                    base_ref: None,
+                }
+            ),
+            Err(CodeToolError::AlreadyExists { .. })
+        ));
+        assert!(matches!(
+            git_worktree(
+                &jail,
+                &GitWorktreeRequest::Remove {
+                    name: "dangling-wt".to_owned(),
+                    force: true,
+                }
+            ),
+            Err(CodeToolError::PathEscape { .. })
+        ));
+    }
+}
+
+
