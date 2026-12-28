@@ -1,0 +1,13 @@
+# Automatically generated - DO NOT EDIT!
+
+"$schema" = "../../schemas/schema.json"
+
+[[permission]]
+identifier = "allow-search-workspace-files"
+description = "Enables the search_workspace_files command without any pre-configured scope."
+commands.allow = ["search_workspace_files"]
+
+[[permission]]
+identifier = "deny-search-workspace-files"
+description = "Denies the search_workspace_files command without any pre-configured scope."
+commands.deny = ["search_workspace_files"]

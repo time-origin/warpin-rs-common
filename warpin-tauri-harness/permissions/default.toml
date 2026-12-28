@@ -1,0 +1,11 @@
+[default]
+description = "Default permissions for the warpin-harness Tauri plugin"
+permissions = [
+  "allow-classify-dropped-paths",
+  "allow-search-workspace-files",
+  "allow-read-authorized-file-bytes",
+  "allow-read-local-file-for-upload",
+  "allow-stream-upload-authorized-file",
+  "allow-cancel-stream-upload",
+  "allow-get-client-runtime-profile",
+]

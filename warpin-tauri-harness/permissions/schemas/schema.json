@@ -1,0 +1,390 @@
+{
+  "$schema": "http://json-schema.org/draft-07/schema#",
+  "title": "PermissionFile",
+  "description": "Permission file that can define a default permission, a set of permissions or a list of inlined permissions.",
+  "type": "object",
+  "properties": {
+    "default": {
+      "description": "The default permission set for the plugin",
+      "anyOf": [
+        {
+          "$ref": "#/definitions/DefaultPermission"
+        },
+        {
+          "type": "null"
+        }
+      ]
+    },
+    "set": {
+      "description": "A list of permissions sets defined",
+      "type": "array",
+      "items": {
+        "$ref": "#/definitions/PermissionSet"
+      }
+    },
+    "permission": {
+      "description": "A list of inlined permissions",
+      "default": [],
+      "type": "array",
+      "items": {
+        "$ref": "#/definitions/Permission"
+      }
+    }
+  },
+  "definitions": {
+    "DefaultPermission": {
+      "description": "The default permission set of the plugin.\n\nWorks similarly to a permission with the \"default\" identifier.",
+      "type": "object",
+      "required": [
+        "permissions"
+      ],
+      "properties": {
+        "version": {
+          "description": "The version of the permission.",
+          "type": [
+            "integer",
+            "null"
+          ],
+          "format": "uint64",
+          "minimum": 1.0
+        },
+        "description": {
+          "description": "Human-readable description of what the permission does. Tauri convention is to use `<h4>` headings in markdown content for Tauri documentation generation purposes.",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "permissions": {
+          "description": "All permissions this set contains.",
+          "type": "array",
+          "items": {
+            "type": "string"
+          }
+        }
+      }
+    },
+    "PermissionSet": {
+      "description": "A set of direct permissions grouped together under a new name.",
+      "type": "object",
+      "required": [
+        "description",
+        "identifier",
+        "permissions"
+      ],
+      "properties": {
+        "identifier": {
+          "description": "A unique identifier for the permission.",
+          "type": "string"
+        },
+        "description": {
+          "description": "Human-readable description of what the permission does.",
+          "type": "string"
+        },
+        "permissions": {
+          "description": "All permissions this set contains.",
+          "type": "array",
+          "items": {
+            "$ref": "#/definitions/PermissionKind"
+          }
+        }
+      }
+    },
+    "Permission": {
+      "description": "Descriptions of explicit privileges of commands.\n\nIt can enable commands to be accessible in the frontend of the application.\n\nIf the scope is defined it can be used to fine grain control the access of individual or multiple commands.",
+      "type": "object",
+      "required": [
+        "identifier"
+      ],
+      "properties": {
+        "version": {
+          "description": "The version of the permission.",
+          "type": [
+            "integer",
+            "null"
+          ],
+          "format": "uint64",
+          "minimum": 1.0
+        },
+        "identifier": {
+          "description": "A unique identifier for the permission.",
+          "type": "string"
+        },
+        "description": {
+          "description": "Human-readable description of what the permission does. Tauri internal convention is to use `<h4>` headings in markdown content for Tauri documentation generation purposes.",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "commands": {
+          "description": "Allowed or denied commands when using this permission.",
+          "default": {
+            "allow": [],
+            "deny": []
+          },
+          "allOf": [
+            {
+              "$ref": "#/definitions/Commands"
+            }
+          ]
+        },
+        "scope": {
+          "description": "Allowed or denied scoped when using this permission.",
+          "allOf": [
+            {
+              "$ref": "#/definitions/Scopes"
+            }
+          ]
+        },
+        "platforms": {
+          "description": "Target platforms this permission applies. By default all platforms are affected by this permission.",
+          "type": [
+            "array",
+            "null"
+          ],
+          "items": {
+            "$ref": "#/definitions/Target"
+          }
+        }
+      }
+    },
+    "Commands": {
+      "description": "Allowed and denied commands inside a permission.\n\nIf two commands clash inside of `allow` and `deny`, it should be denied by default.",
+      "type": "object",
+      "properties": {
+        "allow": {
+          "description": "Allowed command.",
+          "default": [],
+          "type": "array",
+          "items": {
+            "type": "string"
+          }
+        },
+        "deny": {
+          "description": "Denied command, which takes priority.",
+          "default": [],
+          "type": "array",
+          "items": {
+            "type": "string"
+          }
+        }
+      }
+    },
+    "Scopes": {
+      "description": "An argument for fine grained behavior control of Tauri commands.\n\nIt can be of any serde serializable type and is used to allow or prevent certain actions inside a Tauri command. The configured scope is passed to the command and will be enforced by the command implementation.\n\n## Example\n\n```json { \"allow\": [{ \"path\": \"$HOME/**\" }], \"deny\": [{ \"path\": \"$HOME/secret.txt\" }] } ```",
+      "type": "object",
+      "properties": {
+        "allow": {
+          "description": "Data that defines what is allowed by the scope.",
+          "type": [
+            "array",
+            "null"
+          ],
+          "items": {
+            "$ref": "#/definitions/Value"
+          }
+        },
+        "deny": {
+          "description": "Data that defines what is denied by the scope. This should be prioritized by validation logic.",
+          "type": [
+            "array",
+            "null"
+          ],
+          "items": {
+            "$ref": "#/definitions/Value"
+          }
+        }
+      }
+    },
+    "Value": {
+      "description": "All supported ACL values.",
+      "anyOf": [
+        {
+          "description": "Represents a null JSON value.",
+          "type": "null"
+        },
+        {
+          "description": "Represents a [`bool`].",
+          "type": "boolean"
+        },
+        {
+          "description": "Represents a valid ACL [`Number`].",
+          "allOf": [
+            {
+              "$ref": "#/definitions/Number"
+            }
+          ]
+        },
+        {
+          "description": "Represents a [`String`].",
+          "type": "string"
+        },
+        {
+          "description": "Represents a list of other [`Value`]s.",
+          "type": "array",
+          "items": {
+            "$ref": "#/definitions/Value"
+          }
+        },
+        {
+          "description": "Represents a map of [`String`] keys to [`Value`]s.",
+          "type": "object",
+          "additionalProperties": {
+            "$ref": "#/definitions/Value"
+          }
+        }
+      ]
+    },
+    "Number": {
+      "description": "A valid ACL number.",
+      "anyOf": [
+        {
+          "description": "Represents an [`i64`].",
+          "type": "integer",
+          "format": "int64"
+        },
+        {
+          "description": "Represents a [`f64`].",
+          "type": "number",
+          "format": "double"
+        }
+      ]
+    },
+    "Target": {
+      "description": "Platform target.",
+      "oneOf": [
+        {
+          "description": "MacOS.",
+          "type": "string",
+          "enum": [
+            "macOS"
+          ]
+        },
+        {
+          "description": "Windows.",
+          "type": "string",
+          "enum": [
+            "windows"
+          ]
+        },
+        {
+          "description": "Linux.",
+          "type": "string",
+          "enum": [
+            "linux"
+          ]
+        },
+        {
+          "description": "Android.",
+          "type": "string",
+          "enum": [
+            "android"
+          ]
+        },
+        {
+          "description": "iOS.",
+          "type": "string",
+          "enum": [
+            "iOS"
+          ]
+        }
+      ]
+    },
+    "PermissionKind": {
+      "type": "string",
+      "oneOf": [
+        {
+          "description": "Enables the cancel_stream_upload command without any pre-configured scope.",
+          "type": "string",
+          "const": "allow-cancel-stream-upload",
+          "markdownDescription": "Enables the cancel_stream_upload command without any pre-configured scope."
+        },
+        {
+          "description": "Denies the cancel_stream_upload command without any pre-configured scope.",
+          "type": "string",
+          "const": "deny-cancel-stream-upload",
+          "markdownDescription": "Denies the cancel_stream_upload command without any pre-configured scope."
+        },
+        {
+          "description": "Enables the classify_dropped_paths command without any pre-configured scope.",
+          "type": "string",
+          "const": "allow-classify-dropped-paths",
+          "markdownDescription": "Enables the classify_dropped_paths command without any pre-configured scope."
+        },
+        {
+          "description": "Denies the classify_dropped_paths command without any pre-configured scope.",
+          "type": "string",
+          "const": "deny-classify-dropped-paths",
+          "markdownDescription": "Denies the classify_dropped_paths command without any pre-configured scope."
+        },
+        {
+          "description": "Enables the get_client_runtime_profile command without any pre-configured scope.",
+          "type": "string",
+          "const": "allow-get-client-runtime-profile",
+          "markdownDescription": "Enables the get_client_runtime_profile command without any pre-configured scope."
+        },
+        {
+          "description": "Denies the get_client_runtime_profile command without any pre-configured scope.",
+          "type": "string",
+          "const": "deny-get-client-runtime-profile",
+          "markdownDescription": "Denies the get_client_runtime_profile command without any pre-configured scope."
+        },
+        {
+          "description": "Enables the read_authorized_file_bytes command without any pre-configured scope.",
+          "type": "string",
+          "const": "allow-read-authorized-file-bytes",
+          "markdownDescription": "Enables the read_authorized_file_bytes command without any pre-configured scope."
+        },
+        {
+          "description": "Denies the read_authorized_file_bytes command without any pre-configured scope.",
+          "type": "string",
+          "const": "deny-read-authorized-file-bytes",
+          "markdownDescription": "Denies the read_authorized_file_bytes command without any pre-configured scope."
+        },
+        {
+          "description": "Enables the read_local_file_for_upload command without any pre-configured scope.",
+          "type": "string",
+          "const": "allow-read-local-file-for-upload",
+          "markdownDescription": "Enables the read_local_file_for_upload command without any pre-configured scope."
+        },
+        {
+          "description": "Denies the read_local_file_for_upload command without any pre-configured scope.",
+          "type": "string",
+          "const": "deny-read-local-file-for-upload",
+          "markdownDescription": "Denies the read_local_file_for_upload command without any pre-configured scope."
+        },
+        {
+          "description": "Enables the search_workspace_files command without any pre-configured scope.",
+          "type": "string",
+          "const": "allow-search-workspace-files",
+          "markdownDescription": "Enables the search_workspace_files command without any pre-configured scope."
+        },
+        {
+          "description": "Denies the search_workspace_files command without any pre-configured scope.",
+          "type": "string",
+          "const": "deny-search-workspace-files",
+          "markdownDescription": "Denies the search_workspace_files command without any pre-configured scope."
+        },
+        {
+          "description": "Enables the stream_upload_authorized_file command without any pre-configured scope.",
+          "type": "string",
+          "const": "allow-stream-upload-authorized-file",
+          "markdownDescription": "Enables the stream_upload_authorized_file command without any pre-configured scope."
+        },
+        {
+          "description": "Denies the stream_upload_authorized_file command without any pre-configured scope.",
+          "type": "string",
+          "const": "deny-stream-upload-authorized-file",
+          "markdownDescription": "Denies the stream_upload_authorized_file command without any pre-configured scope."
+        },
+        {
+          "description": "Default permissions for the warpin-harness Tauri plugin\n#### This default permission set includes:\n\n- `allow-classify-dropped-paths`\n- `allow-search-workspace-files`\n- `allow-read-authorized-file-bytes`\n- `allow-read-local-file-for-upload`\n- `allow-stream-upload-authorized-file`\n- `allow-cancel-stream-upload`\n- `allow-get-client-runtime-profile`",
+          "type": "string",
+          "const": "default",
+          "markdownDescription": "Default permissions for the warpin-harness Tauri plugin\n#### This default permission set includes:\n\n- `allow-classify-dropped-paths`\n- `allow-search-workspace-files`\n- `allow-read-authorized-file-bytes`\n- `allow-read-local-file-for-upload`\n- `allow-stream-upload-authorized-file`\n- `allow-cancel-stream-upload`\n- `allow-get-client-runtime-profile`"
+        }
+      ]
+    }
+  }
+}

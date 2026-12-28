@@ -1,0 +1,48 @@
+[package]
+name = "warpin-media-local"
+version = "0.1.0"
+edition.workspace = true
+license.workspace = true
+authors.workspace = true
+repository.workspace = true
+description = "Open local heavy-media probe and windowed read engine (video, audio, PDF vision) with zero-dependency macOS AVFoundation/PDFKit backend, cross-platform ffmpeg fallback, and SSRF-safe bounded remote fetching"
+readme = "README.md"
+keywords = ["media", "video", "audio", "pdf", "harness"]
+categories = ["multimedia", "multimedia::video", "multimedia::audio"]
+include = [
+    "src/**",
+    "objc/**",
+    "tests/**",
+    "build.rs",
+    "Cargo.toml",
+    "LICENSE",
+    "README.md",
+]
+
+[target.'cfg(target_os = "macos")'.build-dependencies]
+cc = "1.2"
+
+[dependencies]
+async-trait.workspace = true
+base64.workspace = true
+bytes.workspace = true
+dirs = "6"
+futures.workspace = true
+hex.workspace = true
+reqwest = { workspace = true, features = ["stream"] }
+serde.workspace = true
+serde_json.workspace = true
+sha2.workspace = true
+tempfile.workspace = true
+thiserror.workspace = true
+tokio = { workspace = true, features = ["fs", "io-util", "process", "rt", "sync", "time"] }
+tokio-util.workspace = true
+tracing.workspace = true
+url.workspace = true
+uuid.workspace = true
+warpin-content-extract.workspace = true
+warpin-harness-core.workspace = true
+warpin-web-fetch.workspace = true
+
+[dev-dependencies]
+axum.workspace = true

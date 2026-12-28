@@ -1,0 +1,49 @@
+[package]
+name = "warpin-tauri-harness"
+version = "0.1.0"
+edition.workspace = true
+license.workspace = true
+authors.workspace = true
+repository.workspace = true
+links = "tauri-plugin-warpin-harness"
+description = "Open Tauri v2 desktop harness plugin for universal OS drag-and-drop, zero-Base64 binary IPC, streaming presigned uploads, workspace search, and isolated runtime profiles"
+readme = "README.md"
+keywords = ["tauri", "harness", "drag-drop", "upload", "desktop"]
+categories = ["gui", "api-bindings", "os"]
+include = [
+    "src/**",
+    "objc/**",
+    "permissions/**",
+    "tests/**",
+    "build.rs",
+    "Cargo.toml",
+    "LICENSE",
+    "README.md",
+]
+
+[build-dependencies]
+tauri-plugin = { version = "2", features = ["build"] }
+
+[target.'cfg(target_os = "macos")'.build-dependencies]
+cc = "1.2"
+
+[dependencies]
+base64.workspace = true
+bytes.workspace = true
+dirs = "6"
+futures.workspace = true
+reqwest = { workspace = true, features = ["stream"] }
+serde.workspace = true
+serde_json.workspace = true
+tauri = "2"
+thiserror.workspace = true
+tokio = { workspace = true, features = ["fs", "io-util", "sync", "time"] }
+tokio-util = { workspace = true, features = ["io"] }
+tracing.workspace = true
+url.workspace = true
+uuid.workspace = true
+warpin-web-fetch.workspace = true
+
+[dev-dependencies]
+axum.workspace = true
+tempfile.workspace = true

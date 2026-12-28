@@ -1,0 +1,13 @@
+# Automatically generated - DO NOT EDIT!
+
+"$schema" = "../../schemas/schema.json"
+
+[[permission]]
+identifier = "allow-classify-dropped-paths"
+description = "Enables the classify_dropped_paths command without any pre-configured scope."
+commands.allow = ["classify_dropped_paths"]
+
+[[permission]]
+identifier = "deny-classify-dropped-paths"
+description = "Denies the classify_dropped_paths command without any pre-configured scope."
+commands.deny = ["classify_dropped_paths"]

@@ -1,0 +1,13 @@
+# Automatically generated - DO NOT EDIT!
+
+"$schema" = "../../schemas/schema.json"
+
+[[permission]]
+identifier = "allow-read-local-file-for-upload"
+description = "Enables the read_local_file_for_upload command without any pre-configured scope."
+commands.allow = ["read_local_file_for_upload"]
+
+[[permission]]
+identifier = "deny-read-local-file-for-upload"
+description = "Denies the read_local_file_for_upload command without any pre-configured scope."
+commands.deny = ["read_local_file_for_upload"]

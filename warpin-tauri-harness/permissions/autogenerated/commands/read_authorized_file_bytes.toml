@@ -1,0 +1,13 @@
+# Automatically generated - DO NOT EDIT!
+
+"$schema" = "../../schemas/schema.json"
+
+[[permission]]
+identifier = "allow-read-authorized-file-bytes"
+description = "Enables the read_authorized_file_bytes command without any pre-configured scope."
+commands.allow = ["read_authorized_file_bytes"]
+
+[[permission]]
+identifier = "deny-read-authorized-file-bytes"
+description = "Denies the read_authorized_file_bytes command without any pre-configured scope."
+commands.deny = ["read_authorized_file_bytes"]

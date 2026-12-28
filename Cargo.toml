@@ -24,6 +24,8 @@ members = [
     "warpin-harness-policy",
     "warpin-content-extract",
     "warpin-web-fetch",
+    "warpin-tauri-harness",
+    "warpin-media-local",
 ]
 
 [workspace.package]
@@ -105,6 +107,8 @@ warpin-harness-core = { path = "warpin-harness-core", version = "0.1.0" }
 warpin-harness-policy = { path = "warpin-harness-policy", version = "0.1.0" }
 warpin-content-extract = { path = "warpin-content-extract", version = "0.1.0" }
 warpin-web-fetch = { path = "warpin-web-fetch", version = "0.1.0" }
+warpin-tauri-harness = { path = "warpin-tauri-harness", version = "0.1.0" }
+warpin-media-local = { path = "warpin-media-local", version = "0.1.0" }
 
 # Protocol adapters retain their distinct delivery semantics.
 rumqttc = { version = "0.25.1", default-features = false, features = ["use-native-tls"] }
