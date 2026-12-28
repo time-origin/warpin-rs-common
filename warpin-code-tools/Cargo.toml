@@ -1,0 +1,33 @@
+[package]
+name = "warpin-code-tools"
+version = "0.1.0"
+edition.workspace = true
+license.workspace = true
+authors.workspace = true
+repository.workspace = true
+description = "Workspace-jailed file search, ripgrep text search, code outlines, optimistic-lock atomic edits, Git worktrees, and anonymous-tree checkpoints for the Warpin Harness SDK"
+readme = "README.md"
+keywords = ["agent", "code", "ripgrep", "git", "diff"]
+categories = ["development-tools", "filesystem"]
+include = ["src/**", "tests/**", "Cargo.toml", "LICENSE", "README.md"]
+
+[dependencies]
+async-trait.workspace = true
+chrono.workspace = true
+globset = "0.4"
+grep-matcher = "0.1"
+grep-regex = "0.1"
+grep-searcher = "0.1"
+hex.workspace = true
+ignore = "0.4"
+serde.workspace = true
+serde_json.workspace = true
+sha2.workspace = true
+similar = "3.3"
+tempfile.workspace = true
+thiserror.workspace = true
+uuid.workspace = true
+warpin-harness-core.workspace = true
+
+[dev-dependencies]
+tokio.workspace = true

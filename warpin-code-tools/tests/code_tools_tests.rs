@@ -1,0 +1,1498 @@
+use std::fs;
+use std::path::Path;
+use std::process::Command;
+use std::sync::Arc;
+
+use serde_json::json;
+use tempfile::TempDir;
+use warpin_code_tools::{
+    CodeOutlineRequest, CodeToolError, DeleteFileRequest, DeletedKind, EditFileRequest,
+    FindFilesRequest, GitDiffMode, GitDiffRequest, GitWorktreeRequest, GitWorktreeResult,
+    ReadFileWindowRequest, SearchTextRequest, TextEdit, WorkspaceJail, WriteFileRequest,
+    checkpoint_create, checkpoint_list, checkpoint_restore, code_outline, delete_file, edit_file,
+    find_files, git_diff, git_status, git_worktree, read_file_window, register_code_tools,
+    search_text, validate_worktree_name, write_file,
+};
+use warpin_harness_core::{HarnessRegistry, ToolContext, ToolStatus};
+
+fn run_git(dir: &Path, args: &[&str]) -> String {
+    let out = Command::new("git")
+        .args(args)
+        .current_dir(dir)
+        .env("GIT_TERMINAL_PROMPT", "0")
+        .env("GIT_AUTHOR_NAME", "Warpin Test")
+        .env("GIT_AUTHOR_EMAIL", "test@warpin.io")
+        .env("GIT_COMMITTER_NAME", "Warpin Test")
+        .env("GIT_COMMITTER_EMAIL", "test@warpin.io")
+        .output()
+        .expect("git command should spawn");
+    assert!(
+        out.status.success(),
+        "git {:?} failed: {}",
+        args,
+        String::from_utf8_lossy(&out.stderr)
+    );
+    String::from_utf8_lossy(&out.stdout).trim().to_owned()
+}
+
+fn init_git_repo() -> TempDir {
+    let dir = TempDir::new().expect("create tempdir");
+    run_git(dir.path(), &["init", "-b", "main"]);
+    run_git(dir.path(), &["config", "user.name", "Warpin Test"]);
+    run_git(dir.path(), &["config", "user.email", "test@warpin.io"]);
+    // Disable gpg signing in case host environment has global commit.gpgsign = true.
+    run_git(dir.path(), &["config", "commit.gpgsign", "false"]);
+    dir
+}
+
+// ── 1. WorkspaceJail security tests ──
+
+#[test]
+fn jail_rejects_traversal_absolute_nul_and_git_writes() {
+    let repo = init_git_repo();
+    fs::write(repo.path().join("hello.txt"), "hello\n").unwrap();
+    let jail = WorkspaceJail::new(repo.path()).unwrap();
+
+    // Traversal & absolute & Windows drive paths
+    for bad in [
+        "../outside.txt",
+        "sub/../../outside.txt",
+        "sub\\..\\..\\outside.txt",
+        "/etc/passwd",
+        "\\Windows\\System32\\cmd.exe",
+        "C:/Windows/win.ini",
+        "C:\\Windows\\win.ini",
+    ] {
+        let err = jail.resolve_read(bad).unwrap_err();
+        assert!(
+            matches!(err, CodeToolError::PathEscape { .. }),
+            "expected PathEscape for {bad:?}, got {err:?}"
+        );
+    }
+
+    // NUL bytes, control chars, backslashes, empty/root
+    for bad in ["foo\0bar.txt", "foo\nbar.txt", "a\\b.txt", "", ".", "./"] {
+        let err = jail.resolve_write(bad).unwrap_err();
+        assert!(
+            matches!(err, CodeToolError::InvalidPath { .. }),
+            "expected InvalidPath for {bad:?}, got {err:?}"
+        );
+    }
+
+    // Direct .git internal mutation is forbidden across write/edit/delete
+    for git_target in [
+        ".git/config",
+        ".git/HEAD",
+        ".GIT/config",
+        ".git/hooks/pre-commit",
+        "nested/.git/config",
+    ] {
+        let w_err = write_file(
+            &jail,
+            &WriteFileRequest {
+                rel_path: git_target.to_owned(),
+                content: "pwned".to_owned(),
+                create_only: false,
+                expected_sha256: None,
+                max_bytes: None,
+            },
+        )
+        .unwrap_err();
+        assert!(
+            matches!(w_err, CodeToolError::GitInternalMutationForbidden { .. }),
+            "expected GitInternalMutationForbidden writing {git_target:?}, got {w_err:?}"
+        );
+
+        let d_err = delete_file(
+            &jail,
+            &DeleteFileRequest {
+                rel_path: git_target.to_owned(),
+                expected_sha256: None,
+            },
+        )
+        .unwrap_err();
+        assert!(
+            matches!(d_err, CodeToolError::GitInternalMutationForbidden { .. }),
+            "expected GitInternalMutationForbidden deleting {git_target:?}, got {d_err:?}"
+        );
+    }
+
+    // Normal dotfiles like .gitignore and .github/workflows/ci.yml remain writable
+    write_file(
+        &jail,
+        &WriteFileRequest {
+            rel_path: ".gitignore".to_owned(),
+            content: "target/\n".to_owned(),
+            create_only: false,
+            expected_sha256: None,
+            max_bytes: None,
+        },
+    )
+    .unwrap();
+    write_file(
+        &jail,
+        &WriteFileRequest {
+            rel_path: ".github/workflows/ci.yml".to_owned(),
+            content: "name: CI\n".to_owned(),
+            create_only: true,
+            expected_sha256: None,
+            max_bytes: None,
+        },
+    )
+    .unwrap();
+}
+
+#[cfg(unix)]
+#[test]
+fn jail_rejects_symlink_escapes_for_existing_and_new_files() {
+    use std::os::unix::fs::symlink;
+
+    let outside = TempDir::new().unwrap();
+    let secret_file = outside.path().join("secret.txt");
+    fs::write(&secret_file, "top-secret\n").unwrap();
+
+    let repo = init_git_repo();
+    let jail = WorkspaceJail::new(repo.path()).unwrap();
+
+    // Symlink to outside file
+    symlink(&secret_file, repo.path().join("escape_file.txt")).unwrap();
+    // Symlink to outside dir
+    symlink(outside.path(), repo.path().join("escape_dir")).unwrap();
+    // Dangling symlink pointing outside root
+    symlink(
+        outside.path().join("does_not_exist.txt"),
+        repo.path().join("dangling_escape.txt"),
+    )
+    .unwrap();
+    // Symlink pointing to .git/config inside root
+    symlink(
+        repo.path().join(".git/config"),
+        repo.path().join("sneaky_git_config"),
+    )
+    .unwrap();
+
+    // Reading outside symlink -> PathEscape
+    assert!(matches!(
+        read_file_window(
+            &jail,
+            &ReadFileWindowRequest {
+                rel_path: "escape_file.txt".to_owned(),
+                ..Default::default()
+            }
+        ),
+        Err(CodeToolError::PathEscape { .. })
+    ));
+
+    // Creating a NEW file through a symlinked ancestor escaping root -> PathEscape
+    assert!(matches!(
+        write_file(
+            &jail,
+            &WriteFileRequest {
+                rel_path: "escape_dir/sub/pwned.txt".to_owned(),
+                content: "evil".to_owned(),
+                create_only: false,
+                expected_sha256: None,
+                max_bytes: None,
+            }
+        ),
+        Err(CodeToolError::PathEscape { .. })
+    ));
+    assert!(!outside.path().join("sub/pwned.txt").exists());
+
+    // Writing through dangling outside symlink -> PathEscape
+    assert!(matches!(
+        write_file(
+            &jail,
+            &WriteFileRequest {
+                rel_path: "dangling_escape.txt".to_owned(),
+                content: "evil".to_owned(),
+                create_only: false,
+                expected_sha256: None,
+                max_bytes: None,
+            }
+        ),
+        Err(CodeToolError::PathEscape { .. })
+    ));
+    assert!(!outside.path().join("does_not_exist.txt").exists());
+
+    // Editing through symlink pointing to .git/config -> GitInternalMutationForbidden
+    assert!(matches!(
+        edit_file(
+            &jail,
+            &EditFileRequest {
+                rel_path: "sneaky_git_config".to_owned(),
+                expected_sha256: None,
+                edits: vec![TextEdit {
+                    target: "core".to_owned(),
+                    replacement: "evil".to_owned(),
+                    replace_all: false,
+                }],
+            }
+        ),
+        Err(CodeToolError::GitInternalMutationForbidden { .. })
+    ));
+
+    // Deleting outside symlink -> PathEscape (and outside file untouched!)
+    assert!(matches!(
+        delete_file(
+            &jail,
+            &DeleteFileRequest {
+                rel_path: "escape_file.txt".to_owned(),
+                expected_sha256: None,
+            }
+        ),
+        Err(CodeToolError::PathEscape { .. })
+    ));
+    assert!(secret_file.exists());
+}
+
+// ── 2. find_files & search_text tests ──
+
+#[test]
+fn find_files_respects_gitignore_exclude_sort_and_pagination() {
+    let repo = init_git_repo();
+    fs::write(repo.path().join(".gitignore"), "*.log\nignored_dir/\n").unwrap();
+    fs::create_dir_all(repo.path().join(".git/info")).unwrap();
+    fs::write(repo.path().join(".git/info/exclude"), "excluded_local.txt\n").unwrap();
+
+    fs::create_dir_all(repo.path().join("src/nested")).unwrap();
+    fs::create_dir_all(repo.path().join("ignored_dir")).unwrap();
+    fs::create_dir_all(repo.path().join("target/debug")).unwrap();
+    fs::create_dir_all(repo.path().join("node_modules/pkg")).unwrap();
+
+    fs::write(repo.path().join("src/b.rs"), "fn b() {}\n").unwrap();
+    fs::write(repo.path().join("src/a.rs"), "fn a() {}\n").unwrap();
+    fs::write(repo.path().join("src/nested/c.rs"), "fn c() {}\n").unwrap();
+    fs::write(repo.path().join("src/debug.log"), "should be ignored\n").unwrap();
+    fs::write(repo.path().join("ignored_dir/x.rs"), "ignored\n").unwrap();
+    fs::write(repo.path().join("excluded_local.txt"), "excluded\n").unwrap();
+    fs::write(repo.path().join("target/debug/out.rs"), "build artifact\n").unwrap();
+    fs::write(repo.path().join("node_modules/pkg/index.js"), "dep\n").unwrap();
+    fs::write(repo.path().join("README.md"), "# Demo\n").unwrap();
+
+    let jail = WorkspaceJail::new(repo.path()).unwrap();
+
+    // Default find_files skips .git/, target/, node_modules/, .gitignore, .git/info/exclude
+    let all = find_files(&jail, &FindFilesRequest::default()).unwrap();
+    let paths: Vec<&str> = all.files.iter().map(|f| f.rel_path.as_str()).collect();
+    assert_eq!(
+        paths,
+        vec![
+            ".gitignore",
+            "README.md",
+            "src/a.rs",
+            "src/b.rs",
+            "src/nested/c.rs"
+        ]
+    );
+    assert!(!all.truncated);
+    assert_eq!(all.next_cursor, None);
+
+    // Extension + pagination + cursor
+    let page1 = find_files(
+        &jail,
+        &FindFilesRequest {
+            extension: Some(".rs".to_owned()),
+            max_results: Some(2),
+            cursor: 0,
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    assert_eq!(page1.total_matched, 3);
+    assert!(page1.truncated);
+    assert_eq!(page1.next_cursor, Some(2));
+    assert_eq!(
+        page1
+            .files
+            .iter()
+            .map(|f| f.rel_path.as_str())
+            .collect::<Vec<_>>(),
+        vec!["src/a.rs", "src/b.rs"]
+    );
+
+    let page2 = find_files(
+        &jail,
+        &FindFilesRequest {
+            extension: Some("rs".to_owned()),
+            max_results: Some(2),
+            cursor: page1.next_cursor.unwrap(),
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    assert!(!page2.truncated);
+    assert_eq!(page2.next_cursor, None);
+    assert_eq!(
+        page2
+            .files
+            .iter()
+            .map(|f| f.rel_path.as_str())
+            .collect::<Vec<_>>(),
+        vec!["src/nested/c.rs"]
+    );
+
+    // Subpath still respects root `.gitignore` (`src/debug.log` excluded)
+    let sub = find_files(
+        &jail,
+        &FindFilesRequest {
+            subpath: Some("src".to_owned()),
+            glob: Some("*.rs".to_owned()),
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    assert_eq!(sub.total_matched, 3);
+
+    // Custom exclude_dirs allows inspecting `target/` when explicitly opted in
+    let with_target = find_files(
+        &jail,
+        &FindFilesRequest {
+            exclude_dirs: Some(vec![".git".to_owned(), "node_modules".to_owned()]),
+            glob: Some("target/**/*.rs".to_owned()),
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    assert_eq!(with_target.files.len(), 1);
+    assert_eq!(with_target.files[0].rel_path, "target/debug/out.rs");
+}
+
+#[test]
+fn search_text_supports_literal_regex_context_bounds_and_skips_binary() {
+    let dir = TempDir::new().unwrap();
+    fs::create_dir_all(dir.path().join("src")).unwrap();
+    fs::write(
+        dir.path().join("src/code.rs"),
+        "line1\nline2\nlet val = foo.bar[0](x);\nline4\nline5\nfn ALPHA_beta() {}\n",
+    )
+    .unwrap();
+    // Binary file containing a matching prefix followed by NUL byte
+    fs::write(
+        dir.path().join("src/blob.bin"),
+        b"foo.bar[0](x)\n\x00\x01\x02binary payload",
+    )
+    .unwrap();
+    // Very long line to verify max_line_chars truncation
+    fs::write(
+        dir.path().join("src/long.txt"),
+        format!("needle_{}\n", "x".repeat(500)),
+    )
+    .unwrap();
+
+    let jail = WorkspaceJail::new(dir.path()).unwrap();
+
+    // Literal search with regex metacharacters + context_lines + binary skip
+    let mut lit_req = SearchTextRequest::literal("foo.bar[0](x)");
+    lit_req.context_lines = 2;
+    let lit = search_text(&jail, &lit_req).unwrap();
+    assert_eq!(lit.matches.len(), 1);
+    assert_eq!(lit.binary_files_skipped, 1);
+    assert!(!lit.truncated);
+    let m = &lit.matches[0];
+    assert_eq!(m.rel_path, "src/code.rs");
+    assert_eq!(m.line_number, 3);
+    assert_eq!(m.column, 11);
+    assert_eq!(m.before_context.len(), 2);
+    assert_eq!(m.before_context[0].line_number, 1);
+    assert_eq!(m.before_context[1].line_number, 2);
+    assert_eq!(m.after_context.len(), 2);
+    assert_eq!(m.after_context[0].line_number, 4);
+    assert_eq!(m.after_context[1].line_number, 5);
+
+    // Case-insensitive regex search with file_glob
+    let mut rx_req = SearchTextRequest::regex(r"fn\s+alpha_\w+\(\)");
+    rx_req.case_sensitive = false;
+    rx_req.file_glob = Some("*.rs".to_owned());
+    let rx = search_text(&jail, &rx_req).unwrap();
+    assert_eq!(rx.matches.len(), 1);
+    assert_eq!(rx.matches[0].line_number, 6);
+
+    // Long line truncation
+    let mut trunc_req = SearchTextRequest::literal("needle_");
+    trunc_req.max_line_chars = Some(40);
+    let trunc = search_text(&jail, &trunc_req).unwrap();
+    assert_eq!(trunc.matches.len(), 1);
+    assert!(trunc.matches[0].line_truncated);
+    assert!(trunc.matches[0].line.ends_with("..."));
+    assert_eq!(trunc.matches[0].line.chars().count(), 43);
+
+    // max_matches truncation
+    let mut cap_req = SearchTextRequest::regex(r"line\d");
+    cap_req.max_matches = Some(2);
+    let cap = search_text(&jail, &cap_req).unwrap();
+    assert_eq!(cap.matches.len(), 2);
+    assert!(cap.truncated);
+}
+
+// ── 3. read_file_window & code_outline tests ──
+
+#[test]
+fn read_file_window_pagination_sha256_and_byte_caps() {
+    let dir = TempDir::new().unwrap();
+    let lines: Vec<String> = (1..=950).map(|i| format!("line-{i:04}")).collect();
+    let full_text = format!("{}\n", lines.join("\n"));
+    fs::write(dir.path().join("big.txt"), &full_text).unwrap();
+    fs::write(dir.path().join("empty.txt"), "").unwrap();
+    fs::write(dir.path().join("bin.dat"), b"\x89PNG\r\n\x1a\n\x00\x00").unwrap();
+
+    let jail = WorkspaceJail::new(dir.path()).unwrap();
+
+    // First window hits hard 800-line cap
+    let w1 = read_file_window(
+        &jail,
+        &ReadFileWindowRequest {
+            rel_path: "big.txt".to_owned(),
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    assert_eq!(w1.start_line, 1);
+    assert_eq!(w1.end_line, 800);
+    assert_eq!(w1.total_lines, 950);
+    assert_eq!(w1.byte_size, full_text.len() as u64);
+    assert!(w1.truncated);
+    assert_eq!(w1.next_start_line, Some(801));
+
+    // Second window reads remainder and returns the IDENTICAL full-file SHA-256
+    let w2 = read_file_window(
+        &jail,
+        &ReadFileWindowRequest {
+            rel_path: "big.txt".to_owned(),
+            start_line: w1.next_start_line,
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    assert_eq!(w2.start_line, 801);
+    assert_eq!(w2.end_line, 950);
+    assert!(!w2.truncated);
+    assert_eq!(w2.next_start_line, None);
+    assert_eq!(w1.file_sha256, w2.file_sha256);
+
+    // Byte cap stops cleanly and returns next_start_line
+    let wb = read_file_window(
+        &jail,
+        &ReadFileWindowRequest {
+            rel_path: "big.txt".to_owned(),
+            start_line: Some(1),
+            end_line: Some(100),
+            max_bytes: Some(35),
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    assert!(wb.truncated);
+    assert_eq!(wb.end_line, 3); // 3 * 10 bytes = 30 <= 35, 4th line would be 40 > 35
+    assert_eq!(wb.next_start_line, Some(4));
+
+    // Empty file
+    let empty = read_file_window(
+        &jail,
+        &ReadFileWindowRequest {
+            rel_path: "empty.txt".to_owned(),
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    assert_eq!(empty.total_lines, 0);
+    assert_eq!(empty.end_line, 0);
+    assert!(!empty.truncated);
+    assert_eq!(
+        empty.file_sha256,
+        "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
+    );
+
+    // Binary rejection
+    assert!(matches!(
+        read_file_window(
+            &jail,
+            &ReadFileWindowRequest {
+                rel_path: "bin.dat".to_owned(),
+                ..Default::default()
+            }
+        ),
+        Err(CodeToolError::BinaryOrInvalidUtf8 { .. })
+    ));
+}
+
+#[test]
+fn code_outline_extracts_symbols_across_six_languages() {
+    let dir = TempDir::new().unwrap();
+    fs::write(
+        dir.path().join("lib.rs"),
+        r#"// fn commented_out() {}
+/* nested /* fn also_ignored() {} */ */
+pub mod inner;
+pub const MAX_ITEMS: usize = 64;
+pub type Alias = Vec<String>;
+pub struct Widget { id: u64 }
+pub enum State { Ready, Busy }
+pub trait Runner {
+    fn run(&self);
+}
+impl Runner for Widget {
+    pub const fn version() -> u32 { 1 }
+    pub async fn execute(&self) {}
+}
+"#,
+    )
+    .unwrap();
+
+    fs::write(
+        dir.path().join("app.ts"),
+        r#"// export function ignored() {}
+export interface Config {
+    port: number;
+}
+export type Mode = "fast" | "safe";
+export const DEFAULT_PORT = 8080;
+export class Server {
+    start() {
+        const localOnly = 1;
+    }
+}
+export async function boot(cfg: Config) {}
+"#,
+    )
+    .unwrap();
+
+    fs::write(
+        dir.path().join("worker.py"),
+        r#""""
+def inside_docstring():
+    pass
+"""
+class JobRunner:
+    def __init__(self):
+        pass
+
+    async def run_job(self, job_id: str):
+        return job_id
+
+def helper():
+    return 42
+"#,
+    )
+    .unwrap();
+
+    fs::write(
+        dir.path().join("main.go"),
+        r#"package main
+
+type Service struct {
+    Name string
+}
+
+type Handler interface {
+    Serve()
+}
+
+func (s *Service) Start() error {
+    return nil
+}
+
+func main() {}
+"#,
+    )
+    .unwrap();
+
+    fs::write(
+        dir.path().join("Model.java"),
+        r#"package io.warpin;
+
+public sealed interface Node {}
+public record Point(int x, int y) implements Node {}
+public enum Color { RED, BLUE }
+public final class Canvas {}
+"#,
+    )
+    .unwrap();
+
+    fs::write(
+        dir.path().join("GUIDE.md"),
+        r#"# Overview
+
+```bash
+# Not a heading inside fence
+```
+
+## Architecture
+### Workspace Jail
+"#,
+    )
+    .unwrap();
+
+    let jail = WorkspaceJail::new(dir.path()).unwrap();
+
+    let rs = code_outline(
+        &jail,
+        &CodeOutlineRequest {
+            rel_path: "lib.rs".to_owned(),
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    assert_eq!(rs.language, "rust");
+    let rs_pairs: Vec<(&str, &str)> = rs
+        .symbols
+        .iter()
+        .map(|s| (s.kind.as_str(), s.name.as_str()))
+        .collect();
+    assert_eq!(
+        rs_pairs,
+        vec![
+            ("mod", "inner"),
+            ("const", "MAX_ITEMS"),
+            ("type", "Alias"),
+            ("struct", "Widget"),
+            ("enum", "State"),
+            ("trait", "Runner"),
+            ("fn", "run"),
+            ("impl", "Runner for Widget"),
+            ("fn", "version"),
+            ("fn", "execute"),
+        ]
+    );
+
+    let ts = code_outline(
+        &jail,
+        &CodeOutlineRequest {
+            rel_path: "app.ts".to_owned(),
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    let ts_pairs: Vec<(&str, &str)> = ts
+        .symbols
+        .iter()
+        .map(|s| (s.kind.as_str(), s.name.as_str()))
+        .collect();
+    assert_eq!(
+        ts_pairs,
+        vec![
+            ("interface", "Config"),
+            ("type", "Mode"),
+            ("const", "DEFAULT_PORT"),
+            ("class", "Server"),
+            ("function", "boot"),
+        ]
+    );
+
+    let py = code_outline(
+        &jail,
+        &CodeOutlineRequest {
+            rel_path: "worker.py".to_owned(),
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    let py_pairs: Vec<(&str, &str)> = py
+        .symbols
+        .iter()
+        .map(|s| (s.kind.as_str(), s.name.as_str()))
+        .collect();
+    assert_eq!(
+        py_pairs,
+        vec![
+            ("class", "JobRunner"),
+            ("def", "__init__"),
+            ("def", "run_job"),
+            ("def", "helper"),
+        ]
+    );
+
+    let go = code_outline(
+        &jail,
+        &CodeOutlineRequest {
+            rel_path: "main.go".to_owned(),
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    let go_pairs: Vec<(&str, &str)> = go
+        .symbols
+        .iter()
+        .map(|s| (s.kind.as_str(), s.name.as_str()))
+        .collect();
+    assert_eq!(
+        go_pairs,
+        vec![
+            ("type", "Service"),
+            ("type", "Handler"),
+            ("func", "Start"),
+            ("func", "main"),
+        ]
+    );
+
+    let java = code_outline(
+        &jail,
+        &CodeOutlineRequest {
+            rel_path: "Model.java".to_owned(),
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    let java_pairs: Vec<(&str, &str)> = java
+        .symbols
+        .iter()
+        .map(|s| (s.kind.as_str(), s.name.as_str()))
+        .collect();
+    assert_eq!(
+        java_pairs,
+        vec![
+            ("interface", "Node"),
+            ("record", "Point"),
+            ("enum", "Color"),
+            ("class", "Canvas"),
+        ]
+    );
+
+    let md = code_outline(
+        &jail,
+        &CodeOutlineRequest {
+            rel_path: "GUIDE.md".to_owned(),
+            max_symbols: Some(2),
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    assert!(md.truncated);
+    assert_eq!(md.symbols.len(), 2);
+    assert_eq!(md.symbols[0].kind, "h1");
+    assert_eq!(md.symbols[0].name, "Overview");
+    assert_eq!(md.symbols[1].kind, "h2");
+    assert_eq!(md.symbols[1].name, "Architecture");
+}
+
+// ── 4. edit_file, write_file, delete_file tests ──
+
+#[test]
+fn edit_file_atomic_multihunk_optimistic_lock_and_all_or_nothing_validation() {
+    let dir = TempDir::new().unwrap();
+    let original = "alpha beta gamma\nfoo = 1\nfoo = 1\nomega\n";
+    let file_path = dir.path().join("sample.rs");
+    fs::write(&file_path, original).unwrap();
+
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        fs::set_permissions(&file_path, fs::Permissions::from_mode(0o755)).unwrap();
+    }
+
+    let jail = WorkspaceJail::new(dir.path()).unwrap();
+    let read = read_file_window(
+        &jail,
+        &ReadFileWindowRequest {
+            rel_path: "sample.rs".to_owned(),
+            ..Default::default()
+        },
+    )
+    .unwrap();
+
+    // 1. SHA-256 conflict -> ZERO disk write
+    let conflict = edit_file(
+        &jail,
+        &EditFileRequest {
+            rel_path: "sample.rs".to_owned(),
+            expected_sha256: Some("0".repeat(64)),
+            edits: vec![TextEdit {
+                target: "omega".to_owned(),
+                replacement: "OMEGA".to_owned(),
+                replace_all: false,
+            }],
+        },
+    )
+    .unwrap_err();
+    assert!(matches!(
+        conflict,
+        CodeToolError::Sha256Conflict { ref actual, .. } if actual == &read.file_sha256
+    ));
+    assert_eq!(fs::read_to_string(&file_path).unwrap(), original);
+
+    // 2. Ambiguous target when replace_all == false -> ZERO disk write
+    let ambig = edit_file(
+        &jail,
+        &EditFileRequest {
+            rel_path: "sample.rs".to_owned(),
+            expected_sha256: Some(read.file_sha256.clone()),
+            edits: vec![
+                TextEdit {
+                    target: "omega".to_owned(),
+                    replacement: "OMEGA".to_owned(),
+                    replace_all: false,
+                },
+                TextEdit {
+                    target: "foo = 1".to_owned(),
+                    replacement: "foo = 2".to_owned(),
+                    replace_all: false,
+                },
+            ],
+        },
+    )
+    .unwrap_err();
+    assert!(matches!(
+        ambig,
+        CodeToolError::AmbiguousEditTarget {
+            edit_index: 1,
+            matches: 2,
+            ..
+        }
+    ));
+    assert_eq!(fs::read_to_string(&file_path).unwrap(), original);
+
+    // 3. Overlapping byte spans across edits -> ZERO disk write
+    let overlap = edit_file(
+        &jail,
+        &EditFileRequest {
+            rel_path: "sample.rs".to_owned(),
+            expected_sha256: Some(read.file_sha256.clone()),
+            edits: vec![
+                TextEdit {
+                    target: "alpha beta".to_owned(),
+                    replacement: "A B".to_owned(),
+                    replace_all: false,
+                },
+                TextEdit {
+                    target: "beta gamma".to_owned(),
+                    replacement: "B G".to_owned(),
+                    replace_all: false,
+                },
+            ],
+        },
+    )
+    .unwrap_err();
+    assert!(matches!(overlap, CodeToolError::OverlappingEdits { .. }));
+    assert_eq!(fs::read_to_string(&file_path).unwrap(), original);
+
+    // 4. Missing target -> ZERO disk write
+    let missing = edit_file(
+        &jail,
+        &EditFileRequest {
+            rel_path: "sample.rs".to_owned(),
+            expected_sha256: Some(read.file_sha256.clone()),
+            edits: vec![TextEdit {
+                target: "nonexistent".to_owned(),
+                replacement: "x".to_owned(),
+                replace_all: false,
+            }],
+        },
+    )
+    .unwrap_err();
+    assert!(matches!(missing, CodeToolError::EditTargetNotFound { .. }));
+    assert_eq!(fs::read_to_string(&file_path).unwrap(), original);
+
+    // 5. Valid atomic multi-hunk edit with replace_all = true
+    let ok = edit_file(
+        &jail,
+        &EditFileRequest {
+            rel_path: "sample.rs".to_owned(),
+            expected_sha256: Some(read.file_sha256.clone()),
+            edits: vec![
+                TextEdit {
+                    target: "foo = 1".to_owned(),
+                    replacement: "foo = 2".to_owned(),
+                    replace_all: true,
+                },
+                TextEdit {
+                    target: "omega".to_owned(),
+                    replacement: "omega_1\nomega_2".to_owned(),
+                    replace_all: false,
+                },
+            ],
+        },
+    )
+    .unwrap();
+    assert_eq!(ok.before_sha256, read.file_sha256);
+    assert_ne!(ok.before_sha256, ok.after_sha256);
+    assert_eq!(ok.hunks_applied, 3);
+    assert_eq!(ok.removed_lines, 3);
+    assert_eq!(ok.added_lines, 4);
+    assert!(ok.unified_diff.contains("--- a/sample.rs"));
+    assert!(ok.unified_diff.contains("+++ b/sample.rs"));
+    assert!(ok.unified_diff.contains("+omega_2"));
+    assert_eq!(
+        fs::read_to_string(&file_path).unwrap(),
+        "alpha beta gamma\nfoo = 2\nfoo = 2\nomega_1\nomega_2\n"
+    );
+
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let mode = fs::metadata(&file_path).unwrap().permissions().mode() & 0o777;
+        assert_eq!(mode, 0o755, "atomic rename must preserve Unix mode");
+    }
+}
+
+#[test]
+fn write_file_and_delete_file_enforces_caps_create_only_and_sha256() {
+    let dir = TempDir::new().unwrap();
+    let jail = WorkspaceJail::new(dir.path()).unwrap();
+
+    // Size cap enforcement
+    assert!(matches!(
+        write_file(
+            &jail,
+            &WriteFileRequest {
+                rel_path: "huge.txt".to_owned(),
+                content: "abcdef".to_owned(),
+                create_only: false,
+                expected_sha256: None,
+                max_bytes: Some(3),
+            }
+        ),
+        Err(CodeToolError::SizeLimitExceeded {
+            actual: 6,
+            limit: 3
+        })
+    ));
+
+    // Create nested file
+    let created = write_file(
+        &jail,
+        &WriteFileRequest {
+            rel_path: "nested/dir/file.txt".to_owned(),
+            content: "hello\n".to_owned(),
+            create_only: true,
+            expected_sha256: None,
+            max_bytes: None,
+        },
+    )
+    .unwrap();
+    assert!(created.created);
+    assert_eq!(created.bytes_written, 6);
+    assert!(created.unified_diff.contains("+hello"));
+
+    // create_only rejects overwrite
+    assert!(matches!(
+        write_file(
+            &jail,
+            &WriteFileRequest {
+                rel_path: "nested/dir/file.txt".to_owned(),
+                content: "overwrite\n".to_owned(),
+                create_only: true,
+                expected_sha256: None,
+                max_bytes: None,
+            }
+        ),
+        Err(CodeToolError::AlreadyExists { .. })
+    ));
+
+    // delete_file refuses non-empty directory
+    assert!(matches!(
+        delete_file(
+            &jail,
+            &DeleteFileRequest {
+                rel_path: "nested/dir".to_owned(),
+                expected_sha256: None,
+            }
+        ),
+        Err(CodeToolError::InvalidInput { .. })
+    ));
+
+    // delete_file rejects wrong sha256 without deleting
+    assert!(matches!(
+        delete_file(
+            &jail,
+            &DeleteFileRequest {
+                rel_path: "nested/dir/file.txt".to_owned(),
+                expected_sha256: Some("f".repeat(64)),
+            }
+        ),
+        Err(CodeToolError::Sha256Conflict { .. })
+    ));
+    assert!(dir.path().join("nested/dir/file.txt").exists());
+
+    // delete_file succeeds with exact sha256, then deletes empty directory
+    let del_file = delete_file(
+        &jail,
+        &DeleteFileRequest {
+            rel_path: "nested/dir/file.txt".to_owned(),
+            expected_sha256: Some(created.after_sha256),
+        },
+    )
+    .unwrap();
+    assert_eq!(del_file.deleted_kind, DeletedKind::File);
+
+    let del_dir = delete_file(
+        &jail,
+        &DeleteFileRequest {
+            rel_path: "nested/dir".to_owned(),
+            expected_sha256: None,
+        },
+    )
+    .unwrap();
+    assert_eq!(del_dir.deleted_kind, DeletedKind::EmptyDirectory);
+}
+
+// ── 5. git_status, git_diff, git_worktree, and anonymous-tree checkpoint tests ──
+
+#[test]
+fn git_status_and_git_diff_report_stats_and_cap_diff_bytes() {
+    let repo = init_git_repo();
+    fs::write(repo.path().join("a.txt"), "one\ntwo\nthree\n").unwrap();
+    fs::write(repo.path().join("b.txt"), "alpha\nbeta\n").unwrap();
+    run_git(repo.path(), &["add", "."]);
+    run_git(repo.path(), &["commit", "-m", "initial"]);
+
+    // Modify unstaged, stage another, add untracked
+    fs::write(repo.path().join("a.txt"), "one\ntwo-edited\nthree\nfour\n").unwrap();
+    fs::write(repo.path().join("b.txt"), "alpha\nbeta-staged\n").unwrap();
+    run_git(repo.path(), &["add", "b.txt"]);
+    fs::write(repo.path().join("untracked.txt"), "hi\n").unwrap();
+
+    let jail = WorkspaceJail::new(repo.path()).unwrap();
+    let status = git_status(&jail).unwrap();
+    assert_eq!(status.branch.as_deref(), Some("main"));
+    assert!(status.head_sha.is_some());
+    assert!(!status.clean);
+    assert_eq!(status.staged, vec!["b.txt"]);
+    assert_eq!(status.unstaged, vec!["a.txt"]);
+    assert_eq!(status.untracked, vec!["untracked.txt"]);
+
+    let unstaged_diff = git_diff(&jail, &GitDiffRequest::default()).unwrap();
+    assert!(!unstaged_diff.truncated);
+    assert_eq!(unstaged_diff.files.len(), 1);
+    assert_eq!(unstaged_diff.files[0].path, "a.txt");
+    assert_eq!(unstaged_diff.files[0].status, "M");
+    assert_eq!(unstaged_diff.files[0].added, 2);
+    assert_eq!(unstaged_diff.files[0].removed, 1);
+
+    let staged_diff = git_diff(
+        &jail,
+        &GitDiffRequest {
+            mode: GitDiffMode::Staged,
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    assert_eq!(staged_diff.files.len(), 1);
+    assert_eq!(staged_diff.files[0].path, "b.txt");
+
+    // Diff truncation cap + option-injection guard
+    let capped = git_diff(
+        &jail,
+        &GitDiffRequest {
+            mode: GitDiffMode::BaseRef,
+            base_ref: Some("HEAD".to_owned()),
+            max_bytes: Some(40),
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    assert!(capped.truncated);
+    assert!(capped.unified_diff.len() <= 40);
+    assert_eq!(capped.files.len(), 2);
+
+    assert!(matches!(
+        git_diff(
+            &jail,
+            &GitDiffRequest {
+                mode: GitDiffMode::BaseRef,
+                base_ref: Some("--output=/tmp/evil".to_owned()),
+                ..Default::default()
+            }
+        ),
+        Err(CodeToolError::InvalidInput { .. })
+    ));
+}
+
+#[test]
+fn git_worktree_enforces_strict_dot_worktrees_and_info_exclude() {
+    let repo = init_git_repo();
+    fs::write(repo.path().join("README.md"), "hello\n").unwrap();
+    run_git(repo.path(), &["add", "."]);
+    run_git(repo.path(), &["commit", "-m", "initial"]);
+
+    let jail = WorkspaceJail::new(repo.path()).unwrap();
+
+    // Invalid worktree names rejected
+    for bad in ["", "../escape", ".hidden", "-dash", "a/b", &"a".repeat(65)] {
+        assert!(
+            matches!(
+                validate_worktree_name(bad),
+                Err(CodeToolError::InvalidWorktreeName { .. })
+            ),
+            "expected InvalidWorktreeName for {bad:?}"
+        );
+    }
+
+    // Create linked worktree strictly under `.worktrees/wt-1`
+    let created = git_worktree(
+        &jail,
+        &GitWorktreeRequest::Create {
+            name: "wt-1".to_owned(),
+            branch: Some("feat/wt-1".to_owned()),
+            base_ref: None,
+        },
+    )
+    .unwrap();
+    match created {
+        GitWorktreeResult::Created { worktree } => {
+            assert_eq!(worktree.name.as_deref(), Some("wt-1"));
+            assert_eq!(worktree.rel_path.as_deref(), Some(".worktrees/wt-1"));
+            assert_eq!(worktree.branch.as_deref(), Some("feat/wt-1"));
+            assert!(!worktree.is_main);
+        }
+        other => panic!("expected Created, got {other:?}"),
+    }
+
+    // `.git/info/exclude` contains `.worktrees/`
+    let exclude_content = fs::read_to_string(repo.path().join(".git/info/exclude")).unwrap();
+    assert!(
+        exclude_content
+            .lines()
+            .any(|l| l.trim() == ".worktrees/"),
+        ".git/info/exclude must contain .worktrees/"
+    );
+
+    // WorkspaceJail::with_worktree confines strictly to `.worktrees/wt-1`
+    let wt_jail = WorkspaceJail::with_worktree(repo.path(), ".worktrees/wt-1").unwrap();
+    assert!(wt_jail.repo_root().is_some());
+    assert!(matches!(
+        WorkspaceJail::with_worktree(repo.path(), "other/wt-1"),
+        Err(CodeToolError::PathEscape { .. })
+    ));
+
+    // List shows both main and linked worktree
+    let listed = git_worktree(&jail, &GitWorktreeRequest::List).unwrap();
+    match listed {
+        GitWorktreeResult::Listed { worktrees } => {
+            assert_eq!(worktrees.len(), 2);
+            assert!(worktrees.iter().any(|w| w.is_main));
+            assert!(
+                worktrees
+                    .iter()
+                    .any(|w| !w.is_main && w.name.as_deref() == Some("wt-1"))
+            );
+        }
+        other => panic!("expected Listed, got {other:?}"),
+    }
+
+    // Remove linked worktree cleanly
+    let removed = git_worktree(
+        &jail,
+        &GitWorktreeRequest::Remove {
+            name: "wt-1".to_owned(),
+            force: false,
+        },
+    )
+    .unwrap();
+    assert!(matches!(
+        removed,
+        GitWorktreeResult::Removed { ref name, ref rel_path }
+            if name == "wt-1" && rel_path == ".worktrees/wt-1"
+    ));
+    assert!(!repo.path().join(".worktrees/wt-1").exists());
+}
+
+#[test]
+fn anonymous_tree_checkpoint_create_and_restore_preserves_head_index_ignored_and_worktrees() {
+    let repo = init_git_repo();
+    fs::write(repo.path().join(".gitignore"), "target/\nnode_modules/\n").unwrap();
+    fs::create_dir_all(repo.path().join("src")).unwrap();
+    fs::write(repo.path().join("src/lib.rs"), "pub fn v1() -> i32 { 1 }\n").unwrap();
+    fs::write(repo.path().join("README.md"), "# Initial\n").unwrap();
+    run_git(repo.path(), &["add", "."]);
+    run_git(repo.path(), &["commit", "-m", "initial commit"]);
+
+    // Add a linked worktree and gitignored build cache files
+    let jail = WorkspaceJail::new(repo.path()).unwrap();
+    git_worktree(
+        &jail,
+        &GitWorktreeRequest::Create {
+            name: "wt-keep".to_owned(),
+            branch: None,
+            base_ref: None,
+        },
+    )
+    .unwrap();
+    fs::write(repo.path().join(".worktrees/wt-keep/keep.txt"), "keep-me\n").unwrap();
+    fs::create_dir_all(repo.path().join("target/debug")).unwrap();
+    fs::write(repo.path().join("target/debug/cache.bin"), b"build-cache-v1").unwrap();
+
+    // Also stage a deliberate change in user's real `.git/index` and snapshot its raw bytes
+    fs::write(repo.path().join("staged_only.txt"), "staged-v1\n").unwrap();
+    run_git(repo.path(), &["add", "staged_only.txt"]);
+    let real_index_before = fs::read(repo.path().join(".git/index")).unwrap();
+    let head_before = run_git(repo.path(), &["rev-parse", "HEAD"]);
+    let commit_count_before = run_git(repo.path(), &["rev-list", "--count", "HEAD"]);
+    assert_eq!(commit_count_before, "1");
+
+    // 1. Create checkpoint
+    let cp1 = checkpoint_create(&jail, "before-refactor").unwrap();
+    assert_eq!(cp1.label, "before-refactor");
+    assert_eq!(cp1.base_head.as_deref(), Some(head_before.as_str()));
+    assert_eq!(cp1.file_count, 4); // .gitignore, README.md, src/lib.rs, staged_only.txt
+    assert!(cp1.changed_files.contains(&"staged_only.txt".to_owned()));
+    // Real index and HEAD untouched!
+    assert_eq!(fs::read(repo.path().join(".git/index")).unwrap(), real_index_before);
+    assert_eq!(run_git(repo.path(), &["rev-parse", "HEAD"]), head_before);
+    assert_eq!(run_git(repo.path(), &["rev-list", "--count", "HEAD"]), "1");
+
+    // 2. Heavily mutate working tree: edit tracked file, delete tracked file, add new files,
+    //    and add a new gitignored build artifact!
+    fs::write(repo.path().join("src/lib.rs"), "pub fn v2_broken() {}\n").unwrap();
+    fs::remove_file(repo.path().join("README.md")).unwrap();
+    fs::write(repo.path().join("src/extra.rs"), "pub fn extra() {}\n").unwrap();
+    fs::create_dir_all(repo.path().join("new_dir/sub")).unwrap();
+    fs::write(repo.path().join("new_dir/sub/temp.rs"), "// temp\n").unwrap();
+    fs::write(repo.path().join("target/debug/new_artifact.bin"), b"keep-ignored").unwrap();
+
+    // 3. Restore cp1
+    let restored = checkpoint_restore(&jail, &cp1.checkpoint_id).unwrap();
+    assert_eq!(restored.restored_checkpoint_id, cp1.checkpoint_id);
+    assert_eq!(restored.restored_tree_sha, cp1.tree_sha);
+    assert_eq!(restored.head_sha.as_deref(), Some(head_before.as_str()));
+    assert!(restored.removed_files.contains(&"src/extra.rs".to_owned()));
+    assert!(restored.removed_files.contains(&"new_dir/sub/temp.rs".to_owned()));
+    assert!(restored.restored_files.contains(&"src/lib.rs".to_owned()));
+    assert!(restored.restored_files.contains(&"README.md".to_owned()));
+
+    // Exact tree restoration verified!
+    assert_eq!(
+        fs::read_to_string(repo.path().join("src/lib.rs")).unwrap(),
+        "pub fn v1() -> i32 { 1 }\n"
+    );
+    assert_eq!(
+        fs::read_to_string(repo.path().join("README.md")).unwrap(),
+        "# Initial\n"
+    );
+    assert!(!repo.path().join("src/extra.rs").exists());
+    assert!(!repo.path().join("new_dir/sub/temp.rs").exists());
+    assert!(!repo.path().join("new_dir").exists());
+
+    // Protected / gitignored paths 100% preserved!
+    assert_eq!(
+        fs::read(repo.path().join("target/debug/cache.bin")).unwrap(),
+        b"build-cache-v1"
+    );
+    assert_eq!(
+        fs::read(repo.path().join("target/debug/new_artifact.bin")).unwrap(),
+        b"keep-ignored"
+    );
+    assert_eq!(
+        fs::read_to_string(repo.path().join(".worktrees/wt-keep/keep.txt")).unwrap(),
+        "keep-me\n"
+    );
+
+    // HEAD commit hash, commit count, and real `.git/index` are 100% UNCHANGED!
+    assert_eq!(run_git(repo.path(), &["rev-parse", "HEAD"]), head_before);
+    assert_eq!(run_git(repo.path(), &["rev-list", "--count", "HEAD"]), "1");
+    assert_eq!(fs::read(repo.path().join(".git/index")).unwrap(), real_index_before);
+
+    // checkpoint_list returns newest-first: automatic safety checkpoint is first, cp1 is second!
+    let list = checkpoint_list(&jail).unwrap();
+    assert_eq!(list.len(), 2);
+    assert_eq!(list[0].checkpoint_id, restored.safety_checkpoint_id);
+    assert_eq!(
+        list[0].label,
+        format!("auto-before-restore-{}", cp1.checkpoint_id)
+    );
+    assert_eq!(list[1].checkpoint_id, cp1.checkpoint_id);
+
+    // Restoring the safety checkpoint brings back the pre-restore edits!
+    checkpoint_restore(&jail, &restored.safety_checkpoint_id).unwrap();
+    assert_eq!(
+        fs::read_to_string(repo.path().join("src/lib.rs")).unwrap(),
+        "pub fn v2_broken() {}\n"
+    );
+    assert!(repo.path().join("src/extra.rs").exists());
+    assert!(!repo.path().join("README.md").exists());
+    assert_eq!(run_git(repo.path(), &["rev-list", "--count", "HEAD"]), "1");
+}
+
+#[test]
+fn non_git_checkpoint_fallback_roundtrips_and_self_ignores() {
+    let dir = TempDir::new().unwrap();
+    fs::write(dir.path().join("main.txt"), "v1\n").unwrap();
+    let jail = WorkspaceJail::new(dir.path()).unwrap();
+
+    let cp = checkpoint_create(&jail, "plain-v1").unwrap();
+    assert!(cp.base_head.is_none());
+    assert_eq!(cp.file_count, 1);
+    assert_eq!(
+        fs::read_to_string(dir.path().join(".warpin-checkpoints/.gitignore")).unwrap(),
+        "*\n"
+    );
+
+    // find_files excludes .warpin-checkpoints/
+    let found = find_files(&jail, &FindFilesRequest::default()).unwrap();
+    assert_eq!(found.files.len(), 1);
+    assert_eq!(found.files[0].rel_path, "main.txt");
+
+    fs::write(dir.path().join("main.txt"), "v2\n").unwrap();
+    fs::write(dir.path().join("added.txt"), "new\n").unwrap();
+
+    let restored = checkpoint_restore(&jail, &cp.checkpoint_id).unwrap();
+    assert_eq!(fs::read_to_string(dir.path().join("main.txt")).unwrap(), "v1\n");
+    assert!(!dir.path().join("added.txt").exists());
+    assert_eq!(restored.removed_files, vec!["added.txt"]);
+    assert_eq!(restored.restored_files, vec!["main.txt"]);
+
+    let list = checkpoint_list(&jail).unwrap();
+    assert_eq!(list.len(), 2);
+    assert_eq!(list[0].checkpoint_id, restored.safety_checkpoint_id);
+}
+
+#[tokio::test]
+async fn harness_registry_registers_and_executes_code_module_tools() {
+    let dir = TempDir::new().unwrap();
+    let jail = Arc::new(WorkspaceJail::new(dir.path()).unwrap());
+
+    // Module filtering: disabled when only "web" is enabled
+    let mut web_only = HarnessRegistry::from_enable_flag("web");
+    assert_eq!(register_code_tools(&mut web_only, Arc::clone(&jail)).unwrap(), 0);
+
+    // Enabled under "code"
+    let mut registry = HarnessRegistry::from_enable_flag("code");
+    let count = register_code_tools(&mut registry, jail).unwrap();
+    assert_eq!(count, 13);
+
+    let ctx = ToolContext::default();
+    let w = registry
+        .execute(
+            "code.write_file",
+            &ctx,
+            json!({ "rel_path": "src/demo.rs", "content": "pub fn hi() -> i32 { 1 }\n" }),
+        )
+        .await
+        .unwrap();
+    assert_eq!(w.status, ToolStatus::Ok);
+    let sha = w.data["after_sha256"].as_str().unwrap().to_owned();
+
+    let e = registry
+        .execute(
+            "code.edit_file",
+            &ctx,
+            json!({
+                "rel_path": "src/demo.rs",
+                "expected_sha256": sha,
+                "edits": [{ "target": "{ 1 }", "replacement": "{ 42 }" }]
+            }),
+        )
+        .await
+        .unwrap();
+    assert_eq!(e.status, ToolStatus::Ok);
+
+    let outline = registry
+        .execute(
+            "code.code_outline",
+            &ctx,
+            json!({ "rel_path": "src/demo.rs" }),
+        )
+        .await
+        .unwrap();
+    assert_eq!(outline.data["symbols"][0]["name"], "hi");
+}
+
+#[test]
+fn read_window_utf8_single_line_cut_and_edit_crlf_hint() {
+    let dir = TempDir::new().unwrap();
+    // Single line with multi-byte UTF-8 characters exceeding max_bytes
+    fs::write(dir.path().join("utf8.txt"), "你好世界Rust编程测试\n").unwrap();
+    // CRLF file for missing-target hint test
+    fs::write(dir.path().join("crlf.txt"), "line1\r\nline2\r\n").unwrap();
+
+    let jail = WorkspaceJail::new(dir.path()).unwrap();
+
+    let cut = read_file_window(
+        &jail,
+        &ReadFileWindowRequest {
+            rel_path: "utf8.txt".to_owned(),
+            max_bytes: Some(7), // lands mid-char inside 3-byte UTF-8; must floor cleanly to 6 bytes ("你好")
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    assert!(cut.truncated);
+    assert_eq!(cut.content, "你好");
+    assert_eq!(cut.end_line, 1);
+
+    let err = edit_file(
+        &jail,
+        &EditFileRequest {
+            rel_path: "crlf.txt".to_owned(),
+            expected_sha256: None,
+            edits: vec![TextEdit {
+                target: "line1\nline2".to_owned(),
+                replacement: "replaced".to_owned(),
+                replace_all: false,
+            }],
+        },
+    )
+    .unwrap_err();
+    match err {
+        CodeToolError::EditTargetNotFound { hint, .. } => {
+            assert!(
+                hint.contains("CRLF"),
+                "expected CRLF hint, got: {hint}"
+            );
+        }
+        other => panic!("expected EditTargetNotFound, got {other:?}"),
+    }
+
+    // Empty edits list and empty target rejected with ZERO write
+    assert!(matches!(
+        edit_file(
+            &jail,
+            &EditFileRequest {
+                rel_path: "crlf.txt".to_owned(),
+                expected_sha256: None,
+                edits: vec![],
+            }
+        ),
+        Err(CodeToolError::InvalidEdit { .. })
+    ));
+    assert!(matches!(
+        edit_file(
+            &jail,
+            &EditFileRequest {
+                rel_path: "crlf.txt".to_owned(),
+                expected_sha256: None,
+                edits: vec![TextEdit {
+                    target: String::new(),
+                    replacement: "x".to_owned(),
+                    replace_all: false,
+                }],
+            }
+        ),
+        Err(CodeToolError::InvalidEdit { .. })
+    ));
+}
+
+#[test]
+fn unborn_git_repo_status_and_checkpoint_roundtrip() {
+    let repo = init_git_repo();
+    fs::write(repo.path().join("init.rs"), "fn start() {}\n").unwrap();
+    // Unignored `.worktrees/` dir should still be excluded by checkpoints cleanly
+    fs::create_dir_all(repo.path().join(".worktrees/scratch")).unwrap();
+    fs::write(repo.path().join(".worktrees/scratch/note.txt"), "stay\n").unwrap();
+
+    let jail = WorkspaceJail::new(repo.path()).unwrap();
+    let status = git_status(&jail).unwrap();
+    assert_eq!(status.branch.as_deref(), Some("main"));
+    assert!(status.head_sha.is_none());
+    assert!(status.untracked.contains(&"init.rs".to_owned()));
+
+    let cp = checkpoint_create(&jail, "unborn-initial").unwrap();
+    assert!(cp.base_head.is_none());
+    assert_eq!(cp.file_count, 1);
+
+    fs::write(repo.path().join("init.rs"), "fn mutated() {}\n").unwrap();
+    fs::write(repo.path().join("added.rs"), "fn added() {}\n").unwrap();
+
+    let restored = checkpoint_restore(&jail, &cp.checkpoint_id).unwrap();
+    assert!(restored.head_sha.is_none());
+    assert_eq!(
+        fs::read_to_string(repo.path().join("init.rs")).unwrap(),
+        "fn start() {}\n"
+    );
+    assert!(!repo.path().join("added.rs").exists());
+    // Unignored `.worktrees/scratch/note.txt` was NOT touched!
+    assert_eq!(
+        fs::read_to_string(repo.path().join(".worktrees/scratch/note.txt")).unwrap(),
+        "stay\n"
+    );
+}
+

@@ -29,6 +29,7 @@ members = [
     "warpin-os-permissions",
     "warpin-tauri-os-permissions",
     "warpin-os-permissions-ffi",
+    "warpin-code-tools",
 ]
 
 [workspace.package]
@@ -109,12 +110,13 @@ warpin-storage = { path = "warpin-storage", version = "0.2.11" }
 warpin-harness-core = { path = "warpin-harness-core", version = "0.1.0" }
 warpin-harness-policy = { path = "warpin-harness-policy", version = "0.1.0" }
 warpin-content-extract = { path = "warpin-content-extract", version = "0.1.0" }
-warpin-web-fetch = { path = "warpin-web-fetch", version = "0.1.0" }
+warpin-web-fetch = { path = "warpin-web-fetch", version = "0.2.0" }
 warpin-tauri-harness = { path = "warpin-tauri-harness", version = "0.1.1" }
-warpin-media-local = { path = "warpin-media-local", version = "0.1.1" }
+warpin-media-local = { path = "warpin-media-local", version = "0.2.0" }
 warpin-os-permissions = { path = "warpin-os-permissions", version = "0.1.0" }
 warpin-tauri-os-permissions = { path = "warpin-tauri-os-permissions", version = "0.1.0" }
 warpin-os-permissions-ffi = { path = "warpin-os-permissions-ffi", version = "0.1.0" }
+warpin-code-tools = { path = "warpin-code-tools", version = "0.1.0" }
 
 # Protocol adapters retain their distinct delivery semantics.
 rumqttc = { version = "0.25.1", default-features = false, features = ["use-native-tls"] }
