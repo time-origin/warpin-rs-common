@@ -1650,16 +1650,16 @@ fn detect_html_gate(
         }
     }
 
-    if has_playable_media {
-        return None;
-    }
-
-    // Schema.org explicitly declares paywall
+    // Schema.org explicitly declares paywall (fail closed even if a preview contentUrl exists)
     if is_accessible_for_free == Some(false) {
         return Some((
             VideoBlockedReason::PaywallRequired,
             "VideoObject declares isAccessibleForFree=false".into(),
         ));
+    }
+
+    if has_playable_media {
+        return None;
     }
 
     // Paywall phrases when no public playable media was found
@@ -2988,6 +2988,16 @@ seg1.m4s
                 }),
             )
             .route(
+                "/paywall-with-preview",
+                get(|| async {
+                    (
+                        StatusCode::OK,
+                        [(CONTENT_TYPE, "text/html")],
+                        r#"<html><head><script type="application/ld+json">{"@type":"VideoObject","name":"Paid Preview","isAccessibleForFree":false,"contentUrl":"/clip.mp4"}</script></head><body><video><source src="/clip.mp4" type="video/mp4" /></video></body></html>"#,
+                    )
+                }),
+            )
+            .route(
                 "/redirect-ssrf",
                 get(|| async {
                     (
@@ -3164,6 +3174,7 @@ seg1.m4s
             ("/rate-429", VideoBlockedReason::BotChallenge),
             ("/captcha", VideoBlockedReason::BotChallenge),
             ("/paywall", VideoBlockedReason::PaywallRequired),
+            ("/paywall-with-preview", VideoBlockedReason::PaywallRequired),
             ("/redirect-ssrf", VideoBlockedReason::SsrfBlocked),
         ] {
             let res = inspect_public_video_url_with_guard(

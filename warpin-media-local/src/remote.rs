@@ -977,7 +977,7 @@ mod tests {
     #[tokio::test]
     async fn allows_desktop_fake_ip_for_public_dns_hostname_while_blocking_raw_ip_and_private_ips()
     {
-        let public_host = "anc-bucket.obs.cn-southwest-2.myhuaweicloud.com";
+        let public_host = "media-bucket.example.com";
 
         // 1) Raw Fake-IP literal URLs and DNS lookups are STILL rejected before DNS!
         for raw_literal in [

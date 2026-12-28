@@ -264,6 +264,7 @@ pub async fn fetch_hls_window_to_temp_with_config(
 
     let mut hasher = Sha256::new();
     let mut total_written: u64 = 0;
+    let mut total_wire_bytes: u64 = 0;
     let mut init_segment_bytes: u64 = 0;
     let mut last_written_map: Option<(String, Option<HlsByteRange>)> = None;
 
@@ -284,6 +285,7 @@ pub async fn fetch_hls_window_to_temp_with_config(
                     &config.fetch,
                     effective_max_bytes,
                     &mut total_written,
+                    &mut total_wire_bytes,
                     &mut temp_file,
                     &mut hasher,
                 )
@@ -301,6 +303,7 @@ pub async fn fetch_hls_window_to_temp_with_config(
             &config.fetch,
             effective_max_bytes,
             &mut total_written,
+            &mut total_wire_bytes,
             &mut temp_file,
             &mut hasher,
         )
@@ -438,6 +441,7 @@ async fn stream_hls_resource_into(
     config: &PublicVideoFetchConfig,
     max_total_bytes: u64,
     total_written: &mut u64,
+    total_wire_bytes: &mut u64,
     out_file: &mut tempfile::NamedTempFile,
     hasher: &mut Sha256,
 ) -> Result<u64, MediaLocalError> {
@@ -487,14 +491,25 @@ async fn stream_hls_resource_into(
     }
 
     // If a byte range was requested and the origin ignored Range (replied 200 OK instead of 206),
-    // slice the exact byte window on the fly while still enforcing total download budget!
+    // fail closed immediately if reaching the requested byte-range end would exceed the remaining
+    // cumulative wire download budget — NEVER allow attacker-controlled offsets to download gigabytes!
     let client_side_slice = if status == 200 { byte_range } else { None };
-    if client_side_slice.is_none()
-        && let Some(len) = resp.content_length()
-        && total_written.saturating_add(len) > max_total_bytes
+    if let Some(br) = client_side_slice {
+        let start = br.offset.unwrap_or(0);
+        let end = start.saturating_add(br.length);
+        let remaining_wire = max_total_bytes.saturating_sub(*total_wire_bytes);
+        if end > remaining_wire {
+            return Err(MediaLocalError::BudgetExceeded {
+                detail: format!(
+                    "un-ranged HTTP 200 HLS byte-range end ({end} bytes) exceeds remaining wire download budget ({remaining_wire} bytes)"
+                ),
+            });
+        }
+    } else if let Some(len) = resp.content_length()
+        && total_wire_bytes.saturating_add(len) > max_total_bytes
     {
         return Err(MediaLocalError::FileTooLarge {
-            size_bytes: total_written.saturating_add(len),
+            size_bytes: total_wire_bytes.saturating_add(len),
             max_bytes: max_total_bytes,
         });
     }
@@ -512,6 +527,22 @@ async fn stream_hls_resource_into(
             detail: format!("error reading HLS segment: {}", err.without_url()),
         })?;
 
+        let next_wire = total_wire_bytes.saturating_add(chunk.len() as u64);
+        if next_wire > max_total_bytes {
+            if client_side_slice.is_some() {
+                return Err(MediaLocalError::BudgetExceeded {
+                    detail: format!(
+                        "HLS wire download ({next_wire} bytes) exceeded hard budget ({max_total_bytes} bytes)"
+                    ),
+                });
+            }
+            return Err(MediaLocalError::FileTooLarge {
+                size_bytes: next_wire,
+                max_bytes: max_total_bytes,
+            });
+        }
+        *total_wire_bytes = next_wire;
+
         let slice_to_write: &[u8] = if let Some(br) = client_side_slice {
             let start = br.offset.unwrap_or(0);
             let end = start.saturating_add(br.length);
@@ -519,13 +550,6 @@ async fn stream_hls_resource_into(
             let chunk_end = stream_cursor.saturating_add(chunk.len() as u64);
             stream_cursor = chunk_end;
 
-            // Enforce hard safety cap on un-ranged server response too
-            if chunk_start > end.saturating_add(max_total_bytes) {
-                return Err(MediaLocalError::FileTooLarge {
-                    size_bytes: chunk_end,
-                    max_bytes: max_total_bytes,
-                });
-            }
             if chunk_end <= start || chunk_start >= end {
                 if chunk_start >= end {
                     break;
@@ -843,5 +867,130 @@ mod tests {
         .await
         .unwrap_err();
         assert!(matches!(byte_err, MediaLocalError::FileTooLarge { .. }));
+    }
+
+    #[tokio::test]
+    async fn hls_byterange_http_200_unbounded_offset_fails_closed_with_budget_exceeded() {
+        let chunks_emitted = Arc::new(AtomicUsize::new(0));
+        let chunks_for_route = Arc::clone(&chunks_emitted);
+
+        let app = Router::new()
+            .route(
+                "/huge-offset.m3u8",
+                get(|| async {
+                    (
+                        StatusCode::OK,
+                        [(CONTENT_TYPE, "application/vnd.apple.mpegurl")],
+                        "#EXTM3U\n#EXT-X-VERSION:4\n#EXT-X-TARGETDURATION:6\n#EXTINF:6.0,\n#EXT-X-BYTERANGE:1024@100000000000\nblob.ts\n#EXT-X-ENDLIST\n",
+                    )
+                }),
+            )
+            .route(
+                "/small-offset.m3u8",
+                get(|| async {
+                    (
+                        StatusCode::OK,
+                        [(CONTENT_TYPE, "application/vnd.apple.mpegurl")],
+                        "#EXTM3U\n#EXT-X-VERSION:4\n#EXT-X-TARGETDURATION:6\n#EXTINF:6.0,\n#EXT-X-BYTERANGE:376@64\nsmall.ts\n#EXT-X-ENDLIST\n",
+                    )
+                }),
+            )
+            .route(
+                "/blob.ts",
+                get(move || {
+                    let counter = Arc::clone(&chunks_for_route);
+                    async move {
+                        let stream = futures::stream::iter((0..1000usize).map(move |_| {
+                            counter.fetch_add(1, Ordering::SeqCst);
+                            Ok::<_, std::io::Error>(bytes::Bytes::from(vec![0x47u8; 64 * 1024]))
+                        }));
+                        (
+                            StatusCode::OK,
+                            [(CONTENT_TYPE, "video/mp2t")],
+                            axum::body::Body::from_stream(stream),
+                        )
+                    }
+                }),
+            )
+            .route(
+                "/small.ts",
+                get(|| async {
+                    let mut buf = vec![0xAAu8; 64];
+                    buf.extend_from_slice(&fake_ts_packet(7));
+                    (StatusCode::OK, [(CONTENT_TYPE, "video/mp2t")], buf)
+                }),
+            );
+
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        tokio::spawn(async move {
+            axum::serve(listener, app).await.unwrap();
+        });
+
+        let cfg = HlsWindowConfig {
+            fetch: PublicVideoFetchConfig {
+                allow_loopback_for_tests: true,
+                ..Default::default()
+            },
+            max_bytes: 1024 * 1024, // 1 MiB budget
+            ..Default::default()
+        };
+
+        // 1) Attacker-controlled #EXT-X-BYTERANGE:1024@100000000000 + un-ranged 200 OK
+        //    MUST fail closed IMMEDIATELY with BudgetExceeded (client reads 0 body chunks;
+        //    only kernel TCP send-buffer prefill occurs before connection close, never 1000 chunks!).
+        let err = fetch_hls_window_to_temp_with_config(
+            &format!("http://{addr}/huge-offset.m3u8"),
+            0,
+            6_000,
+            CancellationToken::new(),
+            &cfg,
+        )
+        .await
+        .unwrap_err();
+        assert!(
+            matches!(err, MediaLocalError::BudgetExceeded { .. }),
+            "expected BudgetExceeded for huge un-ranged byte-range offset, got {err:?}"
+        );
+        assert!(
+            chunks_emitted.load(Ordering::SeqCst) < 64,
+            "must stop immediately without draining unbounded wire bytes (emitted {} / 1000 chunks)",
+            chunks_emitted.load(Ordering::SeqCst)
+        );
+
+        // 2) Even when byte-range end is tiny, an un-ranged 200 OK response whose body exceeds
+        //    the remaining wire budget MUST fail closed cleanly via cumulative total_wire_bytes!
+        let tiny_budget_cfg = HlsWindowConfig {
+            max_bytes: 200,
+            ..cfg.clone()
+        };
+        let mid_err = fetch_hls_window_to_temp_with_config(
+            &format!("http://{addr}/small-offset.m3u8"),
+            0,
+            6_000,
+            CancellationToken::new(),
+            &tiny_budget_cfg,
+        )
+        .await
+        .unwrap_err();
+        assert!(
+            matches!(mid_err, MediaLocalError::BudgetExceeded { .. }),
+            "expected BudgetExceeded when un-ranged 200 OK exceeds wire budget, got {mid_err:?}"
+        );
+
+        // 3) Legitimate small byte-range within budget still slices accurately on HTTP 200!
+        let ok = fetch_hls_window_to_temp_with_config(
+            &format!("http://{addr}/small-offset.m3u8"),
+            0,
+            6_000,
+            CancellationToken::new(),
+            &cfg,
+        )
+        .await
+        .unwrap();
+        assert_eq!(ok.size_bytes(), 376);
+        let written = std::fs::read(ok.path()).unwrap();
+        assert_eq!(written[0], 0x47);
+        assert_eq!(written[1], 7);
     }
 }

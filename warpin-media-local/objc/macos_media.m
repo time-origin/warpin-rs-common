@@ -764,11 +764,25 @@ static bool warpin_macos_feed_synthetic_media(
             @autoreleasepool {
                 uint32_t i = videoFrameIdx++;
                 CVPixelBufferRef pb = NULL;
-                CVReturn cvr =
-                    CVPixelBufferPoolCreatePixelBuffer(NULL, adaptor.pixelBufferPool, &pb);
+                CVPixelBufferPoolRef pool = adaptor.pixelBufferPool;
+                CVReturn cvr = kCVReturnError;
+                if (pool != NULL) {
+                    cvr = CVPixelBufferPoolCreatePixelBuffer(kCFAllocatorDefault, pool, &pb);
+                } else {
+                    cvr = CVPixelBufferCreate(
+                        kCFAllocatorDefault,
+                        width,
+                        height,
+                        kCVPixelFormatType_32BGRA,
+                        (__bridge CFDictionaryRef)bufAttrs,
+                        &pb
+                    );
+                }
                 if (cvr != kCVReturnSuccess || pb == NULL) {
                     writeFailed = YES;
-                    writeErrorMsg = @"CVPixelBufferPoolCreatePixelBuffer failed";
+                    writeErrorMsg = pool != NULL
+                        ? @"CVPixelBufferPoolCreatePixelBuffer failed"
+                        : @"CVPixelBufferCreate fallback failed";
                     videoFinished = YES;
                     [videoInput markAsFinished];
                     dispatch_group_leave(writeGroup);
