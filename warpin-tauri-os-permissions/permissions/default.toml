@@ -1,0 +1,9 @@
+[default]
+description = "Default permissions for the warpin-os-permissions Tauri plugin"
+permissions = [
+  "allow-detect-platform",
+  "allow-probe-permission",
+  "allow-get-permission-guide",
+  "allow-open-permission-settings",
+  "allow-request-permission",
+]
