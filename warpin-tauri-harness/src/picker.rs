@@ -7,8 +7,6 @@ use std::collections::HashSet;
 use std::ffi::{CStr, CString, c_char, c_void};
 use std::fs;
 use std::path::{Path, PathBuf};
-#[cfg(target_os = "macos")]
-use std::sync::{Arc, Mutex};
 use tauri::WebviewWindow;
 
 use crate::allowlist::DroppedFileAllowlist;
@@ -47,6 +45,13 @@ unsafe extern "C" {
         callback: WarpinMacosPickerCallback,
         ctx: *mut c_void,
     );
+
+    #[cfg(test)]
+    fn warpin_macos_picker_test_delivery_dealloc(
+        deliver_before_release: bool,
+        callback: WarpinMacosPickerCallback,
+        ctx: *mut c_void,
+    );
 }
 
 #[cfg(target_os = "macos")]
@@ -79,7 +84,7 @@ extern "C" fn ffi_on_picker_complete(
             return;
         }
 
-        let mut selected = Vec::with_capacity(path_count);
+        let mut selected = Vec::with_capacity(if paths_utf8.is_null() { 0 } else { path_count });
         if !paths_utf8.is_null() && path_count > 0 {
             let ptrs = unsafe { std::slice::from_raw_parts(paths_utf8, path_count) };
             for &ptr in ptrs {
@@ -153,8 +158,6 @@ pub async fn pick_local_files_inner<R: tauri::Runtime>(
     #[cfg(target_os = "macos")]
     {
         let (tx, rx) = tokio::sync::oneshot::channel::<Result<Vec<String>, String>>();
-        let tx_slot = Arc::new(Mutex::new(Some(tx)));
-        let tx_for_main = Arc::clone(&tx_slot);
         let win_for_main = window.clone();
 
         let sanitized_title = title
@@ -163,11 +166,10 @@ pub async fn pick_local_files_inner<R: tauri::Runtime>(
             .filter(|s| !s.is_empty())
             .map(|s| s.chars().take(MAX_PICKER_TITLE_CHARS).collect::<String>());
 
+        // Move `tx` directly into the main-thread closure so if the main loop drops the
+        // queued task without executing it, `tx` drops immediately and `rx.await` wakes
+        // cleanly instead of deadlocking.
         if let Err(err) = window.run_on_main_thread(move || {
-            let Some(sender) = tx_for_main.lock().ok().and_then(|mut guard| guard.take()) else {
-                return;
-            };
-
             let ns_window_ptr = win_for_main.ns_window().unwrap_or(std::ptr::null_mut());
             let title_cstr = sanitized_title
                 .as_deref()
@@ -176,9 +178,7 @@ pub async fn pick_local_files_inner<R: tauri::Runtime>(
                 .as_ref()
                 .map_or(std::ptr::null(), |c| c.as_ptr());
 
-            let raw_ctx = Box::into_raw(Box::new(PickerCallbackCtx {
-                sender: Some(sender),
-            }));
+            let raw_ctx = Box::into_raw(Box::new(PickerCallbackCtx { sender: Some(tx) }));
             let started = unsafe {
                 warpin_macos_pick_local_files(
                     ns_window_ptr,
@@ -381,5 +381,81 @@ mod tests {
             );
         }
         assert!(rx2.await.unwrap().unwrap().is_empty());
+    }
+
+    #[cfg(target_os = "macos")]
+    #[tokio::test]
+    async fn macos_objc_picker_delivery_dealloc_invokes_callback_exactly_once_without_double_free() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        struct CountingCtx {
+            calls: &'static AtomicUsize,
+            sender: Option<tokio::sync::oneshot::Sender<Result<Vec<String>, String>>>,
+        }
+
+        extern "C" fn counting_callback(
+            ctx_ptr: *mut c_void,
+            paths_utf8: *const *const c_char,
+            path_count: usize,
+            error_utf8: *const c_char,
+        ) {
+            if ctx_ptr.is_null() {
+                return;
+            }
+            let mut boxed = unsafe { Box::from_raw(ctx_ptr.cast::<CountingCtx>()) };
+            boxed.calls.fetch_add(1, Ordering::SeqCst);
+            let Some(sender) = boxed.sender.take() else {
+                return;
+            };
+            if !error_utf8.is_null() {
+                let msg = unsafe { CStr::from_ptr(error_utf8) }
+                    .to_string_lossy()
+                    .into_owned();
+                let _ = sender.send(Err(msg));
+                return;
+            }
+            let _ = (paths_utf8, path_count);
+            let _ = sender.send(Ok(Vec::new()));
+        }
+
+        // Case 1: Undelivered delivery object deallocated (simulating GCD/AppKit dropping block)
+        // MUST invoke callback exactly once with dismissal error and wake rx.await cleanly!
+        static UNDELIVERED_CALLS: AtomicUsize = AtomicUsize::new(0);
+        let (tx1, rx1) = tokio::sync::oneshot::channel();
+        let ctx1 = Box::into_raw(Box::new(CountingCtx {
+            calls: &UNDELIVERED_CALLS,
+            sender: Some(tx1),
+        }));
+        unsafe {
+            warpin_macos_picker_test_delivery_dealloc(
+                false,
+                counting_callback,
+                ctx1.cast::<c_void>(),
+            );
+        }
+        let err_msg = rx1
+            .await
+            .unwrap()
+            .expect_err("undelivered dealloc must send dismissal error");
+        assert!(err_msg.contains("dismissed before completion"));
+        assert_eq!(UNDELIVERED_CALLS.load(Ordering::SeqCst), 1);
+
+        // Case 2: Already-delivered object receiving duplicate call + dealloc
+        // MUST invoke callback exactly once (zero double-free)!
+        static DELIVERED_CALLS: AtomicUsize = AtomicUsize::new(0);
+        let (tx2, rx2) = tokio::sync::oneshot::channel();
+        let ctx2 = Box::into_raw(Box::new(CountingCtx {
+            calls: &DELIVERED_CALLS,
+            sender: Some(tx2),
+        }));
+        unsafe {
+            warpin_macos_picker_test_delivery_dealloc(
+                true,
+                counting_callback,
+                ctx2.cast::<c_void>(),
+            );
+        }
+        assert!(rx2.await.unwrap().unwrap().is_empty());
+        assert_eq!(DELIVERED_CALLS.load(Ordering::SeqCst), 1);
     }
 }
