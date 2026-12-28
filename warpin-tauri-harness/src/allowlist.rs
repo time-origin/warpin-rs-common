@@ -2,9 +2,10 @@
 //! and auto-cleaned promised file tracking.
 //!
 //! Security invariants:
-//! - ONLY native OS drag hooks (`macos_drag` / `WindowEvent::DragDrop`) may authorize
-//!   paths, record snapshots, register staged memory media tokens, or track promised
-//!   temp files — NEVER Tauri IPC command handlers.
+//! - ONLY trusted native OS user gestures (`macos_drag` / `WindowEvent::DragDrop` /
+//!   native OS file picker `NSOpenPanel`) may authorize paths, record snapshots, register
+//!   staged memory media tokens, or track promised temp files — NEVER untrusted WebView
+//!   path arguments from Tauri IPC commands.
 //! - Evicting a path removes BOTH its allowlist entry and any cached snapshot AND
 //!   deletes any tracked promised temp file on disk.
 
@@ -236,12 +237,14 @@ impl DroppedFileAllowlist {
         }
     }
 
-    /// Authorizes canonicalized paths delivered by a native OS drag-and-drop hook.
+    /// Authorizes canonicalized paths delivered by a trusted native OS user gesture
+    /// (drag-and-drop hook or native OS file picker dialog such as macOS `NSOpenPanel`).
     ///
     /// # Security
-    /// NEVER call this from any Tauri IPC command handler; only trusted OS drag events
-    /// (`WindowEvent::DragDrop` or native `macos_drag` hooks) may authorize paths.
-    pub fn record_os_dropped_paths<I, P>(&self, paths: I)
+    /// NEVER call this with untrusted path arguments supplied by WebView JavaScript;
+    /// only paths emitted directly by trusted native OS drag events or native OS dialogs
+    /// may be authorized.
+    pub fn record_paths<I, P>(&self, paths: I)
     where
         I: IntoIterator<Item = P>,
         P: AsRef<Path>,
@@ -256,6 +259,17 @@ impl DroppedFileAllowlist {
             };
             guard.insert_canonical_path(canonical);
         }
+    }
+
+    /// Authorizes canonicalized paths delivered by a native OS drag-and-drop hook.
+    ///
+    /// Equivalent to [`Self::record_paths`].
+    pub fn record_os_dropped_paths<I, P>(&self, paths: I)
+    where
+        I: IntoIterator<Item = P>,
+        P: AsRef<Path>,
+    {
+        self.record_paths(paths);
     }
 
     /// Registers a promised file received into isolated cache staging by a native OS drag hook.

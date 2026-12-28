@@ -19,6 +19,8 @@ pub const ERR_FILE_UNREADABLE: &str = "FILE_UNREADABLE";
 pub const ERR_FILE_OPEN_FAILED: &str = "FILE_OPEN_FAILED";
 pub const ERR_FILE_READ_FAILED: &str = "FILE_READ_FAILED";
 pub const ERR_CALLER_UNAUTHORIZED: &str = "CALLER_UNAUTHORIZED";
+pub const ERR_NATIVE_PICKER_UNAVAILABLE: &str = "NATIVE_PICKER_UNAVAILABLE";
+pub const ERR_NATIVE_PICKER_FAILED: &str = "NATIVE_PICKER_FAILED";
 
 /// Structured error formatted as `<ERROR_CODE>: <message>` for Tauri v2 IPC rejections.
 #[derive(Clone, Debug, PartialEq, Eq)]

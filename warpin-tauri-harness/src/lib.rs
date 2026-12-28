@@ -13,6 +13,7 @@ pub mod error;
 pub mod ingest;
 #[cfg(target_os = "macos")]
 pub mod macos_drag;
+pub mod picker;
 pub mod runtime_profile;
 pub mod upload;
 
@@ -30,10 +31,11 @@ pub use config::{
 pub use error::{
     ERR_CALLER_UNAUTHORIZED, ERR_FILE_CONTAINER_PERMISSION_DENIED, ERR_FILE_NOT_FOUND,
     ERR_FILE_OPEN_FAILED, ERR_FILE_PERMISSION_DENIED, ERR_FILE_READ_FAILED, ERR_FILE_TOO_LARGE,
-    ERR_FILE_UNREADABLE, ERR_INVALID_PATH, ERR_NOT_A_REGULAR_FILE, ERR_PATH_TRAVERSAL_REJECTED,
-    ERR_PRESIGNED_UPLOAD_FAILED, ERR_PRESIGNED_UPLOAD_URL_REJECTED, ERR_UPLOAD_CANCELLED,
-    ERR_UPLOAD_PATH_NOT_AUTHORIZED, HarnessIpcError, classify_file_io_error,
-    is_macos_app_container_path, is_permission_denied_io_error,
+    ERR_FILE_UNREADABLE, ERR_INVALID_PATH, ERR_NATIVE_PICKER_FAILED, ERR_NATIVE_PICKER_UNAVAILABLE,
+    ERR_NOT_A_REGULAR_FILE, ERR_PATH_TRAVERSAL_REJECTED, ERR_PRESIGNED_UPLOAD_FAILED,
+    ERR_PRESIGNED_UPLOAD_URL_REJECTED, ERR_UPLOAD_CANCELLED, ERR_UPLOAD_PATH_NOT_AUTHORIZED,
+    HarnessIpcError, classify_file_io_error, is_macos_app_container_path,
+    is_permission_denied_io_error,
 };
 pub use ingest::{
     AuthorizedFileBytes, DroppedPathClassification, DroppedPathKind, LocalFileUploadPayload,
@@ -41,13 +43,15 @@ pub use ingest::{
     classify_dropped_paths_inner, infer_mime_from_path, read_authorized_file_bytes_inner,
     read_authorized_local_file_for_upload, search_workspace_files_inner,
 };
+pub use picker::{authorize_picked_paths, pick_local_files_inner};
 pub use runtime_profile::{
     ClientRuntimeProfile, DEFAULT_SANDBOX_PROFILE_ENV_VAR, RuntimeProfileBuilder,
     RuntimeProfileMode, parse_sandbox_profile_arg, validate_sandbox_profile_id,
 };
 pub use upload::{
     ActiveStreamUploads, STREAM_CHUNK_SIZE, StreamUploadRequest, StreamUploadResult,
-    UploadProgressEvent, stream_upload_authorized_file_inner,
+    UploadProgressEvent, is_blocked_resolved_ip_for_desktop_hostname,
+    stream_upload_authorized_file_inner,
 };
 
 /// Command names registered under plugin `"warpin-harness"` (`plugin:warpin-harness|<cmd>`).
@@ -59,6 +63,7 @@ pub const PLUGIN_COMMANDS: &[&str] = &[
     "stream_upload_authorized_file",
     "cancel_stream_upload",
     "get_client_runtime_profile",
+    "pick_local_files",
 ];
 
 /// Standalone Tauri command handlers exported for both plugin registration and custom host wiring.
@@ -209,6 +214,24 @@ pub mod commands {
         config.check_caller(&window)?;
         Ok(profile.inner().clone())
     }
+
+    /// Opens a native OS Open File dialog on the main UI thread, authorizes every
+    /// selected regular file via `DroppedFileAllowlist::record_paths`, and returns
+    /// their canonical paths (empty `Vec` if cancelled).
+    #[tauri::command]
+    pub async fn pick_local_files<R: tauri::Runtime>(
+        window: WebviewWindow<R>,
+        config: State<'_, TauriHarnessConfig<R>>,
+        allowlist: State<'_, DroppedFileAllowlist>,
+        multiple: Option<bool>,
+        title: Option<String>,
+    ) -> Result<Vec<String>, String> {
+        config.check_caller(&window)?;
+        let allowlist_clone = allowlist.inner().clone();
+        pick_local_files_inner(&window, &allowlist_clone, multiple.unwrap_or(true), title)
+            .await
+            .map_err(String::from)
+    }
 }
 
 #[cfg(target_os = "macos")]
@@ -234,6 +257,7 @@ pub fn init<R: tauri::Runtime>(config: TauriHarnessConfig<R>) -> tauri::plugin::
             commands::stream_upload_authorized_file,
             commands::cancel_stream_upload,
             commands::get_client_runtime_profile,
+            commands::pick_local_files,
         ])
         .setup(move |app, _api| {
             let profile = match config.runtime_profile() {

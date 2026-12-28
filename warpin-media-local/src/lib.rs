@@ -22,7 +22,7 @@ pub use ffmpeg_backend::{DEFAULT_FFMPEG_TIMEOUT, FfmpegBackend, FfmpegBinaries, 
 pub use remote::{
     DEFAULT_REMOTE_CONNECT_TIMEOUT, DEFAULT_REMOTE_MAX_REDIRECTS, DEFAULT_REMOTE_REQUEST_TIMEOUT,
     HARD_REMOTE_MAX_BYTES, RemoteFetchConfig, TempMediaFile, fetch_remote_media_to_temp,
-    fetch_remote_media_to_temp_with_config,
+    fetch_remote_media_to_temp_with_config, is_blocked_resolved_ip_for_desktop_hostname,
 };
 pub use transcript::{TranscriptProvider, UnconfiguredTranscriptProvider};
 pub use types::{

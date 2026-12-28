@@ -1102,14 +1102,32 @@ fn inspect_local_file(path: &Path) -> Result<(std::path::PathBuf, fs::Metadata, 
         .read_to_end(&mut head)?;
 
     let file_name = canonical.file_name().and_then(|s| s.to_str());
-    let mut sniff = sniff_media_type(file_name, None, &head)?;
+    let ext = canonical
+        .extension()
+        .and_then(|e| e.to_str())
+        .map(|s| s.to_ascii_lowercase());
+
+    // Recognize MPEG-1 Layer III CRC-protected frame sync (`0xFF 0xFA`) for `.mp3` files
+    // alongside standard `ID3` / `0xFF 0xFB|0xF3|0xF2` sniffing.
+    let mut sniff = if ext.as_deref() == Some("mp3")
+        && head.len() >= 2
+        && head[0] == 0xFF
+        && head[1] == 0xFA
+    {
+        SniffResult {
+            media_type: "audio/mpeg".to_string(),
+            attachment_kind: AttachmentKind::Audio,
+            detected_by_magic: true,
+            extension: ext.clone(),
+            encoding: None,
+        }
+    } else {
+        sniff_media_type(file_name, None, &head)?
+    };
 
     // Support additional container extensions (e.g. .avi, .aac, .m4a, .mov) cleanly.
     if sniff.attachment_kind == AttachmentKind::Binary
-        && let Some(ext) = canonical
-            .extension()
-            .and_then(|e| e.to_str())
-            .map(|s| s.to_ascii_lowercase())
+        && let Some(ext) = ext
     {
         match ext.as_str() {
             "avi" => {
@@ -1162,10 +1180,29 @@ pub(crate) fn compute_video_sample_timestamps(
 mod tests {
     use super::*;
     use async_trait::async_trait;
-    #[cfg(target_os = "macos")]
     use tempfile::TempDir;
     #[cfg(target_os = "macos")]
     use warpin_harness_core::MediaResolution;
+
+    #[test]
+    fn inspect_local_file_recognizes_mp3_crc_sync_and_rejects_spoofed_mp3() {
+        let tmp = TempDir::new().unwrap();
+
+        let crc_mp3 = tmp.path().join("voice_crc.mp3");
+        fs::write(&crc_mp3, [0xFF, 0xFA, 0x90, 0x00, 0x00, 0x00, 0x00, 0x00]).unwrap();
+        let (_, _, sniff) = inspect_local_file(&crc_mp3)
+            .expect("CRC-sync 0xFF 0xFA .mp3 must be recognized cleanly");
+        assert_eq!(sniff.attachment_kind, AttachmentKind::Audio);
+        assert_eq!(sniff.media_type, "audio/mpeg");
+        assert!(sniff.detected_by_magic);
+        assert_eq!(sniff.extension.as_deref(), Some("mp3"));
+
+        let spoofed_mp3 = tmp.path().join("fake.mp3");
+        fs::write(&spoofed_mp3, b"\x7fELF\x02\x01\x01\x00not-an-mp3").unwrap();
+        let err = inspect_local_file(&spoofed_mp3)
+            .expect_err("spoofed ELF payload with .mp3 extension must still be rejected");
+        assert!(matches!(err, MediaLocalError::Extract(_)));
+    }
 
     struct StubTranscriptProvider;
 

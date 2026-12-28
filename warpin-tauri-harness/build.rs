@@ -6,6 +6,7 @@ const COMMANDS: &[&str] = &[
     "stream_upload_authorized_file",
     "cancel_stream_upload",
     "get_client_runtime_profile",
+    "pick_local_files",
 ];
 
 fn main() {
@@ -14,8 +15,10 @@ fn main() {
     #[cfg(target_os = "macos")]
     if std::env::var("CARGO_CFG_TARGET_OS").as_deref() == Ok("macos") {
         println!("cargo:rerun-if-changed=objc/macos_drag.m");
+        println!("cargo:rerun-if-changed=objc/macos_picker.m");
         cc::Build::new()
             .file("objc/macos_drag.m")
+            .file("objc/macos_picker.m")
             .flag("-fobjc-arc")
             .flag("-Wall")
             .flag("-Wextra")

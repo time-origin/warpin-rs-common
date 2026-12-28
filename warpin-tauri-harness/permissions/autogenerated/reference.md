@@ -11,6 +11,7 @@ Default permissions for the warpin-harness Tauri plugin
 - `allow-stream-upload-authorized-file`
 - `allow-cancel-stream-upload`
 - `allow-get-client-runtime-profile`
+- `allow-pick-local-files`
 
 ## Permission Table
 
@@ -95,6 +96,32 @@ Enables the get_client_runtime_profile command without any pre-configured scope.
 <td>
 
 Denies the get_client_runtime_profile command without any pre-configured scope.
+
+</td>
+</tr>
+
+<tr>
+<td>
+
+`warpin-tauri-harness:allow-pick-local-files`
+
+</td>
+<td>
+
+Enables the pick_local_files command without any pre-configured scope.
+
+</td>
+</tr>
+
+<tr>
+<td>
+
+`warpin-tauri-harness:deny-pick-local-files`
+
+</td>
+<td>
+
+Denies the pick_local_files command without any pre-configured scope.
 
 </td>
 </tr>

@@ -9,6 +9,7 @@ use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, HashMap};
 use std::error::Error as StdError;
 use std::fs;
+use std::net::{IpAddr, SocketAddr};
 use std::path::{Path, PathBuf};
 use std::pin::Pin;
 use std::sync::{Arc, Mutex};
@@ -177,6 +178,90 @@ impl UploadDnsResolver {
     }
 }
 
+fn is_ip_literal_host(host: &str) -> bool {
+    let trimmed = host.trim().trim_end_matches('.');
+    let unbracketed = trimmed
+        .strip_prefix('[')
+        .and_then(|s| s.strip_suffix(']'))
+        .unwrap_or(trimmed);
+    unbracketed.parse::<IpAddr>().is_ok()
+}
+
+fn is_rfc2544_fake_ip(ip: IpAddr) -> bool {
+    match ip {
+        IpAddr::V4(v4) => {
+            let [a, b, _, _] = v4.octets();
+            a == 198 && (b & 0xfe) == 18
+        }
+        IpAddr::V6(v6) => v6.to_ipv4_mapped().is_some_and(|v4| {
+            let [a, b, _, _] = v4.octets();
+            a == 198 && (b & 0xfe) == 18
+        }),
+    }
+}
+
+/// Evaluates whether a DNS-resolved IP should be blocked for a validated non-IP public DNS
+/// hostname on a desktop client.
+///
+/// Permits RFC 2544 TUN Fake-IP addresses (`198.18.0.0/15` and IPv4-mapped
+/// `::ffff:198.18.0.0/111`) used by desktop TUN proxies (Clash/Mihomo/Surge) when resolving
+/// public HTTPS domains (where TLS SNI + certificate verification still authenticate the real
+/// public hostname), while strictly blocking loopback, RFC 1918 private, link-local/metadata,
+/// CGNAT (`100.64.0.0/10` incl. `100.100.100.200`), ULA, unspecified, multicast, broadcast,
+/// and other reserved ranges.
+pub fn is_blocked_resolved_ip_for_desktop_hostname(ip: IpAddr) -> bool {
+    if is_rfc2544_fake_ip(ip) {
+        return false;
+    }
+    is_blocked_ip(ip)
+}
+
+fn validate_resolved_addrs_for_host(
+    host: &str,
+    resolved: impl IntoIterator<Item = SocketAddr>,
+    allow_loopback: bool,
+) -> Result<Vec<SocketAddr>, HarnessIpcError> {
+    if !allow_loopback && is_blocked_host(host) {
+        return Err(HarnessIpcError::new(
+            ERR_PRESIGNED_UPLOAD_URL_REJECTED,
+            format!("DNS resolution blocked for host '{host}'"),
+        ));
+    }
+
+    // Only allow desktop TUN Fake-IP (`198.18.0.0/15`) when `host` is a validated non-IP
+    // public DNS hostname; raw IP literals are already blocked before DNS.
+    let is_public_hostname = !is_blocked_host(host) && !is_ip_literal_host(host);
+    let mut safe = Vec::new();
+    for addr in resolved {
+        let ip = addr.ip();
+        if allow_loopback && ip.is_loopback() {
+            safe.push(addr);
+            continue;
+        }
+        let blocked = if is_public_hostname {
+            is_blocked_resolved_ip_for_desktop_hostname(ip)
+        } else {
+            is_blocked_ip(ip)
+        };
+        if blocked {
+            return Err(HarnessIpcError::new(
+                ERR_PRESIGNED_UPLOAD_URL_REJECTED,
+                format!("resolved IP '{ip}' is blocked by SSRF policy"),
+            ));
+        }
+        safe.push(addr);
+    }
+
+    if safe.is_empty() {
+        return Err(HarnessIpcError::new(
+            ERR_PRESIGNED_UPLOAD_URL_REJECTED,
+            "DNS returned no permitted IP addresses",
+        ));
+    }
+
+    Ok(safe)
+}
+
 impl Resolve for UploadDnsResolver {
     fn resolve(&self, name: Name) -> Resolving {
         let host = name.as_str().to_owned();
@@ -202,29 +287,8 @@ impl Resolve for UploadDnsResolver {
                     )) as Box<dyn std::error::Error + Send + Sync>
                 })?;
 
-            let mut safe = Vec::new();
-            for addr in resolved {
-                let ip = addr.ip();
-                if allow_loopback && ip.is_loopback() {
-                    safe.push(addr);
-                    continue;
-                }
-                if is_blocked_ip(ip) {
-                    return Err(Box::new(HarnessIpcError::new(
-                        ERR_PRESIGNED_UPLOAD_URL_REJECTED,
-                        format!("resolved IP '{ip}' is blocked by SSRF policy"),
-                    ))
-                        as Box<dyn std::error::Error + Send + Sync>);
-                }
-                safe.push(addr);
-            }
-
-            if safe.is_empty() {
-                return Err(Box::new(HarnessIpcError::new(
-                    ERR_PRESIGNED_UPLOAD_URL_REJECTED,
-                    "DNS returned no permitted IP addresses",
-                )) as Box<dyn std::error::Error + Send + Sync>);
-            }
+            let safe = validate_resolved_addrs_for_host(&host, resolved, allow_loopback)
+                .map_err(|err| Box::new(err) as Box<dyn std::error::Error + Send + Sync>)?;
 
             let addrs: Addrs = Box::new(safe.into_iter());
             Ok(addrs)
@@ -1139,5 +1203,116 @@ mod tests {
         let classified = classify_reqwest_upload_error(req_err, &req_url);
         assert_eq!(classified.code, ERR_PRESIGNED_UPLOAD_URL_REJECTED);
         assert!(!classified.message.contains("SUPER_SECRET"));
+    }
+
+    #[tokio::test]
+    async fn allows_desktop_fake_ip_for_public_dns_hostname_while_blocking_raw_ip_and_private_ips() {
+        let public_host = "anc-bucket.obs.cn-southwest-2.myhuaweicloud.com";
+        let strict_cfg = TauriHarnessConfig::<tauri::Wry>::default();
+
+        // 1) Raw Fake-IP literals and blocked hosts are STILL rejected before DNS!
+        for bad_url in [
+            "https://198.18.0.176/file.mp4",
+            "https://198.19.255.254/file.mp4",
+            "https://[::ffff:198.18.0.176]/file.mp4",
+            "https://100.100.100.200/upload",
+            "https://169.254.169.254/upload",
+            "https://127.0.0.1/upload",
+            "https://localhost/upload",
+            "https://device.local/upload",
+            "https://meta.internal/upload",
+        ] {
+            let err = strict_cfg
+                .validate_upload_url(bad_url)
+                .expect_err(&format!("expected '{bad_url}' to be rejected"));
+            assert_eq!(err.code, ERR_PRESIGNED_UPLOAD_URL_REJECTED);
+        }
+
+        let strict_resolver = UploadDnsResolver::new(false);
+        let raw_name: Name = "198.18.0.176".parse().unwrap();
+        let raw_dns_err = strict_resolver
+            .resolve(raw_name)
+            .await
+            .err()
+            .expect("raw 198.18.0.176 must be rejected by UploadDnsResolver");
+        assert_eq!(
+            raw_dns_err
+                .downcast_ref::<HarnessIpcError>()
+                .expect("must downcast to HarnessIpcError")
+                .code,
+            ERR_PRESIGNED_UPLOAD_URL_REJECTED
+        );
+
+        // 2) Resolved 198.18.0.0/15 (and IPv4-mapped ::ffff:198.18.0.0/111) for a validated
+        //    non-IP public DNS hostname is ALLOWED!
+        for fake_ip in ["198.18.0.176", "198.19.255.254", "::ffff:198.18.0.176"] {
+            let addr = SocketAddr::new(fake_ip.parse().unwrap(), 443);
+            let ok = validate_resolved_addrs_for_host(public_host, [addr], false)
+                .unwrap_or_else(|err| {
+                    panic!("expected Fake-IP {fake_ip} for {public_host} to be allowed: {err}")
+                });
+            assert_eq!(ok, vec![addr]);
+            assert!(!is_blocked_resolved_ip_for_desktop_hostname(addr.ip()));
+        }
+
+        // 3) Loopback, RFC 1918, link-local/metadata, CGNAT/Alibaba metadata, ULA, multicast,
+        //    unspecified, broadcast, and reserved IPs are STILL strictly rejected!
+        for blocked_ip in [
+            "127.0.0.1",
+            "10.0.0.5",
+            "172.16.0.1",
+            "192.168.1.10",
+            "169.254.169.254",
+            "100.64.0.1",
+            "100.100.100.200",
+            "0.0.0.0",
+            "224.0.0.1",
+            "255.255.255.255",
+            "198.51.100.1",
+            "240.0.0.1",
+            "::1",
+            "::",
+            "fc00::1",
+            "fd12:3456::1",
+            "fe80::1",
+            "::ffff:127.0.0.1",
+            "::ffff:169.254.169.254",
+            "::ffff:100.100.100.200",
+            "::198.18.0.176",
+        ] {
+            let ip: IpAddr = blocked_ip.parse().unwrap();
+            assert!(
+                is_blocked_resolved_ip_for_desktop_hostname(ip),
+                "expected resolved IP {blocked_ip} to remain strictly blocked"
+            );
+            let err = validate_resolved_addrs_for_host(
+                public_host,
+                [SocketAddr::new(ip, 443)],
+                false,
+            )
+            .expect_err(&format!("expected {blocked_ip} to be rejected for {public_host}"));
+            assert_eq!(err.code, ERR_PRESIGNED_UPLOAD_URL_REJECTED);
+        }
+
+        // 4) Mixed resolution containing one Fake-IP and one blocked IP still fails closed!
+        let mixed_err = validate_resolved_addrs_for_host(
+            public_host,
+            [
+                SocketAddr::new("198.18.0.176".parse().unwrap(), 443),
+                SocketAddr::new("10.0.0.5".parse().unwrap(), 443),
+            ],
+            false,
+        )
+        .expect_err("mixed resolution with private IP must fail closed");
+        assert_eq!(mixed_err.code, ERR_PRESIGNED_UPLOAD_URL_REJECTED);
+
+        // 5) Raw 198.18.0.176 host passed directly to validate_resolved_addrs_for_host is rejected!
+        let raw_host_err = validate_resolved_addrs_for_host(
+            "198.18.0.176",
+            [SocketAddr::new("198.18.0.176".parse().unwrap(), 443)],
+            false,
+        )
+        .expect_err("raw Fake-IP host must never be permitted");
+        assert_eq!(raw_host_err.code, ERR_PRESIGNED_UPLOAD_URL_REJECTED);
     }
 }

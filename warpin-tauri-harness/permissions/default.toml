@@ -8,4 +8,5 @@ permissions = [
   "allow-stream-upload-authorized-file",
   "allow-cancel-stream-upload",
   "allow-get-client-runtime-profile",
+  "allow-pick-local-files",
 ]
