@@ -18,5 +18,6 @@ fn main() {
         println!("cargo:rustc-link-lib=framework=Foundation");
         println!("cargo:rustc-link-lib=framework=ImageIO");
         println!("cargo:rustc-link-lib=framework=PDFKit");
+        println!("cargo:rustc-link-lib=framework=UniformTypeIdentifiers");
     }
 }

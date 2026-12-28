@@ -124,6 +124,19 @@ unsafe extern "C" {
     ) -> bool;
 
     #[cfg(test)]
+    fn warpin_macos_synthesize_test_hls_fmp4(
+        out_dir_utf8: *const c_char,
+        width: u32,
+        height: u32,
+        fps: u32,
+        duration_secs: u32,
+        fragment_secs: u32,
+        include_audio: bool,
+        out_segment_count: *mut u32,
+        out_err: *mut *mut c_char,
+    ) -> bool;
+
+    #[cfg(test)]
     fn warpin_macos_synthesize_test_pdf(
         out_path_utf8: *const c_char,
         page_count: u32,
@@ -452,6 +465,41 @@ pub(crate) fn synthesize_test_mp4(
         });
     }
     Ok(())
+}
+
+#[cfg(test)]
+pub(crate) fn synthesize_test_hls_fmp4(
+    out_dir: &Path,
+    width: u32,
+    height: u32,
+    fps: u32,
+    duration_secs: u32,
+    fragment_secs: u32,
+    include_audio: bool,
+) -> Result<u32, MediaLocalError> {
+    let c_out = path_to_cstring(out_dir)?;
+    let mut seg_count: u32 = 0;
+    let mut err_ptr: *mut c_char = ptr::null_mut();
+    let ok = unsafe {
+        warpin_macos_synthesize_test_hls_fmp4(
+            c_out.as_ptr(),
+            width,
+            height,
+            fps,
+            duration_secs,
+            fragment_secs,
+            include_audio,
+            &mut seg_count,
+            &mut err_ptr,
+        )
+    };
+    if !ok {
+        return Err(MediaLocalError::MediaProcessingFailed {
+            backend: MediaBackendKind::MacOsNative,
+            detail: take_c_err(err_ptr),
+        });
+    }
+    Ok(seg_count)
 }
 
 #[cfg(test)]

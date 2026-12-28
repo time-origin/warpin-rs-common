@@ -158,18 +158,46 @@ pub(crate) trait TestDnsHook: Send + Sync {
     fn resolve_host(&self, host: &str) -> Result<Vec<IpAddr>, String>;
 }
 
+/// Returns true if an IP address belongs to RFC 2544 benchmarking range (`198.18.0.0/15`
+/// or IPv4-mapped `::ffff:198.18.0.0/111`), commonly used by desktop TUN proxies (Clash/Mihomo/Surge)
+/// as Fake-IP addresses for public DNS hostnames.
+pub fn is_rfc2544_fake_ip(ip: IpAddr) -> bool {
+    match ip {
+        IpAddr::V4(v4) => {
+            let [a, b, _, _] = v4.octets();
+            a == 198 && (b & 0xfe) == 18
+        }
+        IpAddr::V6(v6) => v6.to_ipv4_mapped().is_some_and(|v4| {
+            let [a, b, _, _] = v4.octets();
+            a == 198 && (b & 0xfe) == 18
+        }),
+    }
+}
+
+fn is_ip_literal_host(host: &str) -> bool {
+    let trimmed = host.trim().trim_end_matches('.');
+    let unbracketed = trimmed
+        .strip_prefix('[')
+        .and_then(|s| s.strip_suffix(']'))
+        .unwrap_or(trimmed);
+    unbracketed.parse::<IpAddr>().is_ok()
+}
+
 /// Validates URLs and enforces connection-layer SSRF checks.
 #[derive(Clone, Default)]
 pub struct SsrfGuard {
+    allow_desktop_tun_fake_ip: bool,
     #[cfg(test)]
-    pub(crate) loopback_override_host: Option<(String, SocketAddr)>,
+    pub(crate) loopback_overrides: Vec<(String, SocketAddr)>,
     #[cfg(test)]
     pub(crate) test_dns_hook: Option<Arc<dyn TestDnsHook>>,
 }
 
 impl std::fmt::Debug for SsrfGuard {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.debug_struct("SsrfGuard").finish()
+        f.debug_struct("SsrfGuard")
+            .field("allow_desktop_tun_fake_ip", &self.allow_desktop_tun_fake_ip)
+            .finish()
     }
 }
 
@@ -178,10 +206,34 @@ impl SsrfGuard {
         Self::default()
     }
 
+    /// Opt-in support for desktop TUN Fake-IP (`198.18.0.0/15`) when resolving validated non-IP
+    /// public DNS hostnames. Strictly `false` by default (and MUST remain `false` on cloud servers).
+    pub fn with_allow_desktop_tun_fake_ip(mut self, allow: bool) -> Self {
+        self.allow_desktop_tun_fake_ip = allow;
+        self
+    }
+
+    pub fn allows_desktop_tun_fake_ip(&self) -> bool {
+        self.allow_desktop_tun_fake_ip
+    }
+
     #[cfg(test)]
     pub(crate) fn with_loopback_override(host: impl Into<String>, target: SocketAddr) -> Self {
         Self {
-            loopback_override_host: Some((host.into().to_ascii_lowercase(), target)),
+            allow_desktop_tun_fake_ip: false,
+            loopback_overrides: vec![(host.into().to_ascii_lowercase(), target)],
+            test_dns_hook: None,
+        }
+    }
+
+    #[cfg(test)]
+    pub(crate) fn with_loopback_overrides(entries: Vec<(String, SocketAddr)>) -> Self {
+        Self {
+            allow_desktop_tun_fake_ip: false,
+            loopback_overrides: entries
+                .into_iter()
+                .map(|(h, addr)| (h.to_ascii_lowercase(), addr))
+                .collect(),
             test_dns_hook: None,
         }
     }
@@ -189,7 +241,20 @@ impl SsrfGuard {
     #[cfg(test)]
     pub(crate) fn with_test_dns_hook(hook: Arc<dyn TestDnsHook>) -> Self {
         Self {
-            loopback_override_host: None,
+            allow_desktop_tun_fake_ip: false,
+            loopback_overrides: Vec::new(),
+            test_dns_hook: Some(hook),
+        }
+    }
+
+    #[cfg(test)]
+    pub(crate) fn with_test_dns_hook_and_fake_ip(
+        hook: Arc<dyn TestDnsHook>,
+        allow_desktop_tun_fake_ip: bool,
+    ) -> Self {
+        Self {
+            allow_desktop_tun_fake_ip,
+            loopback_overrides: Vec::new(),
             test_dns_hook: Some(hook),
         }
     }
@@ -231,6 +296,25 @@ impl SsrfGuard {
         }
         Ok(())
     }
+
+    /// Validates a DNS-resolved socket address for a specific target hostname.
+    ///
+    /// Only when `allow_desktop_tun_fake_ip` is explicitly enabled AND `host` is a validated
+    /// non-IP public DNS hostname will RFC 2544 Fake-IP (`198.18.0.0/15`) be permitted.
+    pub fn validate_resolved_addr_for_host(
+        &self,
+        host: &str,
+        addr: SocketAddr,
+    ) -> Result<(), WebFetchError> {
+        if self.allow_desktop_tun_fake_ip
+            && !is_blocked_host(host)
+            && !is_ip_literal_host(host)
+            && is_rfc2544_fake_ip(addr.ip())
+        {
+            return Ok(());
+        }
+        self.validate_socket_addr(addr)
+    }
 }
 
 /// Custom `reqwest::dns::Resolve` that blocks private/internal IPs at TCP connection time.
@@ -263,8 +347,10 @@ impl Resolve for SsrfDnsResolver {
             }
 
             #[cfg(test)]
-            if let Some((allowed_host, target_addr)) = &guard.loopback_override_host
-                && host.eq_ignore_ascii_case(allowed_host)
+            if let Some((_, target_addr)) = guard
+                .loopback_overrides
+                .iter()
+                .find(|(allowed_host, _)| host.eq_ignore_ascii_case(allowed_host))
             {
                 let addrs: Addrs = Box::new(std::iter::once(*target_addr));
                 return Ok(addrs);
@@ -279,7 +365,7 @@ impl Resolve for SsrfDnsResolver {
                 for ip in ips {
                     let addr = SocketAddr::new(ip, 0);
                     guard
-                        .validate_socket_addr(addr)
+                        .validate_resolved_addr_for_host(&host, addr)
                         .map_err(|e| Box::new(e) as Box<dyn std::error::Error + Send + Sync>)?;
                     safe.push(addr);
                 }
@@ -304,7 +390,7 @@ impl Resolve for SsrfDnsResolver {
             let mut safe = Vec::new();
             for addr in resolved {
                 guard
-                    .validate_socket_addr(addr)
+                    .validate_resolved_addr_for_host(&host, addr)
                     .map_err(|e| Box::new(e) as Box<dyn std::error::Error + Send + Sync>)?;
                 safe.push(addr);
             }

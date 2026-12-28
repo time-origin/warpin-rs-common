@@ -36,6 +36,18 @@ pub enum MediaLocalError {
     #[error("remote media fetch failed: {detail}")]
     RemoteFetchFailed { detail: String },
 
+    #[error("DRM-protected / encrypted media rejected (fail-closed): {detail}")]
+    DrmProtected { detail: String },
+
+    #[error("remote video access blocked ({reason:?}): {detail}")]
+    AccessBlocked {
+        reason: warpin_web_fetch::VideoBlockedReason,
+        detail: String,
+    },
+
+    #[error("media fetch budget exceeded: {detail}")]
+    BudgetExceeded { detail: String },
+
     #[error("remote media SHA-256 mismatch: expected {expected}, got {actual}")]
     HashMismatch { expected: String, actual: String },
 

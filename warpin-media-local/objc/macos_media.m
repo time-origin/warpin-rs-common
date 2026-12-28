@@ -6,6 +6,7 @@
 #import <Foundation/Foundation.h>
 #import <ImageIO/ImageIO.h>
 #import <PDFKit/PDFKit.h>
+#import <UniformTypeIdentifiers/UniformTypeIdentifiers.h>
 #import <math.h>
 #import <stdbool.h>
 #import <stddef.h>
@@ -655,6 +656,266 @@ bool warpin_macos_render_pdf_pages(
 // Internal deterministic media fixture generators used by Rust E2E tests.
 // ---------------------------------------------------------------------------
 
+@interface WarpinHlsSegmentCollector : NSObject <AVAssetWriterDelegate>
+@property(nonatomic, copy) NSString *outDir;
+@property(nonatomic, assign) uint32_t segCount;
+@property(nonatomic, assign) BOOL wroteInit;
+@property(nonatomic, strong) NSString *errorMessage;
+@end
+
+@implementation WarpinHlsSegmentCollector
+- (void)assetWriter:(AVAssetWriter *)writer
+    didOutputSegmentData:(NSData *)segmentData
+             segmentType:(AVAssetSegmentType)segmentType
+           segmentReport:(AVAssetSegmentReport *)segmentReport {
+    (void)writer;
+    (void)segmentReport;
+    NSString *fileName = nil;
+    if (segmentType == AVAssetSegmentTypeInitialization) {
+        fileName = @"init.mp4";
+        self.wroteInit = YES;
+    } else {
+        fileName = [NSString stringWithFormat:@"seg_%u.m4s", self.segCount++];
+    }
+    NSString *fullPath = [self.outDir stringByAppendingPathComponent:fileName];
+    NSError *writeErr = nil;
+    if (![segmentData writeToFile:fullPath options:NSDataWritingAtomic error:&writeErr]) {
+        self.errorMessage = writeErr.localizedDescription ?: @"failed writing HLS fMP4 segment";
+    }
+}
+@end
+
+static bool warpin_macos_feed_synthetic_media(
+    AVAssetWriter *writer,
+    uint32_t width,
+    uint32_t height,
+    uint32_t fps,
+    uint32_t duration_secs,
+    uint32_t keyframe_interval,
+    bool include_audio,
+    char **out_err
+) {
+    NSMutableDictionary *videoSettings = [@{
+        AVVideoCodecKey: AVVideoCodecTypeH264,
+        AVVideoWidthKey: @(width),
+        AVVideoHeightKey: @(height),
+    } mutableCopy];
+    if (keyframe_interval > 0) {
+        videoSettings[AVVideoCompressionPropertiesKey] = @{
+            AVVideoMaxKeyFrameIntervalKey: @(keyframe_interval),
+        };
+    }
+    AVAssetWriterInput *videoInput =
+        [AVAssetWriterInput assetWriterInputWithMediaType:AVMediaTypeVideo
+                                           outputSettings:videoSettings];
+    videoInput.expectsMediaDataInRealTime = NO;
+
+    NSDictionary *bufAttrs = @{
+        (NSString *)kCVPixelBufferPixelFormatTypeKey: @(kCVPixelFormatType_32BGRA),
+        (NSString *)kCVPixelBufferWidthKey: @(width),
+        (NSString *)kCVPixelBufferHeightKey: @(height),
+    };
+    AVAssetWriterInputPixelBufferAdaptor *adaptor =
+        [AVAssetWriterInputPixelBufferAdaptor
+            assetWriterInputPixelBufferAdaptorWithAssetWriterInput:videoInput
+                                       sourcePixelBufferAttributes:bufAttrs];
+    [writer addInput:videoInput];
+
+    AVAssetWriterInput *audioInput = nil;
+    if (include_audio) {
+        NSDictionary *audioSettings = @{
+            AVFormatIDKey: @(kAudioFormatMPEG4AAC),
+            AVNumberOfChannelsKey: @1,
+            AVSampleRateKey: @44100.0,
+            AVEncoderBitRateKey: @64000,
+        };
+        audioInput = [AVAssetWriterInput assetWriterInputWithMediaType:AVMediaTypeAudio
+                                                        outputSettings:audioSettings];
+        audioInput.expectsMediaDataInRealTime = NO;
+        [writer addInput:audioInput];
+    }
+
+    if (![writer startWriting]) {
+        warpin_set_err(out_err, writer.error.localizedDescription ?: @"startWriting failed");
+        return false;
+    }
+    [writer startSessionAtSourceTime:kCMTimeZero];
+
+    const uint32_t totalFrames = fps * duration_secs;
+    const uint32_t sampleRate = 44100;
+    const uint32_t totalSamples = sampleRate * duration_secs;
+    dispatch_group_t writeGroup = dispatch_group_create();
+    __block BOOL writeFailed = NO;
+    __block NSString *writeErrorMsg = nil;
+
+    dispatch_queue_t videoQueue =
+        dispatch_queue_create("io.warpin.test-mp4.video", DISPATCH_QUEUE_SERIAL);
+    dispatch_group_enter(writeGroup);
+    __block uint32_t videoFrameIdx = 0;
+    __block BOOL videoFinished = NO;
+    [videoInput requestMediaDataWhenReadyOnQueue:videoQueue usingBlock:^{
+        while (!videoFinished && videoInput.isReadyForMoreMediaData) {
+            if (videoFrameIdx >= totalFrames) {
+                videoFinished = YES;
+                [videoInput markAsFinished];
+                dispatch_group_leave(writeGroup);
+                return;
+            }
+            @autoreleasepool {
+                uint32_t i = videoFrameIdx++;
+                CVPixelBufferRef pb = NULL;
+                CVReturn cvr =
+                    CVPixelBufferPoolCreatePixelBuffer(NULL, adaptor.pixelBufferPool, &pb);
+                if (cvr != kCVReturnSuccess || pb == NULL) {
+                    writeFailed = YES;
+                    writeErrorMsg = @"CVPixelBufferPoolCreatePixelBuffer failed";
+                    videoFinished = YES;
+                    [videoInput markAsFinished];
+                    dispatch_group_leave(writeGroup);
+                    return;
+                }
+                CVPixelBufferLockBaseAddress(pb, 0);
+                uint8_t *base = (uint8_t *)CVPixelBufferGetBaseAddress(pb);
+                size_t bpr = CVPixelBufferGetBytesPerRow(pb);
+                uint8_t r = (uint8_t)((i * 37) % 255);
+                uint8_t g = (uint8_t)((i * 73) % 255);
+                uint8_t b = (uint8_t)((i * 113) % 255);
+                for (uint32_t y = 0; y < height; y++) {
+                    uint8_t *row = base + y * bpr;
+                    for (uint32_t x = 0; x < width; x++) {
+                        row[x * 4 + 0] = b;
+                        row[x * 4 + 1] = g;
+                        row[x * 4 + 2] = r;
+                        row[x * 4 + 3] = 255;
+                    }
+                }
+                CVPixelBufferUnlockBaseAddress(pb, 0);
+
+                CMTime pts = CMTimeMake((int64_t)i, (int32_t)fps);
+                BOOL appended = [adaptor appendPixelBuffer:pb withPresentationTime:pts];
+                CVPixelBufferRelease(pb);
+                if (!appended) {
+                    writeFailed = YES;
+                    writeErrorMsg =
+                        writer.error.localizedDescription ?: @"appendPixelBuffer failed";
+                    videoFinished = YES;
+                    [videoInput markAsFinished];
+                    dispatch_group_leave(writeGroup);
+                    return;
+                }
+            }
+        }
+    }];
+
+    if (audioInput != nil) {
+        AudioStreamBasicDescription asbd = {0};
+        asbd.mSampleRate = (Float64)sampleRate;
+        asbd.mFormatID = kAudioFormatLinearPCM;
+        asbd.mFormatFlags = kAudioFormatFlagIsSignedInteger | kAudioFormatFlagIsPacked;
+        asbd.mBytesPerPacket = 2;
+        asbd.mFramesPerPacket = 1;
+        asbd.mBytesPerFrame = 2;
+        asbd.mChannelsPerFrame = 1;
+        asbd.mBitsPerChannel = 16;
+        CMAudioFormatDescriptionRef audioFmt = NULL;
+        CMAudioFormatDescriptionCreate(
+            kCFAllocatorDefault, &asbd, 0, NULL, 0, NULL, NULL, &audioFmt
+        );
+        dispatch_queue_t audioQueue =
+            dispatch_queue_create("io.warpin.test-mp4.audio", DISPATCH_QUEUE_SERIAL);
+        dispatch_group_enter(writeGroup);
+        __block uint32_t sampleOffset = 0;
+        __block BOOL audioFinished = NO;
+        [audioInput requestMediaDataWhenReadyOnQueue:audioQueue usingBlock:^{
+            while (!audioFinished && audioInput.isReadyForMoreMediaData) {
+                if (audioFmt == NULL || sampleOffset >= totalSamples) {
+                    audioFinished = YES;
+                    [audioInput markAsFinished];
+                    if (audioFmt != NULL) CFRelease(audioFmt);
+                    dispatch_group_leave(writeGroup);
+                    return;
+                }
+                @autoreleasepool {
+                    uint32_t n = totalSamples - sampleOffset;
+                    if (n > 1024) n = 1024;
+                    size_t byteLen = (size_t)n * 2;
+                    int16_t *pcm = (int16_t *)malloc(byteLen);
+                    if (pcm == NULL) {
+                        audioFinished = YES;
+                        [audioInput markAsFinished];
+                        if (audioFmt != NULL) CFRelease(audioFmt);
+                        dispatch_group_leave(writeGroup);
+                        return;
+                    }
+                    for (uint32_t k = 0; k < n; k++) {
+                        double t = (double)(sampleOffset + k) / (double)sampleRate;
+                        pcm[k] = (int16_t)(sin(2.0 * M_PI * 440.0 * t) * 12000.0);
+                    }
+                    CMBlockBufferRef blockBuf = NULL;
+                    OSStatus st = CMBlockBufferCreateWithMemoryBlock(
+                        kCFAllocatorDefault,
+                        pcm,
+                        byteLen,
+                        kCFAllocatorMalloc,
+                        NULL,
+                        0,
+                        byteLen,
+                        0,
+                        &blockBuf
+                    );
+                    if (st != kCMBlockBufferNoErr || blockBuf == NULL) {
+                        free(pcm);
+                        audioFinished = YES;
+                        [audioInput markAsFinished];
+                        if (audioFmt != NULL) CFRelease(audioFmt);
+                        dispatch_group_leave(writeGroup);
+                        return;
+                    }
+                    CMSampleBufferRef sbuf = NULL;
+                    CMTime apts = CMTimeMake((int64_t)sampleOffset, (int32_t)sampleRate);
+                    st = CMAudioSampleBufferCreateReadyWithPacketDescriptions(
+                        kCFAllocatorDefault,
+                        blockBuf,
+                        audioFmt,
+                        (CMItemCount)n,
+                        apts,
+                        NULL,
+                        &sbuf
+                    );
+                    CFRelease(blockBuf);
+                    if (st == noErr && sbuf != NULL) {
+                        [audioInput appendSampleBuffer:sbuf];
+                        CFRelease(sbuf);
+                    }
+                    sampleOffset += n;
+                }
+            }
+        }];
+    }
+
+    long waitedWrite = dispatch_group_wait(
+        writeGroup,
+        dispatch_time(DISPATCH_TIME_NOW, (int64_t)(30ULL * NSEC_PER_SEC))
+    );
+    if (waitedWrite != 0 || writeFailed) {
+        [writer cancelWriting];
+        warpin_set_err(out_err, writeErrorMsg ?: @"AVAssetWriter timed out writing test MP4");
+        return false;
+    }
+
+    dispatch_semaphore_t sem = dispatch_semaphore_create(0);
+    [writer finishWritingWithCompletionHandler:^{
+        dispatch_semaphore_signal(sem);
+    }];
+    dispatch_semaphore_wait(sem, dispatch_time(DISPATCH_TIME_NOW, (int64_t)(30ULL * NSEC_PER_SEC)));
+
+    if (writer.status != AVAssetWriterStatusCompleted) {
+        warpin_set_err(out_err, writer.error.localizedDescription ?: @"finishWriting failed");
+        return false;
+    }
+    return true;
+}
+
 bool warpin_macos_synthesize_test_mp4(
     const char *out_path_utf8,
     uint32_t width,
@@ -682,219 +943,61 @@ bool warpin_macos_synthesize_test_mp4(
             warpin_set_err(out_err, err.localizedDescription ?: @"AVAssetWriter init failed");
             return false;
         }
-
-        NSDictionary *videoSettings = @{
-            AVVideoCodecKey: AVVideoCodecTypeH264,
-            AVVideoWidthKey: @(width),
-            AVVideoHeightKey: @(height),
-        };
-        AVAssetWriterInput *videoInput =
-            [AVAssetWriterInput assetWriterInputWithMediaType:AVMediaTypeVideo
-                                               outputSettings:videoSettings];
-        videoInput.expectsMediaDataInRealTime = NO;
-
-        NSDictionary *bufAttrs = @{
-            (NSString *)kCVPixelBufferPixelFormatTypeKey: @(kCVPixelFormatType_32BGRA),
-            (NSString *)kCVPixelBufferWidthKey: @(width),
-            (NSString *)kCVPixelBufferHeightKey: @(height),
-        };
-        AVAssetWriterInputPixelBufferAdaptor *adaptor =
-            [AVAssetWriterInputPixelBufferAdaptor
-                assetWriterInputPixelBufferAdaptorWithAssetWriterInput:videoInput
-                                           sourcePixelBufferAttributes:bufAttrs];
-        [writer addInput:videoInput];
-
-        AVAssetWriterInput *audioInput = nil;
-        if (include_audio) {
-            NSDictionary *audioSettings = @{
-                AVFormatIDKey: @(kAudioFormatMPEG4AAC),
-                AVNumberOfChannelsKey: @1,
-                AVSampleRateKey: @44100.0,
-                AVEncoderBitRateKey: @64000,
-            };
-            audioInput = [AVAssetWriterInput assetWriterInputWithMediaType:AVMediaTypeAudio
-                                                            outputSettings:audioSettings];
-            audioInput.expectsMediaDataInRealTime = NO;
-            [writer addInput:audioInput];
-        }
-
-        if (![writer startWriting]) {
-            warpin_set_err(out_err, writer.error.localizedDescription ?: @"startWriting failed");
-            return false;
-        }
-        [writer startSessionAtSourceTime:kCMTimeZero];
-
-        const uint32_t totalFrames = fps * duration_secs;
-        const uint32_t sampleRate = 44100;
-        const uint32_t totalSamples = sampleRate * duration_secs;
-        dispatch_group_t writeGroup = dispatch_group_create();
-        __block BOOL writeFailed = NO;
-        __block NSString *writeErrorMsg = nil;
-
-        // Feed video via Apple's recommended requestMediaDataWhenReadyOnQueue: pattern.
-        dispatch_queue_t videoQueue = dispatch_queue_create("io.warpin.test-mp4.video", DISPATCH_QUEUE_SERIAL);
-        dispatch_group_enter(writeGroup);
-        __block uint32_t videoFrameIdx = 0;
-        __block BOOL videoFinished = NO;
-        [videoInput requestMediaDataWhenReadyOnQueue:videoQueue usingBlock:^{
-            while (!videoFinished && videoInput.isReadyForMoreMediaData) {
-                if (videoFrameIdx >= totalFrames) {
-                    videoFinished = YES;
-                    [videoInput markAsFinished];
-                    dispatch_group_leave(writeGroup);
-                    return;
-                }
-                @autoreleasepool {
-                    uint32_t i = videoFrameIdx++;
-                    CVPixelBufferRef pb = NULL;
-                    CVReturn cvr = CVPixelBufferPoolCreatePixelBuffer(NULL, adaptor.pixelBufferPool, &pb);
-                    if (cvr != kCVReturnSuccess || pb == NULL) {
-                        writeFailed = YES;
-                        writeErrorMsg = @"CVPixelBufferPoolCreatePixelBuffer failed";
-                        videoFinished = YES;
-                        [videoInput markAsFinished];
-                        dispatch_group_leave(writeGroup);
-                        return;
-                    }
-                    CVPixelBufferLockBaseAddress(pb, 0);
-                    uint8_t *base = (uint8_t *)CVPixelBufferGetBaseAddress(pb);
-                    size_t bpr = CVPixelBufferGetBytesPerRow(pb);
-                    uint8_t r = (uint8_t)((i * 37) % 255);
-                    uint8_t g = (uint8_t)((i * 73) % 255);
-                    uint8_t b = (uint8_t)((i * 113) % 255);
-                    for (uint32_t y = 0; y < height; y++) {
-                        uint8_t *row = base + y * bpr;
-                        for (uint32_t x = 0; x < width; x++) {
-                            row[x * 4 + 0] = b;
-                            row[x * 4 + 1] = g;
-                            row[x * 4 + 2] = r;
-                            row[x * 4 + 3] = 255;
-                        }
-                    }
-                    CVPixelBufferUnlockBaseAddress(pb, 0);
-
-                    CMTime pts = CMTimeMake((int64_t)i, (int32_t)fps);
-                    BOOL appended = [adaptor appendPixelBuffer:pb withPresentationTime:pts];
-                    CVPixelBufferRelease(pb);
-                    if (!appended) {
-                        writeFailed = YES;
-                        writeErrorMsg = writer.error.localizedDescription ?: @"appendPixelBuffer failed";
-                        videoFinished = YES;
-                        [videoInput markAsFinished];
-                        dispatch_group_leave(writeGroup);
-                        return;
-                    }
-                }
-            }
-        }];
-
-        // Feed audio concurrently on its own queue so AVAssetWriter interleaving never stalls.
-        if (audioInput != nil) {
-            AudioStreamBasicDescription asbd = {0};
-            asbd.mSampleRate = (Float64)sampleRate;
-            asbd.mFormatID = kAudioFormatLinearPCM;
-            asbd.mFormatFlags = kAudioFormatFlagIsSignedInteger | kAudioFormatFlagIsPacked;
-            asbd.mBytesPerPacket = 2;
-            asbd.mFramesPerPacket = 1;
-            asbd.mBytesPerFrame = 2;
-            asbd.mChannelsPerFrame = 1;
-            asbd.mBitsPerChannel = 16;
-            CMAudioFormatDescriptionRef audioFmt = NULL;
-            CMAudioFormatDescriptionCreate(
-                kCFAllocatorDefault, &asbd, 0, NULL, 0, NULL, NULL, &audioFmt
-            );
-            dispatch_queue_t audioQueue =
-                dispatch_queue_create("io.warpin.test-mp4.audio", DISPATCH_QUEUE_SERIAL);
-            dispatch_group_enter(writeGroup);
-            __block uint32_t sampleOffset = 0;
-            __block BOOL audioFinished = NO;
-            [audioInput requestMediaDataWhenReadyOnQueue:audioQueue usingBlock:^{
-                while (!audioFinished && audioInput.isReadyForMoreMediaData) {
-                    if (audioFmt == NULL || sampleOffset >= totalSamples) {
-                        audioFinished = YES;
-                        [audioInput markAsFinished];
-                        if (audioFmt != NULL) CFRelease(audioFmt);
-                        dispatch_group_leave(writeGroup);
-                        return;
-                    }
-                    @autoreleasepool {
-                        uint32_t n = totalSamples - sampleOffset;
-                        if (n > 1024) n = 1024;
-                        size_t byteLen = (size_t)n * 2;
-                        int16_t *pcm = (int16_t *)malloc(byteLen);
-                        if (pcm == NULL) {
-                            audioFinished = YES;
-                            [audioInput markAsFinished];
-                            if (audioFmt != NULL) CFRelease(audioFmt);
-                            dispatch_group_leave(writeGroup);
-                            return;
-                        }
-                        for (uint32_t k = 0; k < n; k++) {
-                            double t = (double)(sampleOffset + k) / (double)sampleRate;
-                            pcm[k] = (int16_t)(sin(2.0 * M_PI * 440.0 * t) * 12000.0);
-                        }
-                        CMBlockBufferRef blockBuf = NULL;
-                        OSStatus st = CMBlockBufferCreateWithMemoryBlock(
-                            kCFAllocatorDefault,
-                            pcm,
-                            byteLen,
-                            kCFAllocatorMalloc,
-                            NULL,
-                            0,
-                            byteLen,
-                            0,
-                            &blockBuf
-                        );
-                        if (st != kCMBlockBufferNoErr || blockBuf == NULL) {
-                            free(pcm);
-                            audioFinished = YES;
-                            [audioInput markAsFinished];
-                            if (audioFmt != NULL) CFRelease(audioFmt);
-                            dispatch_group_leave(writeGroup);
-                            return;
-                        }
-                        CMSampleBufferRef sbuf = NULL;
-                        CMTime apts = CMTimeMake((int64_t)sampleOffset, (int32_t)sampleRate);
-                        st = CMAudioSampleBufferCreateReadyWithPacketDescriptions(
-                            kCFAllocatorDefault,
-                            blockBuf,
-                            audioFmt,
-                            (CMItemCount)n,
-                            apts,
-                            NULL,
-                            &sbuf
-                        );
-                        CFRelease(blockBuf);
-                        if (st == noErr && sbuf != NULL) {
-                            [audioInput appendSampleBuffer:sbuf];
-                            CFRelease(sbuf);
-                        }
-                        sampleOffset += n;
-                    }
-                }
-            }];
-        }
-
-        long waitedWrite = dispatch_group_wait(
-            writeGroup,
-            dispatch_time(DISPATCH_TIME_NOW, (int64_t)(30ULL * NSEC_PER_SEC))
+        return warpin_macos_feed_synthetic_media(
+            writer, width, height, fps, duration_secs, 0, include_audio, out_err
         );
-        if (waitedWrite != 0 || writeFailed) {
-            [writer cancelWriting];
-            warpin_set_err(out_err, writeErrorMsg ?: @"AVAssetWriter timed out writing test MP4");
+    }
+}
+
+bool warpin_macos_synthesize_test_hls_fmp4(
+    const char *out_dir_utf8,
+    uint32_t width,
+    uint32_t height,
+    uint32_t fps,
+    uint32_t duration_secs,
+    uint32_t fragment_secs,
+    bool include_audio,
+    uint32_t *out_segment_count,
+    char **out_err
+) {
+    if (out_dir_utf8 == NULL || out_segment_count == NULL || width == 0 || height == 0 ||
+        fps == 0 || duration_secs == 0) {
+        warpin_set_err(out_err, @"invalid arguments to synthesize_test_hls_fmp4");
+        return false;
+    }
+    *out_segment_count = 0;
+
+    @autoreleasepool {
+        NSString *outDir = [NSString stringWithUTF8String:out_dir_utf8];
+        uint32_t segSecs = fragment_secs == 0 ? 2 : fragment_secs;
+
+        AVAssetWriter *writer = [[AVAssetWriter alloc] initWithContentType:UTTypeMPEG4Movie];
+        if (writer == nil) {
+            warpin_set_err(out_err, @"AVAssetWriter initWithContentType failed");
             return false;
         }
+        WarpinHlsSegmentCollector *collector = [[WarpinHlsSegmentCollector alloc] init];
+        collector.outDir = outDir;
+        writer.outputFileTypeProfile = AVFileTypeProfileMPEG4AppleHLS;
+        writer.preferredOutputSegmentInterval = CMTimeMake((int64_t)segSecs, 1);
+        writer.initialSegmentStartTime = kCMTimeZero;
+        writer.delegate = collector;
 
-        dispatch_semaphore_t sem = dispatch_semaphore_create(0);
-        [writer finishWritingWithCompletionHandler:^{
-            dispatch_semaphore_signal(sem);
-        }];
-        dispatch_semaphore_wait(sem, dispatch_time(DISPATCH_TIME_NOW, (int64_t)(30ULL * NSEC_PER_SEC)));
-
-        if (writer.status != AVAssetWriterStatusCompleted) {
-            warpin_set_err(out_err, writer.error.localizedDescription ?: @"finishWriting failed");
+        bool ok = warpin_macos_feed_synthetic_media(
+            writer, width, height, fps, duration_secs, fps * segSecs, include_audio, out_err
+        );
+        if (!ok) {
             return false;
         }
+        if (collector.errorMessage != nil) {
+            warpin_set_err(out_err, collector.errorMessage);
+            return false;
+        }
+        if (!collector.wroteInit || collector.segCount == 0) {
+            warpin_set_err(out_err, @"AVAssetWriter produced no HLS init/media segments");
+            return false;
+        }
+        *out_segment_count = collector.segCount;
         return true;
     }
 }

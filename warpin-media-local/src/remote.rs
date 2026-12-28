@@ -1,9 +1,9 @@
-//! Bounded SSRF-safe remote presigned media fetcher streaming directly into an
+//! Bounded SSRF-safe remote presigned & public video fetchers streaming directly into an
 //! RAII `TempMediaFile` (auto-deleted on `Drop`).
 
 use futures::StreamExt;
 use reqwest::dns::{Addrs, Name, Resolve, Resolving};
-use reqwest::header::{CONTENT_TYPE, LOCATION};
+use reqwest::header::{CONTENT_TYPE, HeaderMap, LOCATION, RANGE};
 use sha2::{Digest, Sha256};
 use std::error::Error as StdError;
 use std::io::Write;
@@ -14,14 +14,21 @@ use std::time::Duration;
 use tempfile::NamedTempFile;
 use tokio_util::sync::CancellationToken;
 use url::Url;
-use warpin_web_fetch::{is_blocked_host, is_blocked_ip};
+use warpin_web_fetch::{
+    VideoBlockedReason, detect_video_access_block, is_blocked_host, is_blocked_ip,
+    is_valid_video_magic,
+};
 
 use crate::error::MediaLocalError;
 
-pub const HARD_REMOTE_MAX_BYTES: u64 = 200 * 1024 * 1024; // 200 MiB
+pub const DEFAULT_PUBLIC_VIDEO_MAX_BYTES: u64 = 64 * 1024 * 1024; // 64 MiB default cap
+pub const HARD_REMOTE_MAX_BYTES: u64 = 200 * 1024 * 1024; // 200 MiB hard cap
 pub const DEFAULT_REMOTE_CONNECT_TIMEOUT: Duration = Duration::from_secs(15);
 pub const DEFAULT_REMOTE_REQUEST_TIMEOUT: Duration = Duration::from_secs(10 * 60);
 pub const DEFAULT_REMOTE_MAX_REDIRECTS: usize = 3;
+pub const DEFAULT_PUBLIC_VIDEO_MAX_REDIRECTS: usize = 5;
+const MAGIC_PROBE_BUFFER_LEN: usize = 512;
+const ERROR_SNIPPET_MAX_BYTES: usize = 32_768;
 
 #[derive(Clone, Debug)]
 pub struct RemoteFetchConfig {
@@ -39,7 +46,36 @@ impl Default for RemoteFetchConfig {
             connect_timeout: DEFAULT_REMOTE_CONNECT_TIMEOUT,
             request_timeout: DEFAULT_REMOTE_REQUEST_TIMEOUT,
             max_redirects: DEFAULT_REMOTE_MAX_REDIRECTS,
-            user_agent: "WarpinMediaLocal/0.1".to_string(),
+            user_agent: "WarpinMediaLocal/0.2".to_string(),
+            #[cfg(test)]
+            allow_loopback_for_tests: false,
+        }
+    }
+}
+
+/// Configuration for fetching public HTTPS direct videos and HLS segments.
+#[derive(Clone, Debug)]
+pub struct PublicVideoFetchConfig {
+    pub connect_timeout: Duration,
+    pub request_timeout: Duration,
+    pub max_redirects: usize,
+    pub user_agent: String,
+    /// Strictly `false` by default (required on cloud servers). Desktop clients behind
+    /// TUN proxies (Clash/Mihomo/Surge) may opt in to allow RFC 2544 Fake-IP (`198.18.0.0/15`)
+    /// ONLY for validated non-IP public DNS hostnames.
+    pub allow_desktop_tun_fake_ip: bool,
+    #[cfg(test)]
+    pub(crate) allow_loopback_for_tests: bool,
+}
+
+impl Default for PublicVideoFetchConfig {
+    fn default() -> Self {
+        Self {
+            connect_timeout: DEFAULT_REMOTE_CONNECT_TIMEOUT,
+            request_timeout: DEFAULT_REMOTE_REQUEST_TIMEOUT,
+            max_redirects: DEFAULT_PUBLIC_VIDEO_MAX_REDIRECTS,
+            user_agent: "WarpinMediaLocal/0.2".to_string(),
+            allow_desktop_tun_fake_ip: false,
             #[cfg(test)]
             allow_loopback_for_tests: false,
         }
@@ -56,6 +92,20 @@ pub struct TempMediaFile {
 }
 
 impl TempMediaFile {
+    pub(crate) fn from_named_temp(
+        file: NamedTempFile,
+        size_bytes: u64,
+        sha256: String,
+        content_type: Option<String>,
+    ) -> Self {
+        Self {
+            file,
+            size_bytes,
+            sha256,
+            content_type,
+        }
+    }
+
     pub fn path(&self) -> &Path {
         self.file.path()
     }
@@ -75,13 +125,15 @@ impl TempMediaFile {
 
 #[derive(Clone, Debug)]
 struct RemoteMediaDnsResolver {
+    allow_desktop_tun_fake_ip: bool,
     #[cfg(test)]
     allow_loopback: bool,
 }
 
 impl RemoteMediaDnsResolver {
-    fn new(#[cfg(test)] allow_loopback: bool) -> Self {
+    fn new(allow_desktop_tun_fake_ip: bool, #[cfg(test)] allow_loopback: bool) -> Self {
         Self {
+            allow_desktop_tun_fake_ip,
             #[cfg(test)]
             allow_loopback,
         }
@@ -126,9 +178,10 @@ pub fn is_blocked_resolved_ip_for_desktop_hostname(ip: IpAddr) -> bool {
     is_blocked_ip(ip)
 }
 
-fn validate_resolved_addrs_for_host(
+fn validate_resolved_addrs_for_host_policy(
     host: &str,
     resolved: impl IntoIterator<Item = SocketAddr>,
+    allow_desktop_tun_fake_ip: bool,
     allow_loopback: bool,
 ) -> Result<Vec<SocketAddr>, MediaLocalError> {
     if !allow_loopback && is_blocked_host(host) {
@@ -137,8 +190,8 @@ fn validate_resolved_addrs_for_host(
         });
     }
 
-    // Only allow desktop TUN Fake-IP (`198.18.0.0/15`) when `host` is a validated non-IP
-    // public DNS hostname; raw IP literals are already blocked before DNS.
+    // Only allow desktop TUN Fake-IP (`198.18.0.0/15`) when opted-in AND `host` is a validated
+    // non-IP public DNS hostname; raw IP literals are already blocked before DNS.
     let is_public_hostname = !is_blocked_host(host) && !is_ip_literal_host(host);
     let mut safe = Vec::new();
     for addr in resolved {
@@ -147,7 +200,7 @@ fn validate_resolved_addrs_for_host(
             safe.push(addr);
             continue;
         }
-        let blocked = if is_public_hostname {
+        let blocked = if allow_desktop_tun_fake_ip && is_public_hostname {
             is_blocked_resolved_ip_for_desktop_hostname(ip)
         } else {
             is_blocked_ip(ip)
@@ -169,9 +222,19 @@ fn validate_resolved_addrs_for_host(
     Ok(safe)
 }
 
+#[cfg(test)]
+fn validate_resolved_addrs_for_host(
+    host: &str,
+    resolved: impl IntoIterator<Item = SocketAddr>,
+    allow_loopback: bool,
+) -> Result<Vec<SocketAddr>, MediaLocalError> {
+    validate_resolved_addrs_for_host_policy(host, resolved, true, allow_loopback)
+}
+
 impl Resolve for RemoteMediaDnsResolver {
     fn resolve(&self, name: Name) -> Resolving {
         let host = name.as_str().to_owned();
+        let allow_fake_ip = self.allow_desktop_tun_fake_ip;
         #[cfg(test)]
         let allow_loopback = self.allow_loopback;
         #[cfg(not(test))]
@@ -192,8 +255,13 @@ impl Resolve for RemoteMediaDnsResolver {
                     }) as Box<dyn std::error::Error + Send + Sync>
                 })?;
 
-            let safe = validate_resolved_addrs_for_host(&host, resolved, allow_loopback)
-                .map_err(|err| Box::new(err) as Box<dyn std::error::Error + Send + Sync>)?;
+            let safe = validate_resolved_addrs_for_host_policy(
+                &host,
+                resolved,
+                allow_fake_ip,
+                allow_loopback,
+            )
+            .map_err(|err| Box::new(err) as Box<dyn std::error::Error + Send + Sync>)?;
 
             let addrs: Addrs = Box::new(safe.into_iter());
             Ok(addrs)
@@ -201,7 +269,10 @@ impl Resolve for RemoteMediaDnsResolver {
     }
 }
 
-fn validate_remote_url(raw_url: &str, config: &RemoteFetchConfig) -> Result<Url, MediaLocalError> {
+pub(crate) fn validate_https_media_url(
+    raw_url: &str,
+    #[cfg(test)] allow_loopback_for_tests: bool,
+) -> Result<Url, MediaLocalError> {
     let trimmed = raw_url.trim();
     if trimmed.is_empty() {
         return Err(MediaLocalError::RemoteFetchRejected {
@@ -223,12 +294,9 @@ fn validate_remote_url(raw_url: &str, config: &RemoteFetchConfig) -> Result<Url,
         })?;
 
     #[cfg(test)]
-    let loopback_allowed = config.allow_loopback_for_tests && is_loopback_test_host(host);
+    let loopback_allowed = allow_loopback_for_tests && is_loopback_test_host(host);
     #[cfg(not(test))]
-    let loopback_allowed = {
-        let _ = config;
-        false
-    };
+    let loopback_allowed = false;
 
     if parsed.scheme() != "https" && !(loopback_allowed && parsed.scheme() == "http") {
         return Err(MediaLocalError::RemoteFetchRejected {
@@ -246,6 +314,192 @@ fn validate_remote_url(raw_url: &str, config: &RemoteFetchConfig) -> Result<Url,
     }
 
     Ok(parsed)
+}
+
+fn validate_remote_url(raw_url: &str, config: &RemoteFetchConfig) -> Result<Url, MediaLocalError> {
+    #[cfg(test)]
+    {
+        validate_https_media_url(raw_url, config.allow_loopback_for_tests)
+    }
+    #[cfg(not(test))]
+    {
+        let _ = config;
+        validate_https_media_url(raw_url)
+    }
+}
+
+pub(crate) fn validate_public_video_url(
+    raw_url: &str,
+    config: &PublicVideoFetchConfig,
+) -> Result<Url, MediaLocalError> {
+    #[cfg(test)]
+    {
+        validate_https_media_url(raw_url, config.allow_loopback_for_tests)
+    }
+    #[cfg(not(test))]
+    {
+        let _ = config;
+        validate_https_media_url(raw_url)
+    }
+}
+
+pub(crate) fn build_public_video_client(
+    config: &PublicVideoFetchConfig,
+) -> Result<reqwest::Client, MediaLocalError> {
+    #[cfg(test)]
+    let resolver = Arc::new(RemoteMediaDnsResolver::new(
+        config.allow_desktop_tun_fake_ip,
+        config.allow_loopback_for_tests,
+    ));
+    #[cfg(not(test))]
+    let resolver = Arc::new(RemoteMediaDnsResolver::new(
+        config.allow_desktop_tun_fake_ip,
+    ));
+
+    reqwest::Client::builder()
+        .no_proxy()
+        .redirect(reqwest::redirect::Policy::none())
+        .connect_timeout(config.connect_timeout)
+        .timeout(config.request_timeout)
+        .user_agent(config.user_agent.clone())
+        .dns_resolver(resolver)
+        .build()
+        .map_err(|err| MediaLocalError::RemoteFetchFailed {
+            detail: format!("failed to build HTTP client: {err}"),
+        })
+}
+
+pub(crate) async fn send_public_video_get_with_redirects(
+    client: &reqwest::Client,
+    raw_url: &str,
+    range_header: Option<&str>,
+    cancel: &CancellationToken,
+    config: &PublicVideoFetchConfig,
+) -> Result<(Url, reqwest::Response), MediaLocalError> {
+    let mut current_url = validate_public_video_url(raw_url, config)?;
+    let max_hops = config.max_redirects.min(DEFAULT_PUBLIC_VIDEO_MAX_REDIRECTS);
+
+    for hop in 0..=max_hops {
+        if cancel.is_cancelled() {
+            return Err(MediaLocalError::Cancelled);
+        }
+        let validated = validate_public_video_url(current_url.as_str(), config)?;
+        let mut req = client.get(validated.clone());
+        if let Some(range) = range_header {
+            req = req.header(RANGE, range);
+        }
+        let send_fut = req.send();
+        let resp = tokio::select! {
+            _ = cancel.cancelled() => return Err(MediaLocalError::Cancelled),
+            res = send_fut => res.map_err(classify_reqwest_remote_error)?,
+        };
+
+        let status = resp.status();
+        if status.is_redirection() {
+            if hop >= max_hops {
+                return Err(MediaLocalError::BudgetExceeded {
+                    detail: format!("exceeded maximum redirects ({max_hops})"),
+                });
+            }
+            let loc = resp
+                .headers()
+                .get(LOCATION)
+                .and_then(|v| v.to_str().ok())
+                .ok_or_else(|| MediaLocalError::RemoteFetchFailed {
+                    detail: format!("redirect {} missing Location header", status.as_u16()),
+                })?;
+            let next = validated.join(loc.trim()).map_err(|err| {
+                MediaLocalError::RemoteFetchRejected {
+                    reason: format!("invalid redirect Location: {err}"),
+                }
+            })?;
+            validate_public_video_url(next.as_str(), config)?;
+            current_url = next;
+            continue;
+        }
+
+        return Ok((current_url, resp));
+    }
+
+    Err(MediaLocalError::BudgetExceeded {
+        detail: format!("exceeded maximum redirects ({max_hops})"),
+    })
+}
+
+pub(crate) async fn read_snippet_bounded(
+    resp: reqwest::Response,
+    max_bytes: usize,
+    cancel: &CancellationToken,
+) -> Result<Vec<u8>, MediaLocalError> {
+    let mut buf = Vec::new();
+    let mut stream = resp.bytes_stream();
+    while let Some(chunk_res) = tokio::select! {
+        _ = cancel.cancelled() => return Err(MediaLocalError::Cancelled),
+        item = stream.next() => item,
+    } {
+        let chunk = chunk_res.map_err(|err| MediaLocalError::RemoteFetchFailed {
+            detail: format!("error reading response snippet: {}", err.without_url()),
+        })?;
+        let remaining = max_bytes.saturating_sub(buf.len());
+        if remaining == 0 {
+            break;
+        }
+        buf.extend_from_slice(&chunk[..chunk.len().min(remaining)]);
+        if buf.len() >= max_bytes {
+            break;
+        }
+    }
+    Ok(buf)
+}
+
+pub(crate) fn classify_non_success_video_response(
+    status: u16,
+    headers: &HeaderMap,
+    snippet: &[u8],
+) -> MediaLocalError {
+    if let Some((reason, detail)) = detect_video_access_block(status, headers, snippet) {
+        return MediaLocalError::AccessBlocked { reason, detail };
+    }
+    MediaLocalError::RemoteFetchFailed {
+        detail: format!("remote server returned HTTP {status}"),
+    }
+}
+
+pub(crate) fn classify_non_video_payload(
+    status: u16,
+    headers: &HeaderMap,
+    prefix: &[u8],
+    content_type: Option<&str>,
+) -> MediaLocalError {
+    if let Some((reason, detail)) = detect_video_access_block(status, headers, prefix) {
+        return MediaLocalError::AccessBlocked { reason, detail };
+    }
+    let lower = String::from_utf8_lossy(&prefix[..prefix.len().min(8192)]).to_ascii_lowercase();
+    if lower.contains("type=\"password\"")
+        || lower.contains("type='password'")
+        || lower.contains("sign in to watch")
+        || lower.contains("login required")
+    {
+        return MediaLocalError::AccessBlocked {
+            reason: VideoBlockedReason::AuthRequired,
+            detail: "HTML login page received instead of video media".to_string(),
+        };
+    }
+    if lower.contains("subscribe to watch")
+        || lower.contains("paywall")
+        || lower.contains("members-only")
+    {
+        return MediaLocalError::AccessBlocked {
+            reason: VideoBlockedReason::PaywallRequired,
+            detail: "HTML paywall page received instead of video media".to_string(),
+        };
+    }
+    MediaLocalError::UnsupportedFormat {
+        detail: format!(
+            "remote URL did not return valid video media (content-type: {})",
+            content_type.unwrap_or("unknown")
+        ),
+    }
 }
 
 #[cfg(test)]
@@ -273,6 +527,38 @@ fn infer_temp_suffix(url: &Url) -> String {
     match ext {
         Some(e) => format!(".{e}"),
         None => ".bin".to_string(),
+    }
+}
+
+fn infer_video_suffix(url: &Url, detected_magic_ext: &str) -> String {
+    let url_ext = url
+        .path_segments()
+        .and_then(|mut s| s.next_back())
+        .and_then(|seg| seg.rsplit_once('.').map(|(_, e)| e))
+        .map(|e| e.trim().to_ascii_lowercase());
+    match url_ext.as_deref() {
+        Some("mp4" | "mov" | "m4v") if matches!(detected_magic_ext, "mp4" | "mov") => {
+            format!(".{}", url_ext.unwrap())
+        }
+        Some("webm" | "mkv") if detected_magic_ext == "webm" => format!(".{}", url_ext.unwrap()),
+        Some("ts" | "m2ts") if detected_magic_ext == "ts" => format!(".{}", url_ext.unwrap()),
+        _ => format!(".{detected_magic_ext}"),
+    }
+}
+
+fn normalize_expected_sha256(
+    expected_sha256: Option<&str>,
+) -> Result<Option<String>, MediaLocalError> {
+    match expected_sha256.map(str::trim).filter(|s| !s.is_empty()) {
+        Some(raw_hex) => {
+            if raw_hex.len() != 64 || !raw_hex.bytes().all(|b| b.is_ascii_hexdigit()) {
+                return Err(MediaLocalError::RemoteFetchRejected {
+                    reason: "expected_sha256 must be a 64-character hex digest".to_string(),
+                });
+            }
+            Ok(Some(raw_hex.to_ascii_lowercase()))
+        }
+        None => Ok(None),
     }
 }
 
@@ -307,23 +593,15 @@ pub async fn fetch_remote_media_to_temp_with_config(
 
     let effective_max = max_bytes.clamp(1, HARD_REMOTE_MAX_BYTES);
     let mut current_url = validate_remote_url(raw_url, config)?;
-
-    let normalized_expected_sha = match expected_sha256.map(str::trim).filter(|s| !s.is_empty()) {
-        Some(raw_hex) => {
-            if raw_hex.len() != 64 || !raw_hex.bytes().all(|b| b.is_ascii_hexdigit()) {
-                return Err(MediaLocalError::RemoteFetchRejected {
-                    reason: "expected_sha256 must be a 64-character hex digest".to_string(),
-                });
-            }
-            Some(raw_hex.to_ascii_lowercase())
-        }
-        None => None,
-    };
+    let normalized_expected_sha = normalize_expected_sha256(expected_sha256)?;
 
     #[cfg(test)]
-    let resolver = Arc::new(RemoteMediaDnsResolver::new(config.allow_loopback_for_tests));
+    let resolver = Arc::new(RemoteMediaDnsResolver::new(
+        true,
+        config.allow_loopback_for_tests,
+    ));
     #[cfg(not(test))]
-    let resolver = Arc::new(RemoteMediaDnsResolver::new());
+    let resolver = Arc::new(RemoteMediaDnsResolver::new(true));
 
     let client = reqwest::Client::builder()
         .no_proxy()
@@ -454,9 +732,189 @@ pub async fn fetch_remote_media_to_temp_with_config(
     })
 }
 
+/// Downloads a bounded public HTTPS direct video into an RAII `TempMediaFile` (auto-deleted on Drop).
+///
+/// Enforces:
+/// - Default cap `64 MiB`, hard cap `200 MiB` (`HARD_REMOTE_MAX_BYTES`)
+/// - Optional SHA-256 verification when `expected_sha256` is provided
+/// - Strict SSRF + redirect re-check (<= 5 hops) + connection-layer DNS guard
+/// - Magic-byte validation rejecting HTML/login/CAPTCHA/non-video responses
+pub async fn fetch_public_video_url_to_temp(
+    url: &str,
+    max_bytes: Option<u64>,
+    expected_sha256: Option<&str>,
+    cancel: CancellationToken,
+) -> Result<TempMediaFile, MediaLocalError> {
+    fetch_public_video_url_to_temp_with_config(
+        url,
+        max_bytes,
+        expected_sha256,
+        cancel,
+        &PublicVideoFetchConfig::default(),
+    )
+    .await
+}
+
+pub async fn fetch_public_video_url_to_temp_with_config(
+    raw_url: &str,
+    max_bytes: Option<u64>,
+    expected_sha256: Option<&str>,
+    cancel: CancellationToken,
+    config: &PublicVideoFetchConfig,
+) -> Result<TempMediaFile, MediaLocalError> {
+    if cancel.is_cancelled() {
+        return Err(MediaLocalError::Cancelled);
+    }
+
+    let effective_max = max_bytes
+        .unwrap_or(DEFAULT_PUBLIC_VIDEO_MAX_BYTES)
+        .clamp(1, HARD_REMOTE_MAX_BYTES);
+    let normalized_expected_sha = normalize_expected_sha256(expected_sha256)?;
+    let client = build_public_video_client(config)?;
+
+    let (resolved_url, resp) =
+        send_public_video_get_with_redirects(&client, raw_url, None, &cancel, config).await?;
+
+    let status = resp.status().as_u16();
+    let headers = resp.headers().clone();
+    let content_type = headers
+        .get(CONTENT_TYPE)
+        .and_then(|v| v.to_str().ok())
+        .map(|s| s.split(';').next().unwrap_or(s).trim().to_ascii_lowercase())
+        .filter(|s| !s.is_empty());
+
+    if !resp.status().is_success() {
+        let snippet = read_snippet_bounded(resp, ERROR_SNIPPET_MAX_BYTES, &cancel).await?;
+        return Err(classify_non_success_video_response(
+            status, &headers, &snippet,
+        ));
+    }
+
+    // Reject obvious HLS playlists or HTML/text responses upfront (still classifying login/CAPTCHA!).
+    if let Some(ct) = content_type.as_deref() {
+        if matches!(
+            ct,
+            "application/vnd.apple.mpegurl" | "application/x-mpegurl" | "audio/mpegurl"
+        ) {
+            return Err(MediaLocalError::UnsupportedFormat {
+                detail: "URL returned an HLS playlist; use fetch_hls_window_to_temp or read_public_video_url".to_string(),
+            });
+        }
+        if matches!(
+            ct,
+            "text/html" | "application/xhtml+xml" | "text/plain" | "application/json"
+        ) {
+            let snippet = read_snippet_bounded(resp, ERROR_SNIPPET_MAX_BYTES, &cancel).await?;
+            return Err(classify_non_video_payload(
+                status,
+                &headers,
+                &snippet,
+                Some(ct),
+            ));
+        }
+    }
+
+    if let Some(content_len) = resp.content_length()
+        && content_len > effective_max
+    {
+        return Err(MediaLocalError::FileTooLarge {
+            size_bytes: content_len,
+            max_bytes: effective_max,
+        });
+    }
+
+    // Buffer leading bytes first to verify real video magic BEFORE writing to disk!
+    let mut stream = resp.bytes_stream();
+    let mut prefix = Vec::with_capacity(MAGIC_PROBE_BUFFER_LEN);
+    let mut eof = false;
+
+    while prefix.len() < MAGIC_PROBE_BUFFER_LEN {
+        match tokio::select! {
+            _ = cancel.cancelled() => return Err(MediaLocalError::Cancelled),
+            item = stream.next() => item,
+        } {
+            Some(chunk_res) => {
+                let chunk = chunk_res.map_err(|err| MediaLocalError::RemoteFetchFailed {
+                    detail: format!("error reading public video stream: {}", err.without_url()),
+                })?;
+                if prefix.len() as u64 + chunk.len() as u64 > effective_max {
+                    return Err(MediaLocalError::FileTooLarge {
+                        size_bytes: prefix.len() as u64 + chunk.len() as u64,
+                        max_bytes: effective_max,
+                    });
+                }
+                prefix.extend_from_slice(&chunk);
+            }
+            None => {
+                eof = true;
+                break;
+            }
+        }
+    }
+
+    let Some(magic_ext) = is_valid_video_magic(&prefix) else {
+        return Err(classify_non_video_payload(
+            status,
+            &headers,
+            &prefix,
+            content_type.as_deref(),
+        ));
+    };
+
+    let suffix = infer_video_suffix(&resolved_url, magic_ext);
+    let mut temp_file = tempfile::Builder::new()
+        .prefix("warpin-pubvid-")
+        .suffix(&suffix)
+        .tempfile()?;
+
+    let mut hasher = Sha256::new();
+    hasher.update(&prefix);
+    temp_file.write_all(&prefix)?;
+    let mut total_written: u64 = prefix.len() as u64;
+
+    if !eof {
+        while let Some(chunk_res) = tokio::select! {
+            _ = cancel.cancelled() => return Err(MediaLocalError::Cancelled),
+            item = stream.next() => item,
+        } {
+            let chunk = chunk_res.map_err(|err| MediaLocalError::RemoteFetchFailed {
+                detail: format!("error reading public video stream: {}", err.without_url()),
+            })?;
+            let next_total = total_written.saturating_add(chunk.len() as u64);
+            if next_total > effective_max {
+                return Err(MediaLocalError::FileTooLarge {
+                    size_bytes: next_total,
+                    max_bytes: effective_max,
+                });
+            }
+            hasher.update(&chunk);
+            temp_file.write_all(&chunk)?;
+            total_written = next_total;
+        }
+    }
+    temp_file.flush()?;
+
+    let actual_sha = hex::encode(hasher.finalize());
+    if let Some(expected) = normalized_expected_sha
+        && actual_sha != expected
+    {
+        return Err(MediaLocalError::HashMismatch {
+            expected,
+            actual: actual_sha,
+        });
+    }
+
+    Ok(TempMediaFile {
+        file: temp_file,
+        size_bytes: total_written,
+        sha256: actual_sha,
+        content_type,
+    })
+}
+
 /// Walks `reqwest::Error`'s `source()` chain so connection-layer DNS/SSRF rejections
 /// are preserved as `RemoteFetchRejected` without leaking raw presigned URLs.
-fn classify_reqwest_remote_error(err: reqwest::Error) -> MediaLocalError {
+pub(crate) fn classify_reqwest_remote_error(err: reqwest::Error) -> MediaLocalError {
     let mut current: Option<&(dyn StdError + 'static)> = err.source();
     while let Some(source) = current {
         if let Some(media_err) = source.downcast_ref::<MediaLocalError>() {
@@ -480,9 +938,9 @@ fn classify_reqwest_remote_error(err: reqwest::Error) -> MediaLocalError {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use axum::Router;
     use axum::http::StatusCode;
     use axum::routing::get;
-    use axum::Router;
     use tokio::net::TcpListener;
 
     #[tokio::test]
@@ -505,9 +963,10 @@ mod tests {
             "http://public.example.com/not-https.mp4",
             "https://user:secret@public.example.com/video.mp4",
         ] {
-            let err = fetch_remote_media_to_temp(bad_url, 1024 * 1024, None, CancellationToken::new())
-                .await
-                .expect_err(&format!("expected '{bad_url}' to be rejected"));
+            let err =
+                fetch_remote_media_to_temp(bad_url, 1024 * 1024, None, CancellationToken::new())
+                    .await
+                    .expect_err(&format!("expected '{bad_url}' to be rejected"));
             assert!(
                 matches!(err, MediaLocalError::RemoteFetchRejected { .. }),
                 "expected RemoteFetchRejected for '{bad_url}', got {err:?}"
@@ -516,7 +975,8 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn allows_desktop_fake_ip_for_public_dns_hostname_while_blocking_raw_ip_and_private_ips() {
+    async fn allows_desktop_fake_ip_for_public_dns_hostname_while_blocking_raw_ip_and_private_ips()
+    {
         let public_host = "anc-bucket.obs.cn-southwest-2.myhuaweicloud.com";
 
         // 1) Raw Fake-IP literal URLs and DNS lookups are STILL rejected before DNS!
@@ -530,7 +990,7 @@ mod tests {
             assert!(matches!(err, MediaLocalError::RemoteFetchRejected { .. }));
         }
 
-        let strict_resolver = RemoteMediaDnsResolver::new(false);
+        let strict_resolver = RemoteMediaDnsResolver::new(true, false);
         let fake_ip_name: Name = "198.18.0.176".parse().unwrap();
         let raw_dns_err = strict_resolver
             .resolve(fake_ip_name)
@@ -546,10 +1006,9 @@ mod tests {
         //    non-IP public DNS hostname is ALLOWED!
         for fake_ip in ["198.18.0.176", "198.19.255.254", "::ffff:198.18.0.176"] {
             let addr = SocketAddr::new(fake_ip.parse().unwrap(), 443);
-            let ok = validate_resolved_addrs_for_host(public_host, [addr], false)
-                .unwrap_or_else(|err| {
-                    panic!("expected Fake-IP {fake_ip} for {public_host} to be allowed: {err}")
-                });
+            let ok = validate_resolved_addrs_for_host(public_host, [addr], false).unwrap_or_else(
+                |err| panic!("expected Fake-IP {fake_ip} for {public_host} to be allowed: {err}"),
+            );
             assert_eq!(ok, vec![addr]);
             assert!(!is_blocked_resolved_ip_for_desktop_hostname(addr.ip()));
         }
@@ -584,12 +1043,11 @@ mod tests {
                 is_blocked_resolved_ip_for_desktop_hostname(ip),
                 "expected resolved IP {blocked_ip} to remain strictly blocked"
             );
-            let err = validate_resolved_addrs_for_host(
-                public_host,
-                [SocketAddr::new(ip, 443)],
-                false,
-            )
-            .expect_err(&format!("expected {blocked_ip} to be rejected for {public_host}"));
+            let err =
+                validate_resolved_addrs_for_host(public_host, [SocketAddr::new(ip, 443)], false)
+                    .expect_err(&format!(
+                        "expected {blocked_ip} to be rejected for {public_host}"
+                    ));
             assert!(matches!(err, MediaLocalError::RemoteFetchRejected { .. }));
         }
 
@@ -603,7 +1061,10 @@ mod tests {
             false,
         )
         .expect_err("mixed resolution with loopback IP must fail closed");
-        assert!(matches!(mixed_err, MediaLocalError::RemoteFetchRejected { .. }));
+        assert!(matches!(
+            mixed_err,
+            MediaLocalError::RemoteFetchRejected { .. }
+        ));
 
         // 5) Raw 198.18.0.176 passed to validate_resolved_addrs_for_host is still rejected!
         let raw_host_err = validate_resolved_addrs_for_host(
@@ -612,7 +1073,24 @@ mod tests {
             false,
         )
         .expect_err("raw Fake-IP host must never be permitted");
-        assert!(matches!(raw_host_err, MediaLocalError::RemoteFetchRejected { .. }));
+        assert!(matches!(
+            raw_host_err,
+            MediaLocalError::RemoteFetchRejected { .. }
+        ));
+
+        // 6) PublicVideoFetchConfig defaults to allow_desktop_tun_fake_ip = false!
+        assert!(!PublicVideoFetchConfig::default().allow_desktop_tun_fake_ip);
+        let cloud_err = validate_resolved_addrs_for_host_policy(
+            public_host,
+            [SocketAddr::new("198.18.0.176".parse().unwrap(), 443)],
+            false,
+            false,
+        )
+        .expect_err("cloud policy (allow_desktop_tun_fake_ip=false) must block 198.18.0.176");
+        assert!(matches!(
+            cloud_err,
+            MediaLocalError::RemoteFetchRejected { .. }
+        ));
     }
 
     #[tokio::test]
@@ -667,7 +1145,10 @@ mod tests {
         assert_eq!(fetched.content_type(), Some("video/mp4"));
         assert_eq!(std::fs::read(&temp_path).unwrap(), payload);
         drop(fetched);
-        assert!(!temp_path.exists(), "TempMediaFile must delete itself on Drop");
+        assert!(
+            !temp_path.exists(),
+            "TempMediaFile must delete itself on Drop"
+        );
 
         // 2) SHA-256 mismatch rejected
         let mismatch = fetch_remote_media_to_temp_with_config(
@@ -695,7 +1176,7 @@ mod tests {
 
         // 4) Connection-layer DNS resolver rejects loopback host AND classify_reqwest_remote_error
         //    preserves RemoteFetchRejected through reqwest's Error::source() chain!
-        let strict_resolver = RemoteMediaDnsResolver::new(false);
+        let strict_resolver = RemoteMediaDnsResolver::new(true, false);
         let name: Name = "localhost".parse().unwrap();
         let dns_err = strict_resolver
             .resolve(name)
@@ -705,11 +1186,14 @@ mod tests {
         let downcast = dns_err
             .downcast_ref::<MediaLocalError>()
             .expect("DNS error must be downcastable MediaLocalError");
-        assert!(matches!(downcast, MediaLocalError::RemoteFetchRejected { .. }));
+        assert!(matches!(
+            downcast,
+            MediaLocalError::RemoteFetchRejected { .. }
+        ));
 
         let dns_client = reqwest::Client::builder()
             .no_proxy()
-            .dns_resolver(Arc::new(RemoteMediaDnsResolver::new(false)))
+            .dns_resolver(Arc::new(RemoteMediaDnsResolver::new(true, false)))
             .build()
             .unwrap();
         let req_err = dns_client
@@ -722,5 +1206,155 @@ mod tests {
             matches!(classified, MediaLocalError::RemoteFetchRejected { .. }),
             "expected RemoteFetchRejected through reqwest source chain, got {classified:?}"
         );
+    }
+
+    #[tokio::test]
+    async fn public_video_fetch_validates_magic_bytes_rejects_html_and_enforces_redirects_and_cap()
+    {
+        let mut valid_mp4 = Vec::new();
+        valid_mp4.extend_from_slice(&20u32.to_be_bytes());
+        valid_mp4.extend_from_slice(b"ftypisom\x00\x00\x02\x00isom");
+        valid_mp4.extend_from_slice(&[0u8; 64]);
+        let valid_sha = hex::encode(Sha256::digest(&valid_mp4));
+        let mp4_route = valid_mp4.clone();
+
+        let app = Router::new()
+            .route(
+                "/stream/ok",
+                get(move || {
+                    let b = mp4_route.clone();
+                    async move { (StatusCode::OK, [(CONTENT_TYPE, "video/mp4")], b) }
+                }),
+            )
+            .route(
+                "/disguised.mp4",
+                get(|| async {
+                    (
+                        StatusCode::OK,
+                        [(CONTENT_TYPE, "video/mp4")],
+                        "<!doctype html><html><body><form><input type=\"password\"></form>Sign in to watch</body></html>",
+                    )
+                }),
+            )
+            .route(
+                "/garbage.mp4",
+                get(|| async {
+                    (
+                        StatusCode::OK,
+                        [(CONTENT_TYPE, "application/octet-stream")],
+                        b"NOT-A-VIDEO-CONTAINER-BYTES-AT-ALL".to_vec(),
+                    )
+                }),
+            )
+            .route(
+                "/redirect-to-meta.mp4",
+                get(|| async {
+                    (
+                        StatusCode::FOUND,
+                        [(LOCATION, "https://169.254.169.254/latest/meta-data")],
+                    )
+                }),
+            )
+            .route("/auth.mp4", get(|| async { StatusCode::UNAUTHORIZED }));
+
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        tokio::spawn(async move {
+            axum::serve(listener, app).await.unwrap();
+        });
+
+        let cfg = PublicVideoFetchConfig {
+            allow_loopback_for_tests: true,
+            ..Default::default()
+        };
+
+        // 1) Valid MP4 even on extensionless path gets `.mp4` suffix & verifies SHA-256 + RAII Drop!
+        let ok = fetch_public_video_url_to_temp_with_config(
+            &format!("http://{addr}/stream/ok"),
+            Some(4096),
+            Some(&valid_sha),
+            CancellationToken::new(),
+            &cfg,
+        )
+        .await
+        .unwrap();
+        let path = ok.path().to_path_buf();
+        assert!(path.to_string_lossy().ends_with(".mp4"));
+        assert_eq!(ok.size_bytes(), valid_mp4.len() as u64);
+        assert!(path.exists());
+        drop(ok);
+        assert!(!path.exists());
+
+        // 2) HTML login disguised with Content-Type: video/mp4 is rejected as AuthRequired
+        let disguised = fetch_public_video_url_to_temp_with_config(
+            &format!("http://{addr}/disguised.mp4"),
+            Some(4096),
+            None,
+            CancellationToken::new(),
+            &cfg,
+        )
+        .await
+        .unwrap_err();
+        assert!(matches!(
+            disguised,
+            MediaLocalError::AccessBlocked {
+                reason: VideoBlockedReason::AuthRequired,
+                ..
+            }
+        ));
+
+        // 3) Arbitrary non-video binary rejected as UnsupportedFormat
+        let garbage = fetch_public_video_url_to_temp_with_config(
+            &format!("http://{addr}/garbage.mp4"),
+            Some(4096),
+            None,
+            CancellationToken::new(),
+            &cfg,
+        )
+        .await
+        .unwrap_err();
+        assert!(matches!(garbage, MediaLocalError::UnsupportedFormat { .. }));
+
+        // 4) Redirect to metadata IP rejected by SSRF
+        let ssrf = fetch_public_video_url_to_temp_with_config(
+            &format!("http://{addr}/redirect-to-meta.mp4"),
+            Some(4096),
+            None,
+            CancellationToken::new(),
+            &cfg,
+        )
+        .await
+        .unwrap_err();
+        assert!(matches!(ssrf, MediaLocalError::RemoteFetchRejected { .. }));
+
+        // 5) HTTP 401 -> AccessBlocked(AuthRequired)
+        let auth = fetch_public_video_url_to_temp_with_config(
+            &format!("http://{addr}/auth.mp4"),
+            Some(4096),
+            None,
+            CancellationToken::new(),
+            &cfg,
+        )
+        .await
+        .unwrap_err();
+        assert!(matches!(
+            auth,
+            MediaLocalError::AccessBlocked {
+                reason: VideoBlockedReason::AuthRequired,
+                ..
+            }
+        ));
+
+        // 6) Byte cap enforced cleanly
+        let too_big = fetch_public_video_url_to_temp_with_config(
+            &format!("http://{addr}/stream/ok"),
+            Some(16),
+            None,
+            CancellationToken::new(),
+            &cfg,
+        )
+        .await
+        .unwrap_err();
+        assert!(matches!(too_big, MediaLocalError::FileTooLarge { .. }));
     }
 }

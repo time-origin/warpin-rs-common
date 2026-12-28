@@ -206,7 +206,7 @@ impl WebFetcher {
     }
 }
 
-fn map_reqwest_error(err: reqwest::Error) -> WebFetchError {
+pub(crate) fn map_reqwest_error(err: reqwest::Error) -> WebFetchError {
     let mut source: Option<&(dyn std::error::Error + 'static)> = Some(&err);
     while let Some(cur) = source {
         if let Some(ssrf) = cur.downcast_ref::<WebFetchError>() {

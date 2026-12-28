@@ -2,6 +2,7 @@
 //! cross-platform `ffmpeg`/`ffprobe`, `warpin-content-extract`, and pluggable `TranscriptProvider`.
 
 use base64::Engine as _;
+use serde::{Deserialize, Serialize};
 use serde_json::json;
 use sha2::{Digest, Sha256};
 use std::fs::{self, File};
@@ -9,20 +10,26 @@ use std::io::Read;
 use std::path::Path;
 use std::sync::Arc;
 use tokio_util::sync::CancellationToken;
+use url::Url;
 use warpin_content_extract::{
     ExtractInput, ExtractResult, ExtractStatus, ExtractorRegistry, SniffResult, sniff_media_type,
 };
 use warpin_harness_core::{
     AttachmentKind, AudioWindowOptions, DEFAULT_AUDIO_WINDOW_MS, DEFAULT_DOCUMENT_WINDOW_PAGES,
     DEFAULT_VIDEO_MAX_FRAMES, DocumentLayer, DocumentWindowOptions, HARD_AUDIO_MAX_WINDOW_MS,
-    HARD_DOCUMENT_MAX_PAGES, HARD_VIDEO_MAX_FRAMES, MAX_VIDEO_FPS, MultimodalPart,
-    ProbeMetadata, ReadWindowOptions, VideoLayer, VideoWindowOptions,
+    HARD_DOCUMENT_MAX_PAGES, HARD_VIDEO_MAX_FRAMES, MAX_VIDEO_FPS, MediaResolution, MultimodalPart,
+    ProbeMetadata, ReadWindowOptions, ToolContext, VideoLayer, VideoWindowOptions,
+};
+use warpin_web_fetch::{
+    PublicVideoInspectConfig, PublicVideoUrlKind, VideoBlockedReason, inspect_public_video_url,
 };
 
 use crate::error::MediaLocalError;
 use crate::ffmpeg_backend::{FfmpegBackend, FfmpegConfig};
+use crate::hls::{HARD_HLS_WINDOW_MS, HlsWindowConfig, fetch_hls_window_to_temp_with_config};
 #[cfg(target_os = "macos")]
 use crate::macos_backend;
+use crate::remote::{PublicVideoFetchConfig, fetch_public_video_url_to_temp_with_config};
 use crate::transcript::{TranscriptProvider, UnconfiguredTranscriptProvider};
 use crate::types::{
     AudioProbe, AudioSlice, ExtractedFrame, MediaBackendKind, PdfVisionProbe, RenderedPdfPage,
@@ -47,6 +54,59 @@ impl Default for LocalMediaConfig {
             max_inline_audio_bytes: DEFAULT_MAX_INLINE_AUDIO_BYTES,
         }
     }
+}
+
+/// Request parameters for reading a bounded progressive window from a public video URL
+/// (direct `.mp4`/`.mov`/`.m4v`/`.webm`/`.mkv` or HLS `.m3u8`).
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct PublicVideoReadRequest {
+    pub url: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub start_ms: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub end_ms: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub fps: Option<f64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub max_frames: Option<usize>,
+    #[serde(default)]
+    pub resolution: MediaResolution,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub max_bytes: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub expected_sha256: Option<String>,
+    #[serde(default)]
+    pub include_audio: bool,
+    /// Strictly `false` by default (required on cloud servers).
+    #[serde(default)]
+    pub allow_desktop_tun_fake_ip: bool,
+}
+
+impl PublicVideoReadRequest {
+    pub fn new(url: impl Into<String>) -> Self {
+        Self {
+            url: url.into(),
+            start_ms: None,
+            end_ms: None,
+            fps: None,
+            max_frames: None,
+            resolution: MediaResolution::default(),
+            max_bytes: None,
+            expected_sha256: None,
+            include_audio: false,
+            allow_desktop_tun_fake_ip: false,
+        }
+    }
+}
+
+/// Unified free-function entrypoint combining bounded public video (direct or HLS `.m3u8`)
+/// fetch + `LocalMediaEngine` progressive frame extraction + RAII temp cleanup.
+pub async fn read_public_video_url(
+    engine: &LocalMediaEngine,
+    req: &PublicVideoReadRequest,
+    cancel: CancellationToken,
+) -> Result<ExtractResult, MediaLocalError> {
+    engine.read_public_video_url(req, cancel).await
 }
 
 /// High-level local media probe and windowed read engine.
@@ -229,6 +289,451 @@ impl LocalMediaEngine {
                 Ok(res)
             }
         }
+    }
+
+    /// Unified high-level entrypoint combining public direct video (`.mp4`/`.mov`/`.webm`)
+    /// OR HLS `.m3u8` bounded fetch + progressive frame extraction + automatic RAII cleanup.
+    pub async fn read_public_video_url(
+        &self,
+        req: &PublicVideoReadRequest,
+        cancel: CancellationToken,
+    ) -> Result<ExtractResult, MediaLocalError> {
+        let fetch_cfg = PublicVideoFetchConfig {
+            allow_desktop_tun_fake_ip: req.allow_desktop_tun_fake_ip,
+            ..Default::default()
+        };
+        let mut hls_cfg = HlsWindowConfig {
+            fetch: fetch_cfg.clone(),
+            truncate_to_segment_cap: true,
+            ..Default::default()
+        };
+        if let Some(cap) = req.max_bytes {
+            hls_cfg.max_bytes = cap;
+        }
+        self.read_public_video_url_with_config(req, &fetch_cfg, &hls_cfg, cancel)
+            .await
+    }
+
+    pub async fn read_public_video_url_with_config(
+        &self,
+        req: &PublicVideoReadRequest,
+        fetch_config: &PublicVideoFetchConfig,
+        hls_config: &HlsWindowConfig,
+        cancel: CancellationToken,
+    ) -> Result<ExtractResult, MediaLocalError> {
+        if cancel.is_cancelled() {
+            return Err(MediaLocalError::Cancelled);
+        }
+
+        let raw_fps = req.fps.unwrap_or(1.0);
+        if !raw_fps.is_finite() || raw_fps <= 0.0 || raw_fps > MAX_VIDEO_FPS {
+            return Err(MediaLocalError::InvalidWindow(format!(
+                "video fps must be in (0, {MAX_VIDEO_FPS}]"
+            )));
+        }
+        if req.end_ms == Some(0) {
+            return Err(MediaLocalError::InvalidWindow(
+                "video end_ms must be > 0".to_string(),
+            ));
+        }
+        if let (Some(start), Some(end)) = (req.start_ms, req.end_ms)
+            && end <= start
+        {
+            return Err(MediaLocalError::InvalidWindow(
+                "video end_ms must be > start_ms".to_string(),
+            ));
+        }
+
+        let effective_max_frames = req
+            .max_frames
+            .unwrap_or(DEFAULT_VIDEO_MAX_FRAMES)
+            .clamp(1, HARD_VIDEO_MAX_FRAMES);
+
+        let trimmed_url = req.url.trim();
+        let parsed_url =
+            Url::parse(trimmed_url).map_err(|err| MediaLocalError::RemoteFetchRejected {
+                reason: format!("malformed remote URL: {err}"),
+            })?;
+
+        let mut layers = vec![VideoLayer::Frames, VideoLayer::Transcript];
+        if req.include_audio {
+            layers.push(VideoLayer::Audio);
+        }
+
+        match classify_public_video_ext(&parsed_url) {
+            Some(PublicVideoTarget::Hls) => {
+                self.read_public_hls_video_url(
+                    trimmed_url,
+                    req,
+                    raw_fps,
+                    effective_max_frames,
+                    layers,
+                    hls_config,
+                    cancel,
+                )
+                .await
+            }
+            Some(PublicVideoTarget::Direct) => {
+                self.read_public_direct_video_url(
+                    trimmed_url,
+                    req,
+                    raw_fps,
+                    effective_max_frames,
+                    layers,
+                    fetch_config,
+                    cancel,
+                )
+                .await
+            }
+            None => {
+                // Extensionless or web page URL: inspect metadata/headers first via warpin-web-fetch
+                let inspect_cfg = PublicVideoInspectConfig {
+                    allow_desktop_tun_fake_ip: fetch_config.allow_desktop_tun_fake_ip,
+                    ..Default::default()
+                };
+                let ctx = ToolContext::default().with_cancel(cancel.clone());
+                let inspection = inspect_public_video_url(&ctx, trimmed_url, &inspect_cfg)
+                    .await
+                    .map_err(|err| match err {
+                        warpin_web_fetch::WebFetchError::Cancelled => MediaLocalError::Cancelled,
+                        warpin_web_fetch::WebFetchError::SsrfBlocked { target, reason } => {
+                            MediaLocalError::RemoteFetchRejected {
+                                reason: format!("{target}: {reason}"),
+                            }
+                        }
+                        other => MediaLocalError::RemoteFetchFailed {
+                            detail: other.to_string(),
+                        },
+                    })?;
+
+                if let Some(reason) = inspection.blocked_reason {
+                    let detail = inspection
+                        .blocked_detail
+                        .unwrap_or_else(|| format!("video URL blocked ({reason:?})"));
+                    return Err(match reason {
+                        VideoBlockedReason::DrmProtected => {
+                            MediaLocalError::DrmProtected { detail }
+                        }
+                        VideoBlockedReason::SsrfBlocked => {
+                            MediaLocalError::RemoteFetchRejected { reason: detail }
+                        }
+                        VideoBlockedReason::ExceedsBudget => {
+                            MediaLocalError::BudgetExceeded { detail }
+                        }
+                        VideoBlockedReason::UnsupportedMedia => {
+                            MediaLocalError::UnsupportedFormat { detail }
+                        }
+                        VideoBlockedReason::AuthRequired
+                        | VideoBlockedReason::PaywallRequired
+                        | VideoBlockedReason::BotChallenge => {
+                            MediaLocalError::AccessBlocked { reason, detail }
+                        }
+                    });
+                }
+
+                match inspection.kind {
+                    PublicVideoUrlKind::HlsPlaylist => {
+                        let target = inspection
+                            .hls_playlist_url
+                            .as_deref()
+                            .unwrap_or(&inspection.resolved_url);
+                        self.read_public_hls_video_url(
+                            target,
+                            req,
+                            raw_fps,
+                            effective_max_frames,
+                            layers,
+                            hls_config,
+                            cancel,
+                        )
+                        .await
+                    }
+                    PublicVideoUrlKind::DirectVideo => {
+                        let target = inspection
+                            .direct_media_url
+                            .as_deref()
+                            .unwrap_or(&inspection.resolved_url);
+                        self.read_public_direct_video_url(
+                            target,
+                            req,
+                            raw_fps,
+                            effective_max_frames,
+                            layers,
+                            fetch_config,
+                            cancel,
+                        )
+                        .await
+                    }
+                    PublicVideoUrlKind::VideoWebPage => {
+                        if let Some(hls_url) = inspection.hls_playlist_url.as_deref() {
+                            self.read_public_hls_video_url(
+                                hls_url,
+                                req,
+                                raw_fps,
+                                effective_max_frames,
+                                layers,
+                                hls_config,
+                                cancel,
+                            )
+                            .await
+                        } else if let Some(direct_url) = inspection.direct_media_url.as_deref() {
+                            self.read_public_direct_video_url(
+                                direct_url,
+                                req,
+                                raw_fps,
+                                effective_max_frames,
+                                layers,
+                                fetch_config,
+                                cancel,
+                            )
+                            .await
+                        } else {
+                            Err(MediaLocalError::UnsupportedFormat {
+                                detail: "no playable direct video or HLS stream found on video web page".to_string(),
+                            })
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    async fn read_public_direct_video_url(
+        &self,
+        target_url: &str,
+        req: &PublicVideoReadRequest,
+        raw_fps: f64,
+        max_frames: usize,
+        layers: Vec<VideoLayer>,
+        fetch_config: &PublicVideoFetchConfig,
+        cancel: CancellationToken,
+    ) -> Result<ExtractResult, MediaLocalError> {
+        let temp_media = fetch_public_video_url_to_temp_with_config(
+            target_url,
+            req.max_bytes,
+            req.expected_sha256.as_deref(),
+            cancel.clone(),
+            fetch_config,
+        )
+        .await?;
+
+        let (canonical, meta, sniff) = inspect_local_file(temp_media.path())?;
+        let file_name = Url::parse(target_url)
+            .ok()
+            .and_then(|u| {
+                u.path_segments()
+                    .and_then(|mut s| s.next_back())
+                    .map(str::to_owned)
+            })
+            .filter(|s| !s.is_empty())
+            .or_else(|| {
+                canonical
+                    .file_name()
+                    .map(|s| s.to_string_lossy().into_owned())
+            });
+
+        let opts = VideoWindowOptions {
+            start_time_ms: req.start_ms,
+            end_time_ms: req.end_ms,
+            fps: Some(raw_fps),
+            layers,
+            media_resolution: req.resolution,
+        };
+
+        let mut res = self
+            .read_video_window_with_cap(
+                &canonical,
+                meta.len(),
+                file_name,
+                &sniff,
+                opts,
+                Some(max_frames),
+                cancel,
+            )
+            .await?;
+
+        res.probe.sha256 = Some(temp_media.sha256().to_string());
+        if let Some(obj) = res.structured.as_object_mut() {
+            obj.insert("source_url".to_string(), json!(req.url));
+            obj.insert("resolved_media_url".to_string(), json!(target_url));
+            obj.insert("source_kind".to_string(), json!("direct_video"));
+            obj.insert("max_frames".to_string(), json!(max_frames));
+        }
+
+        // Explicitly drop RAII temp file before returning so disk cleanup is immediate & deterministic.
+        drop(temp_media);
+        Ok(res)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    async fn read_public_hls_video_url(
+        &self,
+        target_url: &str,
+        req: &PublicVideoReadRequest,
+        raw_fps: f64,
+        max_frames: usize,
+        layers: Vec<VideoLayer>,
+        hls_config: &HlsWindowConfig,
+        cancel: CancellationToken,
+    ) -> Result<ExtractResult, MediaLocalError> {
+        let default_span_ms = ((max_frames as f64 / raw_fps) * 1000.0)
+            .round()
+            .max(1000.0) as u64;
+        let max_hls_window = hls_config.max_window_ms.clamp(1, HARD_HLS_WINDOW_MS);
+
+        let (req_start_ms, req_end_ms, mut window_clamped) = match (req.start_ms, req.end_ms) {
+            (None, None) => (0, default_span_ms.min(max_hls_window), false),
+            (Some(s), None) => (
+                s,
+                s.saturating_add(default_span_ms.min(max_hls_window)),
+                false,
+            ),
+            (None, Some(e)) => (
+                e.saturating_sub(default_span_ms.min(max_hls_window)),
+                e,
+                false,
+            ),
+            (Some(s), Some(e)) => {
+                if e.saturating_sub(s) > max_hls_window {
+                    (s, s.saturating_add(max_hls_window), true)
+                } else {
+                    (s, e, false)
+                }
+            }
+        };
+
+        let mut effective_hls_cfg = hls_config.clone();
+        effective_hls_cfg.truncate_to_segment_cap = true;
+
+        let hls = fetch_hls_window_to_temp_with_config(
+            target_url,
+            req_start_ms,
+            req_end_ms,
+            cancel.clone(),
+            &effective_hls_cfg,
+        )
+        .await?;
+
+        if hls.truncated_by_budget {
+            window_clamped = true;
+        }
+
+        let effective_global_end_ms = req_end_ms.min(hls.fetched_end_ms).min(hls.total_duration_ms);
+        let (canonical, meta, sniff) = inspect_local_file(hls.path())?;
+        let local_probe = self.probe_video(&canonical, cancel.clone()).await?;
+        let fetched_span_ms = hls.fetched_end_ms.saturating_sub(hls.fetched_start_ms);
+
+        // Determine whether the concatenated temp file preserves absolute stream PTS/tfdt
+        // (e.g. fMP4 starting at fetched_start_ms) or resets timestamps to 0ms.
+        let uses_absolute_pts = hls.fetched_start_ms > 0
+            && local_probe.duration_ms > fetched_span_ms.saturating_add(500)
+            && req_start_ms < local_probe.duration_ms;
+
+        let (local_start_ms, local_end_ms, ts_offset_ms) = if uses_absolute_pts {
+            let ls = req_start_ms.min(local_probe.duration_ms.saturating_sub(1));
+            let le = effective_global_end_ms
+                .min(local_probe.duration_ms)
+                .max(ls.saturating_add(1));
+            (ls, le, 0u64)
+        } else {
+            let ls = req_start_ms.saturating_sub(hls.fetched_start_ms);
+            let le_raw = effective_global_end_ms.saturating_sub(hls.fetched_start_ms);
+            let le = if local_probe.duration_ms > 0 {
+                le_raw.min(local_probe.duration_ms).max(ls.saturating_add(1))
+            } else {
+                le_raw.max(ls.saturating_add(1))
+            };
+            (ls, le, hls.fetched_start_ms)
+        };
+
+        let opts = VideoWindowOptions {
+            start_time_ms: Some(local_start_ms),
+            end_time_ms: Some(local_end_ms),
+            fps: Some(raw_fps),
+            layers,
+            media_resolution: req.resolution,
+        };
+
+        let mut res = self
+            .read_video_window_with_cap(
+                &canonical,
+                meta.len(),
+                Some(
+                    Url::parse(&hls.resolved_playlist_url)
+                        .ok()
+                        .and_then(|u| {
+                            u.path_segments()
+                                .and_then(|mut s| s.next_back())
+                                .map(str::to_owned)
+                        })
+                        .unwrap_or_else(|| "playlist.m3u8".to_string()),
+                ),
+                &sniff,
+                opts,
+                Some(max_frames),
+                cancel,
+            )
+            .await?;
+
+        let actual_global_end_ms = res
+            .structured
+            .get("end_time_ms")
+            .and_then(|v| v.as_u64())
+            .map(|e| e.saturating_add(ts_offset_ms))
+            .unwrap_or(effective_global_end_ms)
+            .min(hls.total_duration_ms);
+        let actual_global_start_ms = res
+            .structured
+            .get("start_time_ms")
+            .and_then(|v| v.as_u64())
+            .map(|s| s.saturating_add(ts_offset_ms))
+            .unwrap_or(req_start_ms);
+
+        let truncated = window_clamped
+            || res.truncated
+            || (hls.total_duration_ms > 0 && actual_global_end_ms < hls.total_duration_ms);
+        let next_cursor = truncated.then(|| format!("time_ms:{actual_global_end_ms}"));
+
+        res.status = if truncated {
+            ExtractStatus::Truncated
+        } else {
+            ExtractStatus::Ok
+        };
+        res.truncated = truncated;
+        res.next_cursor = next_cursor;
+        res.probe.duration_ms = Some(hls.total_duration_ms);
+        res.probe.sha256 = Some(hls.media_file.sha256().to_string());
+
+        if let Some(obj) = res.structured.as_object_mut() {
+            // Adjust frame timestamps to global stream timeline when local file started at 0ms.
+            if ts_offset_ms > 0
+                && let Some(frames) = obj.get_mut("frames").and_then(|v| v.as_array_mut())
+            {
+                for f in frames {
+                    if let Some(ts) = f.get("timestamp_ms").and_then(|v| v.as_u64()) {
+                        f["timestamp_ms"] = json!(ts.saturating_add(ts_offset_ms));
+                    }
+                }
+            }
+            obj.insert("source_url".to_string(), json!(req.url));
+            obj.insert("source_kind".to_string(), json!("hls_playlist"));
+            obj.insert("hls_playlist_url".to_string(), json!(hls.resolved_playlist_url));
+            obj.insert("hls_container".to_string(), json!(hls.container));
+            obj.insert("hls_segments_total".to_string(), json!(hls.total_segments));
+            obj.insert("hls_segments_fetched".to_string(), json!(hls.fetched_segments));
+            obj.insert("hls_fetched_start_ms".to_string(), json!(hls.fetched_start_ms));
+            obj.insert("hls_fetched_end_ms".to_string(), json!(hls.fetched_end_ms));
+            obj.insert("hls_init_segment_bytes".to_string(), json!(hls.init_segment_bytes));
+            obj.insert("start_time_ms".to_string(), json!(actual_global_start_ms));
+            obj.insert("end_time_ms".to_string(), json!(actual_global_end_ms));
+            obj.insert("duration_ms".to_string(), json!(hls.total_duration_ms));
+            obj.insert("max_frames".to_string(), json!(max_frames));
+        }
+
+        // Explicitly drop RAII HLS temp file before returning.
+        drop(hls);
+        Ok(res)
     }
 
     pub async fn probe_video(
@@ -508,6 +1013,21 @@ impl LocalMediaEngine {
         opts: VideoWindowOptions,
         cancel: CancellationToken,
     ) -> Result<ExtractResult, MediaLocalError> {
+        self.read_video_window_with_cap(canonical, size_bytes, file_name, sniff, opts, None, cancel)
+            .await
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    async fn read_video_window_with_cap(
+        &self,
+        canonical: &Path,
+        size_bytes: u64,
+        file_name: Option<String>,
+        sniff: &SniffResult,
+        opts: VideoWindowOptions,
+        max_frames_override: Option<usize>,
+        cancel: CancellationToken,
+    ) -> Result<ExtractResult, MediaLocalError> {
         let raw_fps = opts.fps.unwrap_or(1.0);
         if !raw_fps.is_finite() || raw_fps <= 0.0 || raw_fps > MAX_VIDEO_FPS {
             return Err(MediaLocalError::InvalidWindow(format!(
@@ -530,18 +1050,25 @@ impl LocalMediaEngine {
         let vp = self.probe_video(canonical, cancel.clone()).await?;
         let duration_ms = vp.duration_ms;
 
-        let default_span_ms = ((DEFAULT_VIDEO_MAX_FRAMES as f64 / raw_fps) * 1000.0)
+        let default_cap = max_frames_override
+            .unwrap_or(DEFAULT_VIDEO_MAX_FRAMES)
+            .clamp(1, HARD_VIDEO_MAX_FRAMES);
+        let hard_cap = max_frames_override
+            .unwrap_or(HARD_VIDEO_MAX_FRAMES)
+            .clamp(1, HARD_VIDEO_MAX_FRAMES);
+
+        let default_span_ms = ((default_cap as f64 / raw_fps) * 1000.0)
             .round()
             .max(1000.0) as u64;
-        let hard_span_ms = ((HARD_VIDEO_MAX_FRAMES as f64 / raw_fps) * 1000.0)
+        let hard_span_ms = ((hard_cap as f64 / raw_fps) * 1000.0)
             .floor()
             .max(1000.0) as u64;
 
         let explicit_both_bounds = opts.start_time_ms.is_some() && opts.end_time_ms.is_some();
         let max_frames_for_window = if explicit_both_bounds {
-            HARD_VIDEO_MAX_FRAMES
+            hard_cap
         } else {
-            DEFAULT_VIDEO_MAX_FRAMES
+            default_cap
         };
 
         let (start_ms, mut end_ms, mut clamped_budget) = match (opts.start_time_ms, opts.end_time_ms)
@@ -1084,7 +1611,27 @@ impl LocalMediaEngine {
     }
 }
 
-fn inspect_local_file(path: &Path) -> Result<(std::path::PathBuf, fs::Metadata, SniffResult), MediaLocalError> {
+enum PublicVideoTarget {
+    Direct,
+    Hls,
+}
+
+fn classify_public_video_ext(url: &Url) -> Option<PublicVideoTarget> {
+    let ext = url
+        .path_segments()?
+        .next_back()?
+        .rsplit_once('.')
+        .map(|(_, e)| e.trim().to_ascii_lowercase())?;
+    match ext.as_str() {
+        "m3u8" | "m3u" => Some(PublicVideoTarget::Hls),
+        "mp4" | "mov" | "m4v" | "webm" | "mkv" => Some(PublicVideoTarget::Direct),
+        _ => None,
+    }
+}
+
+fn inspect_local_file(
+    path: &Path,
+) -> Result<(std::path::PathBuf, fs::Metadata, SniffResult), MediaLocalError> {
     if !path.exists() {
         return Err(MediaLocalError::FileNotFound(path.to_path_buf()));
     }
@@ -1107,9 +1654,23 @@ fn inspect_local_file(path: &Path) -> Result<(std::path::PathBuf, fs::Metadata, 
         .and_then(|e| e.to_str())
         .map(|s| s.to_ascii_lowercase());
 
+    // Recognize MPEG-TS (.ts / .m2ts) by 0x47 sync bytes before text-extension fallback
+    // (since `.ts` is otherwise classified as TypeScript text).
+    let is_mpeg_ts = matches!(ext.as_deref(), Some("ts" | "m2ts"))
+        && ((head.len() >= 376 && head[0] == 0x47 && head[188] == 0x47)
+            || (head.len() >= 188 && head[0] == 0x47 && head[..188].contains(&0)));
+
     // Recognize MPEG-1 Layer III CRC-protected frame sync (`0xFF 0xFA`) for `.mp3` files
     // alongside standard `ID3` / `0xFF 0xFB|0xF3|0xF2` sniffing.
-    let mut sniff = if ext.as_deref() == Some("mp3")
+    let mut sniff = if is_mpeg_ts {
+        SniffResult {
+            media_type: "video/mp2t".to_string(),
+            attachment_kind: AttachmentKind::Video,
+            detected_by_magic: true,
+            extension: ext.clone(),
+            encoding: None,
+        }
+    } else if ext.as_deref() == Some("mp3")
         && head.len() >= 2
         && head[0] == 0xFF
         && head[1] == 0xFA
@@ -1202,6 +1763,21 @@ mod tests {
         let err = inspect_local_file(&spoofed_mp3)
             .expect_err("spoofed ELF payload with .mp3 extension must still be rejected");
         assert!(matches!(err, MediaLocalError::Extract(_)));
+
+        // MPEG-TS binary (.ts with 0x47 sync bytes) -> Video, while TypeScript (.ts text) -> Text!
+        let mpeg_ts = tmp.path().join("stream.ts");
+        let mut ts_bytes = vec![0u8; 376];
+        ts_bytes[0] = 0x47;
+        ts_bytes[188] = 0x47;
+        fs::write(&mpeg_ts, ts_bytes).unwrap();
+        let (_, _, ts_sniff) = inspect_local_file(&mpeg_ts).unwrap();
+        assert_eq!(ts_sniff.attachment_kind, AttachmentKind::Video);
+        assert_eq!(ts_sniff.media_type, "video/mp2t");
+
+        let typescript_src = tmp.path().join("index.ts");
+        fs::write(&typescript_src, "export const answer: number = 42;\n").unwrap();
+        let (_, _, code_sniff) = inspect_local_file(&typescript_src).unwrap();
+        assert_eq!(code_sniff.attachment_kind, AttachmentKind::Text);
     }
 
     struct StubTranscriptProvider;
@@ -1633,5 +2209,326 @@ mod tests {
             .await
             .unwrap_err();
         assert!(matches!(zero_end, MediaLocalError::InvalidWindow(_)));
+    }
+
+    #[cfg(target_os = "macos")]
+    #[tokio::test]
+    async fn e2e_read_public_video_url_direct_mp4_and_hls_fmp4_on_macos_avfoundation() {
+        use axum::Router;
+        use axum::http::{StatusCode, header::CONTENT_TYPE};
+        use axum::routing::get;
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        use tokio::net::TcpListener;
+
+        let tmp = TempDir::new().unwrap();
+
+        // 1) Synthesize a real direct MP4 fixture (3s @ 10fps, 320x240, with audio)
+        let direct_mp4_path = tmp.path().join("direct.mp4");
+        macos_backend::synthesize_test_mp4(&direct_mp4_path, 320, 240, 10, 3, true).unwrap();
+        let direct_bytes = fs::read(&direct_mp4_path).unwrap();
+
+        // 2) Synthesize real Apple HLS CMAF fMP4 segments (6s, 2s fragments -> init.mp4 + seg_0..N.m4s)
+        let hls_dir = tmp.path().join("hls_cmaf");
+        fs::create_dir_all(&hls_dir).unwrap();
+        let seg_count_u32 =
+            macos_backend::synthesize_test_hls_fmp4(&hls_dir, 320, 240, 10, 6, 2, true).unwrap();
+        let init_bytes = fs::read(hls_dir.join("init.mp4")).unwrap();
+        let mut fmp4_segs = Vec::new();
+        for idx in 0..seg_count_u32 {
+            fmp4_segs.push(fs::read(hls_dir.join(format!("seg_{idx}.m4s"))).unwrap());
+        }
+        assert!(
+            !init_bytes.is_empty() && fmp4_segs.len() >= 3,
+            "expected init + >=3 fMP4 fragments, got init={} bytes, segs={}",
+            init_bytes.len(),
+            fmp4_segs.len()
+        );
+
+        let seg_hits: Vec<Arc<AtomicUsize>> = (0..fmp4_segs.len())
+            .map(|_| Arc::new(AtomicUsize::new(0)))
+            .collect();
+        let seg_count = fmp4_segs.len();
+        let seg_dur_secs = 6.0 / (seg_count as f64);
+
+        let direct_for_route = direct_bytes.clone();
+        let init_for_route = init_bytes.clone();
+        let segs_arc = Arc::new(fmp4_segs);
+        let hits_arc = Arc::new(seg_hits.clone());
+
+        let mut media_m3u8 = format!(
+            "#EXTM3U\n#EXT-X-VERSION:7\n#EXT-X-TARGETDURATION:{}\n#EXT-X-MAP:URI=\"init.mp4\"\n",
+            seg_dur_secs.ceil() as u64
+        );
+        for idx in 0..seg_count {
+            media_m3u8.push_str(&format!("#EXTINF:{seg_dur_secs:.3},\nseg/{idx}.m4s\n"));
+        }
+        media_m3u8.push_str("#EXT-X-ENDLIST\n");
+
+        let app = Router::new()
+            .route(
+                "/public/clip.mp4",
+                get(move || {
+                    let b = direct_for_route.clone();
+                    async move { (StatusCode::OK, [(CONTENT_TYPE, "video/mp4")], b) }
+                }),
+            )
+            .route(
+                "/public/login.mp4",
+                get(|| async {
+                    (
+                        StatusCode::OK,
+                        [(CONTENT_TYPE, "text/html")],
+                        "<html><body><form><input type=\"password\"></form>Sign in to watch</body></html>",
+                    )
+                }),
+            )
+            .route(
+                "/hls/master.m3u8",
+                get(|| async {
+                    (
+                        StatusCode::OK,
+                        [(CONTENT_TYPE, "application/vnd.apple.mpegurl")],
+                        "#EXTM3U\n#EXT-X-STREAM-INF:BANDWIDTH=900000,RESOLUTION=640x360\nmedia.m3u8\n#EXT-X-STREAM-INF:BANDWIDTH=4000000,RESOLUTION=1920x1080\nhigh.m3u8\n",
+                    )
+                }),
+            )
+            .route(
+                "/hls/media.m3u8",
+                get(move || {
+                    let body = media_m3u8.clone();
+                    async move {
+                        (
+                            StatusCode::OK,
+                            [(CONTENT_TYPE, "application/vnd.apple.mpegurl")],
+                            body,
+                        )
+                    }
+                }),
+            )
+            .route(
+                "/hls/drm.m3u8",
+                get(|| async {
+                    (
+                        StatusCode::OK,
+                        [(CONTENT_TYPE, "application/vnd.apple.mpegurl")],
+                        "#EXTM3U\n#EXT-X-TARGETDURATION:2\n#EXT-X-KEY:METHOD=AES-128,URI=\"https://example.org/key\"\n#EXTINF:2.0,\nseg/0.m4s\n",
+                    )
+                }),
+            )
+            .route(
+                "/hls/init.mp4",
+                get(move || {
+                    let b = init_for_route.clone();
+                    async move { (StatusCode::OK, [(CONTENT_TYPE, "video/mp4")], b) }
+                }),
+            )
+            .route(
+                "/hls/seg/{name}",
+                get(move |axum::extract::Path(name): axum::extract::Path<String>| {
+                    let segs = Arc::clone(&segs_arc);
+                    let hits = Arc::clone(&hits_arc);
+                    async move {
+                        let idx: usize = name
+                            .strip_suffix(".m4s")
+                            .and_then(|s| s.parse().ok())
+                            .unwrap_or(usize::MAX);
+                        if idx < segs.len() {
+                            hits[idx].fetch_add(1, Ordering::SeqCst);
+                            (StatusCode::OK, [(CONTENT_TYPE, "video/mp4")], segs[idx].clone())
+                        } else {
+                            (StatusCode::NOT_FOUND, [(CONTENT_TYPE, "text/plain")], Vec::new())
+                        }
+                    }
+                }),
+            );
+
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        tokio::spawn(async move {
+            axum::serve(listener, app).await.unwrap();
+        });
+
+        let fetch_cfg = PublicVideoFetchConfig {
+            allow_loopback_for_tests: true,
+            ..Default::default()
+        };
+        let hls_cfg = HlsWindowConfig {
+            fetch: fetch_cfg.clone(),
+            ..Default::default()
+        };
+        let engine = LocalMediaEngine::default();
+
+        // A) Direct MP4 public URL -> real AVFoundation probe + JPEG frames + next_cursor + honest transcript_status
+        let direct_req = PublicVideoReadRequest {
+            url: format!("http://{addr}/public/clip.mp4"),
+            start_ms: Some(0),
+            end_ms: Some(2000),
+            fps: Some(2.0),
+            max_frames: Some(4),
+            resolution: MediaResolution::Low,
+            ..PublicVideoReadRequest::new("")
+        };
+        let direct_res = engine
+            .read_public_video_url_with_config(
+                &direct_req,
+                &fetch_cfg,
+                &hls_cfg,
+                CancellationToken::new(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(direct_res.status, ExtractStatus::Truncated);
+        assert!(direct_res.truncated);
+        assert_eq!(direct_res.next_cursor.as_deref(), Some("time_ms:2000"));
+        assert_eq!(direct_res.probe.width, Some(320));
+        assert_eq!(direct_res.probe.height, Some(240));
+        assert_eq!(direct_res.structured["source_kind"], "direct_video");
+        assert_eq!(
+            direct_res.structured["transcript_status"],
+            "provider_not_configured"
+        );
+        assert_eq!(direct_res.multimodal_parts.len(), 4);
+        for part in &direct_res.multimodal_parts {
+            let MultimodalPart::ImageBase64 { data_base64, .. } = part else {
+                panic!("expected ImageBase64 frame");
+            };
+            let raw = base64::engine::general_purpose::STANDARD
+                .decode(data_base64)
+                .unwrap();
+            assert!(raw.len() > 100 && raw[0] == 0xFF && raw[1] == 0xD8 && raw[2] == 0xFF);
+        }
+
+        // B) HLS master -> media fMP4 bounded window [0, 2000] -> ONLY overlapping segment(s) downloaded!
+        let hls_req = PublicVideoReadRequest {
+            url: format!("http://{addr}/hls/master.m3u8"),
+            start_ms: Some(0),
+            end_ms: Some(1800),
+            fps: Some(1.0),
+            max_frames: Some(2),
+            resolution: MediaResolution::Low,
+            ..PublicVideoReadRequest::new("")
+        };
+        let hls_res = engine
+            .read_public_video_url_with_config(
+                &hls_req,
+                &fetch_cfg,
+                &hls_cfg,
+                CancellationToken::new(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(hls_res.status, ExtractStatus::Truncated);
+        assert!(hls_res.truncated);
+        assert!(hls_res.next_cursor.as_deref().unwrap().starts_with("time_ms:"));
+        assert_eq!(hls_res.structured["source_kind"], "hls_playlist");
+        assert_eq!(hls_res.structured["hls_container"], "fmp4");
+        assert_eq!(
+            hls_res.structured["transcript_status"],
+            "provider_not_configured"
+        );
+        assert!(!hls_res.multimodal_parts.is_empty());
+        for part in &hls_res.multimodal_parts {
+            let MultimodalPart::ImageBase64 { data_base64, .. } = part else {
+                panic!("expected ImageBase64 frame");
+            };
+            let raw = base64::engine::general_purpose::STANDARD
+                .decode(data_base64)
+                .unwrap();
+            assert!(raw.len() > 100 && raw[0] == 0xFF && raw[1] == 0xD8 && raw[2] == 0xFF);
+        }
+        // Last segment MUST NOT have been fetched when reading [0, 1800ms]!
+        assert_eq!(
+            seg_hits[seg_count - 1].load(Ordering::SeqCst),
+            0,
+            "tail HLS segment must never be downloaded for early window"
+        );
+
+        // C) HLS middle/tail window [3500, 5500] fetches ONLY tail segments (never seg_0!)
+        //    and extracts REAL valid JPEG frames via AVFoundation!
+        for hit in &seg_hits {
+            hit.store(0, Ordering::SeqCst);
+        }
+        let hls_mid_req = PublicVideoReadRequest {
+            url: format!("http://{addr}/hls/master.m3u8"),
+            start_ms: Some(3500),
+            end_ms: Some(5500),
+            fps: Some(1.0),
+            max_frames: Some(2),
+            resolution: MediaResolution::Low,
+            ..PublicVideoReadRequest::new("")
+        };
+        let hls_mid = engine
+            .read_public_video_url_with_config(
+                &hls_mid_req,
+                &fetch_cfg,
+                &hls_cfg,
+                CancellationToken::new(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(
+            seg_hits[0].load(Ordering::SeqCst),
+            0,
+            "seg_0 must NEVER be fetched when reading [3500, 5500]"
+        );
+        assert!(!hls_mid.multimodal_parts.is_empty());
+        assert_eq!(
+            hls_mid.structured["transcript_status"],
+            "provider_not_configured"
+        );
+        for part in &hls_mid.multimodal_parts {
+            let MultimodalPart::ImageBase64 { data_base64, .. } = part else {
+                panic!("expected ImageBase64 frame");
+            };
+            let raw = base64::engine::general_purpose::STANDARD
+                .decode(data_base64)
+                .unwrap();
+            assert!(raw.len() > 100 && raw[0] == 0xFF && raw[1] == 0xD8 && raw[2] == 0xFF);
+        }
+        assert!(
+            hls_mid.structured["start_time_ms"].as_u64().unwrap() >= 3500,
+            "unexpected hls_mid start_time_ms: {}",
+            hls_mid.structured
+        );
+
+        // D) DRM HLS playlist rejected Fail-Closed as MediaLocalError::DrmProtected!
+        let drm_err = engine
+            .read_public_video_url_with_config(
+                &PublicVideoReadRequest::new(format!("http://{addr}/hls/drm.m3u8")),
+                &fetch_cfg,
+                &hls_cfg,
+                CancellationToken::new(),
+            )
+            .await
+            .unwrap_err();
+        assert!(matches!(drm_err, MediaLocalError::DrmProtected { .. }));
+
+        // E) Disguised HTML login .mp4 rejected as AccessBlocked(AuthRequired)!
+        let login_err = engine
+            .read_public_video_url_with_config(
+                &PublicVideoReadRequest::new(format!("http://{addr}/public/login.mp4")),
+                &fetch_cfg,
+                &hls_cfg,
+                CancellationToken::new(),
+            )
+            .await
+            .unwrap_err();
+        assert!(matches!(
+            login_err,
+            MediaLocalError::AccessBlocked {
+                reason: VideoBlockedReason::AuthRequired,
+                ..
+            }
+        ));
+
+        // F) SSRF private/metadata URL rejected via read_public_video_url!
+        let ssrf_err = read_public_video_url(
+            &engine,
+            &PublicVideoReadRequest::new("https://169.254.169.254/latest/meta-data.mp4"),
+            CancellationToken::new(),
+        )
+        .await
+        .unwrap_err();
+        assert!(matches!(ssrf_err, MediaLocalError::RemoteFetchRejected { .. }));
     }
 }

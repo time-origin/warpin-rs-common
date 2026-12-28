@@ -1,6 +1,6 @@
 [package]
 name = "warpin-media-local"
-version = "0.1.1"
+version = "0.2.0"
 edition.workspace = true
 license.workspace = true
 authors.workspace = true
@@ -42,7 +42,7 @@ url.workspace = true
 uuid.workspace = true
 warpin-content-extract.workspace = true
 warpin-harness-core.workspace = true
-warpin-web-fetch.workspace = true
+warpin-web-fetch = { version = "0.2.0", path = "../warpin-web-fetch" }
 
 [dev-dependencies]
 axum.workspace = true
