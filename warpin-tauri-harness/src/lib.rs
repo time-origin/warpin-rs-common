@@ -16,6 +16,7 @@ pub mod macos_drag;
 pub mod runtime_profile;
 pub mod upload;
 
+#[cfg(target_os = "macos")]
 use std::path::PathBuf;
 use tauri::{Emitter, Manager, State, WebviewWindow};
 
@@ -74,7 +75,10 @@ pub mod commands {
         oversized_threshold_bytes: Option<u64>,
     ) -> Result<Vec<DroppedPathClassification>, String> {
         config.check_caller(&window)?;
-        let threshold = oversized_threshold_bytes.unwrap_or_else(|| config.oversized_threshold_bytes());
+        let host_max = config.oversized_threshold_bytes();
+        let threshold = oversized_threshold_bytes
+            .filter(|&v| v > 0)
+            .map_or(host_max, |v| v.min(host_max));
         Ok(classify_and_prune_allowlist(
             &allowlist,
             &paths,
@@ -207,6 +211,7 @@ pub mod commands {
     }
 }
 
+#[cfg(target_os = "macos")]
 fn resolve_promise_staging_root<R: tauri::Runtime>(
     config: &TauriHarnessConfig<R>,
     profile: &ClientRuntimeProfile,

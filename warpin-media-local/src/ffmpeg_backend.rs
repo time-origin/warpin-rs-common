@@ -7,9 +7,12 @@
 //! - All extracted frame/audio temp files live inside an RAII `tempfile::TempDir`.
 
 use serde::Deserialize;
+use std::fs::File;
+use std::io::Read as _;
 use std::path::{Path, PathBuf};
 use std::process::Stdio;
 use std::time::Duration;
+use tokio::io::{AsyncRead, AsyncReadExt};
 use tokio::process::Command;
 use tokio_util::sync::CancellationToken;
 
@@ -17,6 +20,10 @@ use crate::error::MediaLocalError;
 use crate::types::{AudioProbe, AudioSlice, ExtractedFrame, MediaBackendKind, VideoProbe};
 
 pub const DEFAULT_FFMPEG_TIMEOUT: Duration = Duration::from_secs(60);
+const MAX_FFMPEG_STDOUT_BYTES: usize = 4 * 1024 * 1024; // 4 MiB for ffprobe JSON
+const MAX_FFMPEG_STDERR_BYTES: usize = 64 * 1024; // 64 KiB diagnostic stderr capture
+const MAX_EXTRACTED_FRAME_BYTES: u64 = 20 * 1024 * 1024; // 20 MiB per frame
+const MAX_EXTRACTED_AUDIO_BYTES: u64 = 50 * 1024 * 1024; // 50 MiB per audio slice
 
 #[derive(Clone, Debug)]
 pub struct FfmpegConfig {
@@ -90,6 +97,8 @@ impl FfmpegBackend {
             &[
                 "-v".to_string(),
                 "error".to_string(),
+                "-protocol_whitelist".to_string(),
+                "file".to_string(),
                 "-print_format".to_string(),
                 "json".to_string(),
                 "-show_format".to_string(),
@@ -117,6 +126,8 @@ impl FfmpegBackend {
             &[
                 "-v".to_string(),
                 "error".to_string(),
+                "-protocol_whitelist".to_string(),
+                "file".to_string(),
                 "-print_format".to_string(),
                 "json".to_string(),
                 "-show_format".to_string(),
@@ -164,6 +175,8 @@ impl FfmpegBackend {
                 "-loglevel".to_string(),
                 "error".to_string(),
                 "-nostdin".to_string(),
+                "-protocol_whitelist".to_string(),
+                "file".to_string(),
                 "-ss".to_string(),
                 start_sec,
                 "-t".to_string(),
@@ -194,7 +207,7 @@ impl FfmpegBackend {
         let step_ms = if fps > 0.0 { 1000.0 / fps } else { 1000.0 };
         let mut frames = Vec::with_capacity(files.len());
         for (idx, file_path) in files.into_iter().enumerate() {
-            let bytes = std::fs::read(&file_path)?;
+            let bytes = read_file_bounded(&file_path, MAX_EXTRACTED_FRAME_BYTES)?;
             if bytes.is_empty() {
                 continue;
             }
@@ -238,6 +251,8 @@ impl FfmpegBackend {
                 "-loglevel".to_string(),
                 "error".to_string(),
                 "-nostdin".to_string(),
+                "-protocol_whitelist".to_string(),
+                "file".to_string(),
                 "-ss".to_string(),
                 start_sec,
                 "-t".to_string(),
@@ -262,7 +277,7 @@ impl FfmpegBackend {
         )
         .await?;
 
-        let bytes = std::fs::read(&out_m4a)?;
+        let bytes = read_file_bounded(&out_m4a, MAX_EXTRACTED_AUDIO_BYTES)?;
         Ok(AudioSlice {
             start_ms,
             end_ms,
@@ -340,6 +355,52 @@ fn discover_single_binary(configured: Option<&Path>, base: &str) -> Option<PathB
     None
 }
 
+fn read_file_bounded(path: &Path, max_bytes: u64) -> Result<Vec<u8>, MediaLocalError> {
+    let file = File::open(path)?;
+    let meta = file.metadata()?;
+    if meta.len() > max_bytes {
+        return Err(MediaLocalError::FileTooLarge {
+            size_bytes: meta.len(),
+            max_bytes,
+        });
+    }
+    let mut buf = Vec::with_capacity(usize::try_from(meta.len()).unwrap_or(0).min(1024 * 1024));
+    file.take(max_bytes.saturating_add(1))
+        .read_to_end(&mut buf)?;
+    if (buf.len() as u64) > max_bytes {
+        return Err(MediaLocalError::FileTooLarge {
+            size_bytes: buf.len() as u64,
+            max_bytes,
+        });
+    }
+    Ok(buf)
+}
+
+async fn read_stream_bounded<R: AsyncRead + Unpin>(
+    mut reader: R,
+    max_capture_bytes: usize,
+) -> std::io::Result<(Vec<u8>, bool)> {
+    let mut captured = Vec::new();
+    let mut truncated = false;
+    let mut chunk = [0u8; 8192];
+    loop {
+        let n = reader.read(&mut chunk).await?;
+        if n == 0 {
+            break;
+        }
+        if captured.len() < max_capture_bytes {
+            let keep = n.min(max_capture_bytes - captured.len());
+            captured.extend_from_slice(&chunk[..keep]);
+            if keep < n {
+                truncated = true;
+            }
+        } else {
+            truncated = true;
+        }
+    }
+    Ok((captured, truncated))
+}
+
 async fn run_command_checked(
     program: &Path,
     args: &[String],
@@ -358,17 +419,36 @@ async fn run_command_checked(
         .stderr(Stdio::piped())
         .kill_on_drop(true);
 
-    let child = cmd.spawn().map_err(|err| MediaLocalError::MediaProcessingFailed {
+    let mut child = cmd.spawn().map_err(|err| MediaLocalError::MediaProcessingFailed {
         backend: MediaBackendKind::Ffmpeg,
         detail: format!("failed to spawn {}: {err}", program.display()),
     })?;
 
-    let wait_fut = child.wait_with_output();
-    let output = tokio::select! {
+    let stdout_pipe = child.stdout.take();
+    let stderr_pipe = child.stderr.take();
+
+    let run_fut = async {
+        let stdout_fut = async move {
+            match stdout_pipe {
+                Some(pipe) => read_stream_bounded(pipe, MAX_FFMPEG_STDOUT_BYTES).await,
+                None => Ok((Vec::new(), false)),
+            }
+        };
+        let stderr_fut = async move {
+            match stderr_pipe {
+                Some(pipe) => read_stream_bounded(pipe, MAX_FFMPEG_STDERR_BYTES).await,
+                None => Ok((Vec::new(), false)),
+            }
+        };
+        let (status_res, stdout_res, stderr_res) = tokio::join!(child.wait(), stdout_fut, stderr_fut);
+        Ok::<_, std::io::Error>((status_res?, stdout_res?, stderr_res?))
+    };
+
+    let (status, (stdout, stdout_truncated), (stderr, _stderr_truncated)) = tokio::select! {
         _ = cancel.cancelled() => return Err(MediaLocalError::Cancelled),
-        res = tokio::time::timeout(timeout, wait_fut) => {
+        res = tokio::time::timeout(timeout, run_fut) => {
             match res {
-                Ok(Ok(out)) => out,
+                Ok(Ok(tuple)) => tuple,
                 Ok(Err(err)) => {
                     return Err(MediaLocalError::MediaProcessingFailed {
                         backend: MediaBackendKind::Ffmpeg,
@@ -385,20 +465,27 @@ async fn run_command_checked(
         }
     };
 
-    if !output.status.success() {
-        let stderr = String::from_utf8_lossy(&output.stderr);
-        let detail = stderr.trim();
+    if !status.success() {
+        let stderr_str = String::from_utf8_lossy(&stderr);
+        let detail = stderr_str.trim();
         return Err(MediaLocalError::MediaProcessingFailed {
             backend: MediaBackendKind::Ffmpeg,
             detail: if detail.is_empty() {
-                format!("{operation} exited with status {}", output.status)
+                format!("{operation} exited with status {status}")
             } else {
                 format!("{operation} failed: {}", detail.chars().take(512).collect::<String>())
             },
         });
     }
 
-    Ok(output.stdout)
+    if stdout_truncated {
+        return Err(MediaLocalError::MediaProcessingFailed {
+            backend: MediaBackendKind::Ffmpeg,
+            detail: format!("{operation} stdout exceeded {MAX_FFMPEG_STDOUT_BYTES} bytes limit"),
+        });
+    }
+
+    Ok(stdout)
 }
 
 #[derive(Deserialize)]

@@ -53,6 +53,18 @@ static WarpinMacosDragCallbacks g_callbacks = {0};
 static void *g_callback_ctx = NULL;
 static uint64_t g_max_staged_bytes = 20ULL * 1024ULL * 1024ULL;
 static NSOperationQueue *g_promise_queue = NULL;
+static NSHashTable *g_registered_webviews = NULL;
+
+static const NSInteger WARPIN_MAX_TIFF_DIM = 16384;
+static const uint64_t WARPIN_MAX_TIFF_PIXELS = 64ULL * 1024ULL * 1024ULL;
+
+static BOOL warpin_is_registered_webview(id view) {
+    if (view == nil) return NO;
+    os_unfair_lock_lock(&g_install_lock);
+    BOOL found = (g_registered_webviews != nil) && [g_registered_webviews containsObject:view];
+    os_unfair_lock_unlock(&g_install_lock);
+    return found;
+}
 
 static NSOperationQueue *warpin_promise_queue(void) {
     static dispatch_once_t onceToken;
@@ -114,6 +126,15 @@ static NSData *warpin_extract_pasteboard_media(
             }
             NSBitmapImageRep *rep = [[NSBitmapImageRep alloc] initWithData:raw];
             if (rep == nil) {
+                continue;
+            }
+            // Guard against compressed-TIFF decompression bombs before PNG re-encoding.
+            NSInteger pxW = rep.pixelsWide;
+            NSInteger pxH = rep.pixelsHigh;
+            if (pxW <= 0 || pxH <= 0 || pxW > WARPIN_MAX_TIFF_DIM || pxH > WARPIN_MAX_TIFF_DIM) {
+                continue;
+            }
+            if ((uint64_t)pxW * (uint64_t)pxH > WARPIN_MAX_TIFF_PIXELS) {
                 continue;
             }
             NSData *png = [rep representationUsingType:NSBitmapImageFileTypePNG properties:@{}];
@@ -274,86 +295,34 @@ int warpin_macos_drag_inspect_pasteboard(
                                         error:&mkdirErr];
                     if (ok) {
                         NSURL *destURL = [NSURL fileURLWithPath:batchDir isDirectory:YES];
-                        NSMutableArray<NSString *> *receivedPaths = [NSMutableArray array];
-                        NSLock *pathsLock = [[NSLock alloc] init];
-                        dispatch_group_t group = dispatch_group_create();
                         WarpinMacosDragCallbacks cbCopy = *callbacks;
                         void *ctxCopy = ctx;
                         NSOperationQueue *queue = warpin_promise_queue();
 
+                        // Deliver each promised file as soon as its reader block fires on the
+                        // main queue — completely eliminating races with receiver.fileNames.count
+                        // for multi-file legacy promises and guaranteeing zero orphaned files.
                         for (NSFilePromiseReceiver *receiver in receivers) {
-                            dispatch_group_enter(group);
-                            __block NSUInteger receivedCount = 0;
-                            __block NSUInteger expectedCount = 1;
-                            __block BOOL registered = NO;
-                            __block BOOL leftGroup = NO;
                             [receiver receivePromisedFilesAtDestination:destURL
                                                                 options:@{}
                                                          operationQueue:queue
                                                                  reader:^(NSURL *fileURL, NSError *error) {
-                                [pathsLock lock];
-                                if (error == nil && fileURL != nil && fileURL.path.length > 0) {
-                                    [receivedPaths addObject:fileURL.path];
+                                if (error != nil || fileURL == nil || fileURL.path.length == 0) {
+                                    return;
                                 }
-                                receivedCount += 1;
-                                BOOL shouldLeave = registered && !leftGroup && (receivedCount >= expectedCount);
-                                if (shouldLeave) {
-                                    leftGroup = YES;
-                                }
-                                [pathsLock unlock];
-                                if (shouldLeave) {
-                                    dispatch_group_leave(group);
-                                }
-                            }];
-                            [pathsLock lock];
-                            NSUInteger actualExpected = receiver.fileNames.count;
-                            if (actualExpected > 1) {
-                                expectedCount = actualExpected;
-                            }
-                            registered = YES;
-                            BOOL shouldLeaveNow = !leftGroup && (receivedCount >= expectedCount);
-                            if (shouldLeaveNow) {
-                                leftGroup = YES;
-                            }
-                            [pathsLock unlock];
-                            if (shouldLeaveNow) {
-                                dispatch_group_leave(group);
-                            }
-                        }
-
-                        dispatch_group_notify(group, dispatch_get_main_queue(), ^{
-                            @autoreleasepool {
-                                [pathsLock lock];
-                                NSArray<NSString *> *snapshot = [receivedPaths copy];
-                                [pathsLock unlock];
-
-                                if (snapshot.count > 0) {
-                                    const char **c_paths =
-                                        (const char **)calloc(snapshot.count, sizeof(const char *));
-                                    if (c_paths != NULL) {
-                                        size_t valid = 0;
-                                        for (NSString *p in snapshot) {
-                                            const char *u = [p UTF8String];
-                                            if (u != NULL) {
-                                                c_paths[valid++] = u;
-                                            }
+                                NSString *arrivedPath = [fileURL.path copy];
+                                dispatch_async(dispatch_get_main_queue(), ^{
+                                    @autoreleasepool {
+                                        const char *c_path = [arrivedPath UTF8String];
+                                        const char *c_dir = [batchDir UTF8String];
+                                        if (c_path != NULL && c_dir != NULL) {
+                                            const char *single[1] = { c_path };
+                                            cbCopy.on_promised_files(ctxCopy, single, 1, c_dir);
                                         }
-                                        if (valid > 0) {
-                                            cbCopy.on_promised_files(
-                                                ctxCopy,
-                                                c_paths,
-                                                valid,
-                                                [batchDir UTF8String]
-                                            );
-                                        }
-                                        free(c_paths);
                                     }
-                                } else {
-                                    [[NSFileManager defaultManager] removeItemAtPath:batchDir
-                                                                               error:nil];
-                                }
-                            }
-                        });
+                                });
+                            }];
+                        }
 
                         flags |= WARPIN_DRAG_FLAG_HANDLED_PROMISES;
                         return flags;
@@ -398,6 +367,9 @@ static NSDragOperation warpin_swizzled_dragging_entered(
     if (g_orig_dragging_entered != NULL) {
         op = g_orig_dragging_entered(self, _cmd, sender);
     }
+    if (!warpin_is_registered_webview(self)) {
+        return op;
+    }
     if (op == NSDragOperationNone && sender != nil) {
         @try {
             if (warpin_pasteboard_has_promises_or_media([sender draggingPasteboard])) {
@@ -419,6 +391,9 @@ static NSDragOperation warpin_swizzled_dragging_updated(
     if (g_orig_dragging_updated != NULL) {
         op = g_orig_dragging_updated(self, _cmd, sender);
     }
+    if (!warpin_is_registered_webview(self)) {
+        return op;
+    }
     if (op == NSDragOperationNone && sender != nil) {
         @try {
             if (warpin_pasteboard_has_promises_or_media([sender draggingPasteboard])) {
@@ -436,6 +411,10 @@ static BOOL warpin_swizzled_perform_drag_operation(
     SEL _cmd,
     id<NSDraggingInfo> sender
 ) {
+    if (!warpin_is_registered_webview(self)) {
+        return g_orig_perform_drag != NULL ? g_orig_perform_drag(self, _cmd, sender) : NO;
+    }
+
     int flags = 0;
     if (sender != nil) {
         os_unfair_lock_lock(&g_install_lock);
@@ -491,6 +470,11 @@ bool warpin_macos_drag_install(
         }
 
         id webview = (__bridge id)webview_ptr;
+        if (g_registered_webviews == nil) {
+            g_registered_webviews = [NSHashTable weakObjectsHashTable];
+        }
+        [g_registered_webviews addObject:webview];
+
         // Extend registered dragged types on the webview instance so AppKit delivers
         // NSFilePromiseReceiver and pure pasteboard media drags as well as file URLs.
         if ([webview isKindOfClass:[NSView class]]) {

@@ -5,6 +5,7 @@ use futures::StreamExt;
 use reqwest::dns::{Addrs, Name, Resolve, Resolving};
 use reqwest::header::{CONTENT_TYPE, LOCATION};
 use sha2::{Digest, Sha256};
+use std::error::Error as StdError;
 use std::io::Write;
 use std::path::Path;
 use std::sync::Arc;
@@ -283,14 +284,7 @@ pub async fn fetch_remote_media_to_temp_with_config(
         let send_fut = client.get(validated.clone()).send();
         let resp = tokio::select! {
             _ = cancel.cancelled() => return Err(MediaLocalError::Cancelled),
-            res = send_fut => res.map_err(|err| {
-                let msg = err.without_url().to_string();
-                if msg.contains("SSRF") || msg.contains("DNS resolution blocked") {
-                    MediaLocalError::RemoteFetchRejected { reason: msg }
-                } else {
-                    MediaLocalError::RemoteFetchFailed { detail: msg }
-                }
-            })?,
+            res = send_fut => res.map_err(classify_reqwest_remote_error)?,
         };
 
         let status = resp.status();
@@ -394,6 +388,29 @@ pub async fn fetch_remote_media_to_temp_with_config(
         sha256: actual_sha,
         content_type,
     })
+}
+
+/// Walks `reqwest::Error`'s `source()` chain so connection-layer DNS/SSRF rejections
+/// are preserved as `RemoteFetchRejected` without leaking raw presigned URLs.
+fn classify_reqwest_remote_error(err: reqwest::Error) -> MediaLocalError {
+    let mut current: Option<&(dyn StdError + 'static)> = err.source();
+    while let Some(source) = current {
+        if let Some(media_err) = source.downcast_ref::<MediaLocalError>() {
+            match media_err {
+                MediaLocalError::RemoteFetchRejected { reason } => {
+                    return MediaLocalError::RemoteFetchRejected {
+                        reason: reason.clone(),
+                    };
+                }
+                MediaLocalError::Cancelled => return MediaLocalError::Cancelled,
+                _ => {}
+            }
+        }
+        current = source.source();
+    }
+    MediaLocalError::RemoteFetchFailed {
+        detail: err.without_url().to_string(),
+    }
 }
 
 #[cfg(test)]
@@ -504,5 +521,35 @@ mod tests {
         .await
         .unwrap_err();
         assert!(matches!(oversize, MediaLocalError::FileTooLarge { .. }));
+
+        // 4) Connection-layer DNS resolver rejects loopback host AND classify_reqwest_remote_error
+        //    preserves RemoteFetchRejected through reqwest's Error::source() chain!
+        let strict_resolver = RemoteMediaDnsResolver::new(false);
+        let name: Name = "localhost".parse().unwrap();
+        let dns_err = strict_resolver
+            .resolve(name)
+            .await
+            .err()
+            .expect("expected DNS rejection");
+        let downcast = dns_err
+            .downcast_ref::<MediaLocalError>()
+            .expect("DNS error must be downcastable MediaLocalError");
+        assert!(matches!(downcast, MediaLocalError::RemoteFetchRejected { .. }));
+
+        let dns_client = reqwest::Client::builder()
+            .no_proxy()
+            .dns_resolver(Arc::new(RemoteMediaDnsResolver::new(false)))
+            .build()
+            .unwrap();
+        let req_err = dns_client
+            .get("https://localhost/video.mp4?Token=SECRET_QUERY")
+            .send()
+            .await
+            .unwrap_err();
+        let classified = classify_reqwest_remote_error(req_err);
+        assert!(
+            matches!(classified, MediaLocalError::RemoteFetchRejected { .. }),
+            "expected RemoteFetchRejected through reqwest source chain, got {classified:?}"
+        );
     }
 }

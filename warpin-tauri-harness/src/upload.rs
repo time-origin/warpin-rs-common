@@ -2,11 +2,12 @@
 //! streaming, connection-layer SSRF/DNS-rebinding protection, progress events, and cancellation.
 
 use bytes::Bytes;
-use futures::Stream;
+use futures::{Stream, StreamExt};
 use reqwest::dns::{Addrs, Name, Resolve, Resolving};
 use reqwest::header::{CONTENT_LENGTH, CONTENT_TYPE, ETAG, HeaderMap, HeaderName, HeaderValue};
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, HashMap};
+use std::error::Error as StdError;
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::pin::Pin;
@@ -33,6 +34,7 @@ const DEFAULT_CONNECT_TIMEOUT: Duration = Duration::from_secs(15);
 const DEFAULT_UPLOAD_TIMEOUT: Duration = Duration::from_secs(15 * 60);
 const PROGRESS_EMIT_MIN_INTERVAL: Duration = Duration::from_millis(50);
 const MAX_UPLOAD_ID_LEN: usize = 128;
+const MAX_ERROR_BODY_BYTES: usize = 4096;
 
 const FORBIDDEN_REQUEST_HEADERS: &[&str] = &[
     "host",
@@ -367,7 +369,11 @@ async fn resolve_upload_source(
                 });
             }
 
-            let meta = fs::metadata(&canonical).map_err(|err| {
+            // Open first and inspect via fstat (`file.metadata().await`) to close stat->open TOCTOU.
+            let file = tokio::fs::File::open(&canonical)
+                .await
+                .map_err(|err| classify_file_io_error(ERR_FILE_OPEN_FAILED, &canonical, &err))?;
+            let meta = file.metadata().await.map_err(|err| {
                 if is_permission_denied_io_error(&err) || err.kind() == std::io::ErrorKind::NotFound
                 {
                     classify_file_io_error(ERR_FILE_UNREADABLE, &canonical, &err)
@@ -391,9 +397,6 @@ async fn resolve_upload_source(
                 ));
             }
 
-            let file = tokio::fs::File::open(&canonical)
-                .await
-                .map_err(|err| classify_file_io_error(ERR_FILE_OPEN_FAILED, &canonical, &err))?;
             Ok(UploadPayloadSource::DiskFile {
                 media_type: infer_mime_from_path(&canonical),
                 canonical,
@@ -677,27 +680,7 @@ where
             if cancel.is_cancelled() {
                 return HarnessIpcError::new(ERR_UPLOAD_CANCELLED, "presigned upload was cancelled");
             }
-            let detail = err.to_string();
-            if detail.contains(ERR_PRESIGNED_UPLOAD_URL_REJECTED) {
-                return HarnessIpcError::new(ERR_PRESIGNED_UPLOAD_URL_REJECTED, detail);
-            }
-            if detail.contains(ERR_FILE_CONTAINER_PERMISSION_DENIED_PREFIX) {
-                return HarnessIpcError::new(
-                    crate::error::ERR_FILE_CONTAINER_PERMISSION_DENIED,
-                    detail,
-                );
-            }
-            if detail.contains(ERR_FILE_TOO_LARGE) {
-                return HarnessIpcError::new(ERR_FILE_TOO_LARGE, detail);
-            }
-            HarnessIpcError::new(
-                ERR_PRESIGNED_UPLOAD_FAILED,
-                format!(
-                    "upload to {} failed: {}",
-                    redact_url_for_error(&parsed_url),
-                    sanitize_reqwest_error(err)
-                ),
-            )
+            classify_reqwest_upload_error(err, &parsed_url)
         })?,
     };
 
@@ -710,13 +693,7 @@ where
         .filter(|s| !s.is_empty());
 
     if !status.is_success() {
-        let body_snippet = response
-            .text()
-            .await
-            .unwrap_or_default()
-            .chars()
-            .take(256)
-            .collect::<String>();
+        let body_snippet = read_bounded_error_snippet(response, MAX_ERROR_BODY_BYTES).await;
         let detail = if body_snippet.trim().is_empty() {
             format!(
                 "HTTP {} from {}",
@@ -752,7 +729,61 @@ where
     })
 }
 
-const ERR_FILE_CONTAINER_PERMISSION_DENIED_PREFIX: &str = "FILE_CONTAINER_PERMISSION_DENIED";
+/// Walks `reqwest::Error`'s `source()` chain to preserve DNS-level SSRF rejections and
+/// mid-stream IO/size/cancellation error codes without ever formatting raw URL query secrets.
+fn classify_reqwest_upload_error(err: reqwest::Error, parsed_url: &Url) -> HarnessIpcError {
+    let mut current: Option<&(dyn StdError + 'static)> = err.source();
+    while let Some(source) = current {
+        if let Some(ipc_err) = source.downcast_ref::<HarnessIpcError>() {
+            return ipc_err.clone();
+        }
+        if let Some(io_err) = source.downcast_ref::<std::io::Error>() {
+            let text = io_err.to_string();
+            for code in [
+                ERR_UPLOAD_CANCELLED,
+                ERR_PRESIGNED_UPLOAD_URL_REJECTED,
+                crate::error::ERR_FILE_CONTAINER_PERMISSION_DENIED,
+                crate::error::ERR_FILE_PERMISSION_DENIED,
+                ERR_FILE_TOO_LARGE,
+                ERR_FILE_READ_FAILED,
+            ] {
+                if let Some(rest) = text.strip_prefix(&format!("{code}: ")) {
+                    return HarnessIpcError::new(code, rest);
+                }
+                if text == code {
+                    return HarnessIpcError::new(code, text);
+                }
+            }
+        }
+        current = source.source();
+    }
+
+    HarnessIpcError::new(
+        ERR_PRESIGNED_UPLOAD_FAILED,
+        format!(
+            "upload to {} failed: {}",
+            redact_url_for_error(parsed_url),
+            sanitize_reqwest_error(err)
+        ),
+    )
+}
+
+async fn read_bounded_error_snippet(response: reqwest::Response, max_bytes: usize) -> String {
+    let mut buf = Vec::with_capacity(max_bytes.min(1024));
+    let mut stream = response.bytes_stream();
+    while let Some(Ok(chunk)) = stream.next().await {
+        let remaining = max_bytes.saturating_sub(buf.len());
+        if remaining == 0 {
+            break;
+        }
+        let take = chunk.len().min(remaining);
+        buf.extend_from_slice(&chunk[..take]);
+        if buf.len() >= max_bytes {
+            break;
+        }
+    }
+    String::from_utf8_lossy(&buf).chars().take(256).collect()
+}
 
 fn sanitize_reqwest_error(err: reqwest::Error) -> String {
     if err.is_timeout() {
@@ -820,7 +851,11 @@ mod tests {
                     StatusCode::OK
                 }),
             )
-            .route("/fail", put(|| async { (StatusCode::FORBIDDEN, "signature expired") }));
+            .route("/fail", put(|| async { (StatusCode::FORBIDDEN, "signature expired") }))
+            .route(
+                "/huge-fail",
+                put(|| async { (StatusCode::INTERNAL_SERVER_ERROR, "E".repeat(128 * 1024)) }),
+            );
 
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let addr = listener.local_addr().unwrap();
@@ -925,7 +960,7 @@ mod tests {
         let pfile = pdir.join("lark.mp4");
         fs::write(&pfile, b"promised-video-bytes").unwrap();
         allowlist
-            .record_promise_file(&pfile, Some(pdir.clone()))
+            .record_promise_file(&pfile, pdir.clone())
             .unwrap();
 
         let pres = stream_upload_authorized_file_inner(
@@ -1056,5 +1091,53 @@ mod tests {
         .unwrap_err();
         assert!(cancel_task.await.unwrap());
         assert_eq!(cancelled_err.code, ERR_UPLOAD_CANCELLED);
+
+        // 5) Huge hostile error body is bounded cleanly without buffering full 128 KiB response
+        let huge_err = stream_upload_authorized_file_inner(
+            &test_cfg,
+            &allowlist,
+            &active,
+            StreamUploadRequest {
+                upload_id: "up-huge-err".to_string(),
+                path: Some(file.to_string_lossy().into_owned()),
+                staging_token: None,
+                upload_url: format!("{base_url}/huge-fail?Signature=SECRET_2"),
+                method: None,
+                headers: None,
+                content_type: None,
+                max_bytes: None,
+            },
+            |_| {},
+        )
+        .await
+        .unwrap_err();
+        assert_eq!(huge_err.code, ERR_PRESIGNED_UPLOAD_FAILED);
+        assert!(huge_err.message.len() < 512);
+        assert!(!huge_err.message.contains("SECRET_2"));
+
+        // 6) Verify UploadDnsResolver rejects blocked host AND classify_reqwest_upload_error
+        //    preserves PRESIGNED_UPLOAD_URL_REJECTED through reqwest's Error::source() chain!
+        let strict_resolver = UploadDnsResolver::new(false);
+        let name: Name = "localhost".parse().unwrap();
+        let dns_err = strict_resolver
+            .resolve(name)
+            .await
+            .err()
+            .expect("expected DNS rejection");
+        let downcast = dns_err
+            .downcast_ref::<HarnessIpcError>()
+            .expect("DNS error must be downcastable HarnessIpcError");
+        assert_eq!(downcast.code, ERR_PRESIGNED_UPLOAD_URL_REJECTED);
+
+        let dns_client = reqwest::Client::builder()
+            .no_proxy()
+            .dns_resolver(Arc::new(UploadDnsResolver::new(false)))
+            .build()
+            .unwrap();
+        let req_url = Url::parse("https://localhost/upload?Signature=SUPER_SECRET").unwrap();
+        let req_err = dns_client.put(req_url.clone()).send().await.unwrap_err();
+        let classified = classify_reqwest_upload_error(req_err, &req_url);
+        assert_eq!(classified.code, ERR_PRESIGNED_UPLOAD_URL_REJECTED);
+        assert!(!classified.message.contains("SUPER_SECRET"));
     }
 }

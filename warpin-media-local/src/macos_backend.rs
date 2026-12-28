@@ -2,6 +2,8 @@
 //! `ImageIO`, and `PDFKit` (`objc/macos_media.m`).
 
 use std::ffi::{CStr, CString, c_char};
+use std::fs::File;
+use std::io::Read;
 use std::path::Path;
 use std::ptr;
 
@@ -10,6 +12,8 @@ use crate::types::{
     AudioProbe, AudioSlice, ExtractedFrame, MediaBackendKind, PdfVisionProbe, RenderedPdfPage,
     VideoProbe,
 };
+
+const MAX_EXTRACTED_AUDIO_SLICE_BYTES: u64 = 50 * 1024 * 1024; // 50 MiB hard cap
 
 #[repr(C)]
 struct WarpinMacosVideoProbe {
@@ -125,6 +129,15 @@ unsafe extern "C" {
         page_count: u32,
         out_err: *mut *mut c_char,
     ) -> bool;
+
+    #[cfg(test)]
+    fn warpin_macos_synthesize_test_pdf_with_box(
+        out_path_utf8: *const c_char,
+        page_count: u32,
+        width_pt: f64,
+        height_pt: f64,
+        out_err: *mut *mut c_char,
+    ) -> bool;
 }
 
 fn path_to_cstring(path: &Path) -> Result<CString, MediaLocalError> {
@@ -227,17 +240,20 @@ pub fn extract_video_frames_macos(
     }
 
     let mut out = Vec::with_capacity(count);
-    let slice = unsafe { std::slice::from_raw_parts(raw_frames, count) };
-    for f in slice {
-        if !f.jpeg_bytes.is_null() && f.jpeg_len > 0 {
-            let bytes = unsafe { std::slice::from_raw_parts(f.jpeg_bytes, f.jpeg_len) }.to_vec();
-            out.push(ExtractedFrame {
-                timestamp_ms: f.timestamp_ms,
-                width: f.width,
-                height: f.height,
-                media_type: "image/jpeg".to_string(),
-                bytes,
-            });
+    if !raw_frames.is_null() && count > 0 {
+        let slice = unsafe { std::slice::from_raw_parts(raw_frames, count) };
+        for f in slice {
+            if !f.jpeg_bytes.is_null() && f.jpeg_len > 0 {
+                let bytes =
+                    unsafe { std::slice::from_raw_parts(f.jpeg_bytes, f.jpeg_len) }.to_vec();
+                out.push(ExtractedFrame {
+                    timestamp_ms: f.timestamp_ms,
+                    width: f.width,
+                    height: f.height,
+                    media_type: "image/jpeg".to_string(),
+                    bytes,
+                });
+            }
         }
     }
     unsafe { warpin_media_free_frames(raw_frames, count) };
@@ -302,7 +318,7 @@ pub fn extract_audio_window_macos(
         });
     }
 
-    let bytes = std::fs::read(&out_m4a)?;
+    let bytes = read_file_bounded(&out_m4a, MAX_EXTRACTED_AUDIO_SLICE_BYTES)?;
     Ok(AudioSlice {
         start_ms,
         end_ms,
@@ -310,6 +326,26 @@ pub fn extract_audio_window_macos(
         media_type: "audio/mp4".to_string(),
         bytes,
     })
+}
+
+fn read_file_bounded(path: &Path, max_bytes: u64) -> Result<Vec<u8>, MediaLocalError> {
+    let file = File::open(path)?;
+    let meta = file.metadata()?;
+    if meta.len() > max_bytes {
+        return Err(MediaLocalError::FileTooLarge {
+            size_bytes: meta.len(),
+            max_bytes,
+        });
+    }
+    let mut buf = Vec::with_capacity(usize::try_from(meta.len()).unwrap_or(0).min(1024 * 1024));
+    file.take(max_bytes.saturating_add(1)).read_to_end(&mut buf)?;
+    if (buf.len() as u64) > max_bytes {
+        return Err(MediaLocalError::FileTooLarge {
+            size_bytes: buf.len() as u64,
+            max_bytes,
+        });
+    }
+    Ok(buf)
 }
 
 pub fn probe_pdf_macos(path: &Path) -> Result<PdfVisionProbe, MediaLocalError> {
@@ -367,17 +403,20 @@ pub fn render_pdf_pages_macos(
     }
 
     let mut out = Vec::with_capacity(count);
-    let slice = unsafe { std::slice::from_raw_parts(raw_pages, count) };
-    for p in slice {
-        if !p.jpeg_bytes.is_null() && p.jpeg_len > 0 {
-            let bytes = unsafe { std::slice::from_raw_parts(p.jpeg_bytes, p.jpeg_len) }.to_vec();
-            out.push(RenderedPdfPage {
-                page_number: p.page_number,
-                width: p.width,
-                height: p.height,
-                media_type: "image/jpeg".to_string(),
-                bytes,
-            });
+    if !raw_pages.is_null() && count > 0 {
+        let slice = unsafe { std::slice::from_raw_parts(raw_pages, count) };
+        for p in slice {
+            if !p.jpeg_bytes.is_null() && p.jpeg_len > 0 {
+                let bytes =
+                    unsafe { std::slice::from_raw_parts(p.jpeg_bytes, p.jpeg_len) }.to_vec();
+                out.push(RenderedPdfPage {
+                    page_number: p.page_number,
+                    width: p.width,
+                    height: p.height,
+                    media_type: "image/jpeg".to_string(),
+                    bytes,
+                });
+            }
         }
     }
     unsafe { warpin_media_free_pdf_pages(raw_pages, count) };
@@ -420,6 +459,33 @@ pub(crate) fn synthesize_test_pdf(out_path: &Path, page_count: u32) -> Result<()
     let c_out = path_to_cstring(out_path)?;
     let mut err_ptr: *mut c_char = ptr::null_mut();
     let ok = unsafe { warpin_macos_synthesize_test_pdf(c_out.as_ptr(), page_count, &mut err_ptr) };
+    if !ok {
+        return Err(MediaLocalError::MediaProcessingFailed {
+            backend: MediaBackendKind::MacOsNative,
+            detail: take_c_err(err_ptr),
+        });
+    }
+    Ok(())
+}
+
+#[cfg(test)]
+pub(crate) fn synthesize_test_pdf_with_box(
+    out_path: &Path,
+    page_count: u32,
+    width_pt: f64,
+    height_pt: f64,
+) -> Result<(), MediaLocalError> {
+    let c_out = path_to_cstring(out_path)?;
+    let mut err_ptr: *mut c_char = ptr::null_mut();
+    let ok = unsafe {
+        warpin_macos_synthesize_test_pdf_with_box(
+            c_out.as_ptr(),
+            page_count,
+            width_pt,
+            height_pt,
+            &mut err_ptr,
+        )
+    };
     if !ok {
         return Err(MediaLocalError::MediaProcessingFailed {
             backend: MediaBackendKind::MacOsNative,

@@ -20,3 +20,7 @@ tauri::Builder::default()
 ```
 
 Add `"warpin-harness:default"` to your app's capability permissions (e.g. `capabilities/default.json`).
+
+> **Notes for integrators:**
+> - Clipboard helpers (`read_clipboard_payload` / `write_clipboard_text`) in `@warpin/tauri-harness-bridge` are intentionally host-provided (with browser Clipboard API fallback) and are not registered as plugin commands by `warpin-tauri-harness`.
+> - If your Tauri app enables `removeUnusedCommands: true` in `tauri.conf.json`, keep the plugin commands referenced or disable unused-command stripping for `warpin-tauri-harness` because the Cargo package name (`warpin-tauri-harness`) differs from the runtime plugin ACL key (`warpin-harness`).

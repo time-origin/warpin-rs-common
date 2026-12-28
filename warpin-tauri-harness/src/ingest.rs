@@ -595,7 +595,10 @@ pub(crate) fn read_canonical_file_bytes(
     display_name: String,
     effective_max: u64,
 ) -> Result<AuthorizedFileBytes, HarnessIpcError> {
-    let meta = fs::metadata(canonical).map_err(|err| {
+    // Open first and inspect via fstat (`file.metadata()`) to close the stat->open TOCTOU gap.
+    let file = File::open(canonical)
+        .map_err(|err| classify_file_io_error(ERR_FILE_OPEN_FAILED, canonical, &err))?;
+    let meta = file.metadata().map_err(|err| {
         if is_permission_denied_io_error(&err) || err.kind() == std::io::ErrorKind::NotFound {
             classify_file_io_error(ERR_FILE_UNREADABLE, canonical, &err)
         } else {
@@ -618,8 +621,6 @@ pub(crate) fn read_canonical_file_bytes(
         ));
     }
 
-    let file = File::open(canonical)
-        .map_err(|err| classify_file_io_error(ERR_FILE_OPEN_FAILED, canonical, &err))?;
     let mut buffer =
         Vec::with_capacity(usize::try_from(meta.len()).unwrap_or(0).min(1024 * 1024));
     file.take(effective_max.saturating_add(1))
@@ -1064,7 +1065,7 @@ mod tests {
 
         let allowlist = DroppedFileAllowlist::new();
         let canonical = allowlist
-            .record_promise_file(&oversized_promise, Some(promise_dir.clone()))
+            .record_promise_file(&oversized_promise, promise_dir.clone())
             .unwrap();
         assert!(allowlist.contains_canonical(&canonical));
 

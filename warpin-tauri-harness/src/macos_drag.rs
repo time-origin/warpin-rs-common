@@ -157,10 +157,25 @@ fn handle_promised_files_callback(
     raw_paths: &[String],
     cleanup_dir: Option<PathBuf>,
 ) {
+    // Strictly validate that cleanup_dir is a canonical subdirectory under ctx.promise_root!
+    let Ok(canonical_root) = fs::canonicalize(&ctx.promise_root) else {
+        return;
+    };
+    let Some(raw_batch_dir) = cleanup_dir else {
+        return;
+    };
+    let Ok(canonical_batch_dir) = fs::canonicalize(&raw_batch_dir) else {
+        return;
+    };
+    if !canonical_batch_dir.is_dir()
+        || !canonical_batch_dir.starts_with(&canonical_root)
+        || canonical_batch_dir == canonical_root
+    {
+        return;
+    }
+
     let Some(allowlist) = ctx.allowlist.upgrade() else {
-        if let Some(dir) = cleanup_dir {
-            let _ = fs::remove_dir_all(dir);
-        }
+        let _ = fs::remove_dir_all(&canonical_batch_dir);
         return;
     };
 
@@ -168,25 +183,47 @@ fn handle_promised_files_callback(
     let mut accepted = Vec::new();
     for raw in raw_paths {
         let path = Path::new(raw);
-        let Ok(meta) = fs::metadata(path) else {
-            let _ = fs::remove_file(path);
+        let Ok(sym_meta) = fs::symlink_metadata(path) else {
             continue;
         };
-        if !meta.is_file() || meta.len() > max_stream {
-            let _ = fs::remove_file(path);
+
+        // Check whether the entry's own parent lies strictly inside canonical_batch_dir.
+        let parent_inside_batch = path
+            .parent()
+            .and_then(|p| fs::canonicalize(p).ok())
+            .is_some_and(|cp| cp.starts_with(&canonical_batch_dir));
+
+        // NEVER follow symlinks or delete targets outside staging!
+        if sym_meta.file_type().is_symlink() || !sym_meta.is_file() {
+            if parent_inside_batch && sym_meta.file_type().is_symlink() {
+                // Only remove the symlink entry itself inside batchDir; never touch its target!
+                let _ = fs::remove_file(path);
+            }
             continue;
         }
-        if let Some(canonical) = allowlist.record_promise_file(path, cleanup_dir.clone()) {
-            accepted.push(canonical.to_string_lossy().into_owned());
+
+        let Ok(canonical) = fs::canonicalize(path) else {
+            continue;
+        };
+        if !canonical.starts_with(&canonical_batch_dir) {
+            continue;
+        }
+        if sym_meta.len() > max_stream {
+            let _ = fs::remove_file(&canonical);
+            continue;
+        }
+
+        if let Some(tracked_canonical) =
+            allowlist.record_promise_file(&canonical, canonical_batch_dir.clone())
+        {
+            accepted.push(tracked_canonical.to_string_lossy().into_owned());
         } else {
-            let _ = fs::remove_file(path);
+            let _ = fs::remove_file(&canonical);
         }
     }
 
     if accepted.is_empty() {
-        if let Some(dir) = cleanup_dir {
-            let _ = fs::remove_dir(dir);
-        }
+        let _ = fs::remove_dir(&canonical_batch_dir);
         return;
     }
 
@@ -575,6 +612,12 @@ mod tests {
         let huge_file = batch_dir.join("too-big.mp4");
         File::create(&huge_file).unwrap().set_len(2048).unwrap();
 
+        // Symlink inside batch_dir pointing to a victim file outside staging!
+        let victim = tmp.path().join("victim-do-not-delete.txt");
+        fs::write(&victim, b"PRECIOUS-USER-DATA").unwrap();
+        let symlink_escape = batch_dir.join("sneaky.txt");
+        std::os::unix::fs::symlink(&victim, &symlink_escape).unwrap();
+
         let allowlist = DroppedFileAllowlist::new();
         let emitted = Arc::new(Mutex::new(Vec::<NativeDragPayloadEvent>::new()));
         let emitted_clone = Arc::clone(&emitted);
@@ -591,12 +634,16 @@ mod tests {
             &[
                 ok_file.to_string_lossy().into_owned(),
                 huge_file.to_string_lossy().into_owned(),
+                symlink_escape.to_string_lossy().into_owned(),
             ],
             Some(batch_dir.clone()),
         );
 
-        // Oversized promised file must be immediately deleted!
+        // Oversized promised file must be immediately deleted; symlink must be rejected AND victim MUST survive!
         assert!(!huge_file.exists());
+        assert!(!symlink_escape.exists());
+        assert!(victim.exists(), "victim file outside staging MUST NEVER be deleted");
+        assert!(!allowlist.contains_canonical(&fs::canonicalize(&victim).unwrap()));
         assert!(ok_file.exists());
 
         let events = emitted.lock().unwrap();

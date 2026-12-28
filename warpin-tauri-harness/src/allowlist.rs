@@ -62,17 +62,25 @@ pub struct StagedMediaItem {
 #[derive(Clone, Debug)]
 struct TrackedPromiseFile {
     canonical_path: PathBuf,
-    cleanup_dir: Option<PathBuf>,
+    cleanup_dir: PathBuf,
     recorded_at: Instant,
 }
 
 impl TrackedPromiseFile {
     fn delete_from_disk(&self) {
-        let _ = fs::remove_file(&self.canonical_path);
-        if let Some(dir) = &self.cleanup_dir {
-            // Only removes if empty (never touches sibling promised files still in flight).
-            let _ = fs::remove_dir(dir);
+        // Defense in depth: NEVER delete anything outside the canonicalized promise staging batch dir
+        // and NEVER unlink a symlink target outside staging.
+        if !self.canonical_path.starts_with(&self.cleanup_dir) {
+            return;
         }
+        if let Ok(meta) = fs::symlink_metadata(&self.canonical_path)
+            && !meta.file_type().is_symlink()
+            && meta.is_file()
+        {
+            let _ = fs::remove_file(&self.canonical_path);
+        }
+        // Only removes if empty (never touches sibling promised files still in flight).
+        let _ = fs::remove_dir(&self.cleanup_dir);
     }
 }
 
@@ -251,22 +259,37 @@ impl DroppedFileAllowlist {
     }
 
     /// Registers a promised file received into isolated cache staging by a native OS drag hook.
+    /// Rejects symlinks and any path that resolves outside `cleanup_dir`.
     /// The file is automatically deleted when consumed, evicted, expired, or on shutdown.
+    #[cfg_attr(not(any(target_os = "macos", test)), allow(dead_code))]
     pub(crate) fn record_promise_file(
         &self,
         path: &Path,
-        cleanup_dir: Option<PathBuf>,
+        cleanup_dir: PathBuf,
     ) -> Option<PathBuf> {
         self.record_promise_file_at(path, cleanup_dir, Instant::now())
     }
 
+    #[cfg_attr(not(any(target_os = "macos", test)), allow(dead_code))]
     pub(crate) fn record_promise_file_at(
         &self,
         path: &Path,
-        cleanup_dir: Option<PathBuf>,
+        cleanup_dir: PathBuf,
         now: Instant,
     ) -> Option<PathBuf> {
+        let sym_meta = fs::symlink_metadata(path).ok()?;
+        if sym_meta.file_type().is_symlink() || !sym_meta.is_file() {
+            return None;
+        }
+        let canonical_dir = fs::canonicalize(&cleanup_dir).ok()?;
+        if !canonical_dir.is_dir() {
+            return None;
+        }
         let canonical = fs::canonicalize(path).ok()?;
+        if !canonical.starts_with(&canonical_dir) || canonical == canonical_dir {
+            return None;
+        }
+
         let Ok(mut guard) = self.inner.lock() else {
             return None;
         };
@@ -291,7 +314,7 @@ impl DroppedFileAllowlist {
         guard.insert_canonical_path(canonical.clone());
         guard.promise_files.push_back(TrackedPromiseFile {
             canonical_path: canonical.clone(),
-            cleanup_dir,
+            cleanup_dir: canonical_dir,
             recorded_at: now,
         });
         Some(canonical)
@@ -319,6 +342,7 @@ impl DroppedFileAllowlist {
     }
 
     /// Records a bounded, single-use in-memory drag snapshot captured by a native OS drag hook.
+    #[cfg_attr(not(any(target_os = "macos", test)), allow(dead_code))]
     pub(crate) fn record_snapshot(
         &self,
         canonical: PathBuf,
@@ -329,6 +353,7 @@ impl DroppedFileAllowlist {
         self.record_snapshot_at(canonical, file_name, media_type, bytes, Instant::now());
     }
 
+    #[cfg_attr(not(any(target_os = "macos", test)), allow(dead_code))]
     pub(crate) fn record_snapshot_at(
         &self,
         canonical: PathBuf,
@@ -411,6 +436,7 @@ impl DroppedFileAllowlist {
 
     /// Registers bounded in-memory pasteboard media captured by a native OS drag hook and returns
     /// its public descriptor containing the generated `staging_token`.
+    #[cfg_attr(not(any(target_os = "macos", test)), allow(dead_code))]
     pub(crate) fn record_staged_media(
         &self,
         file_name: String,
@@ -420,6 +446,7 @@ impl DroppedFileAllowlist {
         self.record_staged_media_at(file_name, media_type, bytes, Instant::now())
     }
 
+    #[cfg_attr(not(any(target_os = "macos", test)), allow(dead_code))]
     pub(crate) fn record_staged_media_at(
         &self,
         file_name: String,
@@ -651,7 +678,7 @@ mod tests {
         let file1 = dir1.join("feishu.pdf");
         fs::write(&file1, b"%PDF-1.4").unwrap();
         let canonical1 = allowlist
-            .record_promise_file(&file1, Some(dir1.clone()))
+            .record_promise_file(&file1, dir1.clone())
             .unwrap();
         assert!(allowlist.contains_canonical(&canonical1));
         assert!(allowlist.consume_promise_file_if_tracked(&canonical1));
@@ -665,7 +692,7 @@ mod tests {
         let file2 = dir2.join("oversized.mp4");
         fs::write(&file2, b"video").unwrap();
         allowlist
-            .record_promise_file(&file2, Some(dir2.clone()))
+            .record_promise_file(&file2, dir2.clone())
             .unwrap();
         allowlist.evict_paths([&file2]);
         assert!(!file2.exists());
@@ -678,7 +705,7 @@ mod tests {
         let file3 = dir3.join("stale.png");
         fs::write(&file3, b"png").unwrap();
         allowlist
-            .record_promise_file_at(&file3, Some(dir3.clone()), t0)
+            .record_promise_file_at(&file3, dir3.clone(), t0)
             .unwrap();
         // Trigger prune at t0 + 301s
         let dir4 = tmp.path().join("p4");
@@ -686,12 +713,28 @@ mod tests {
         let file4 = dir4.join("fresh.png");
         fs::write(&file4, b"png").unwrap();
         allowlist
-            .record_promise_file_at(&file4, Some(dir4.clone()), t0 + Duration::from_secs(301))
+            .record_promise_file_at(&file4, dir4.clone(), t0 + Duration::from_secs(301))
             .unwrap();
         assert!(!file3.exists());
         assert!(file4.exists());
 
-        // 4) Delete remaining tracked promise files on Drop
+        // 4) Symlink escape inside staging dir MUST be rejected and NEVER touch victim target
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::symlink;
+            let victim = tmp.path().join("victim.txt");
+            fs::write(&victim, b"DO-NOT-DELETE").unwrap();
+            let dir_sym = tmp.path().join("p-sym");
+            fs::create_dir_all(&dir_sym).unwrap();
+            let link = dir_sym.join("escape.txt");
+            symlink(&victim, &link).unwrap();
+
+            assert!(allowlist.record_promise_file(&link, dir_sym.clone()).is_none());
+            assert!(!allowlist.contains_canonical(&fs::canonicalize(&victim).unwrap()));
+            assert!(victim.exists());
+        }
+
+        // 5) Delete remaining tracked promise files on Drop
         drop(allowlist);
         assert!(!file4.exists());
         assert!(!dir4.exists());

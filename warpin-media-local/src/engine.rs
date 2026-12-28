@@ -514,6 +514,11 @@ impl LocalMediaEngine {
                 "video fps must be in (0, {MAX_VIDEO_FPS}]"
             )));
         }
+        if opts.end_time_ms == Some(0) {
+            return Err(MediaLocalError::InvalidWindow(
+                "video end_time_ms must be > 0".to_string(),
+            ));
+        }
         if let (Some(start), Some(end)) = (opts.start_time_ms, opts.end_time_ms)
             && end <= start
         {
@@ -531,6 +536,13 @@ impl LocalMediaEngine {
         let hard_span_ms = ((HARD_VIDEO_MAX_FRAMES as f64 / raw_fps) * 1000.0)
             .floor()
             .max(1000.0) as u64;
+
+        let explicit_both_bounds = opts.start_time_ms.is_some() && opts.end_time_ms.is_some();
+        let max_frames_for_window = if explicit_both_bounds {
+            HARD_VIDEO_MAX_FRAMES
+        } else {
+            DEFAULT_VIDEO_MAX_FRAMES
+        };
 
         let (start_ms, mut end_ms, mut clamped_budget) = match (opts.start_time_ms, opts.end_time_ms)
         {
@@ -568,7 +580,8 @@ impl LocalMediaEngine {
         let want_audio = layers.contains(&VideoLayer::Audio);
         let want_transcript = layers.contains(&VideoLayer::Transcript);
 
-        let timestamps = compute_video_sample_timestamps(start_ms, end_ms, raw_fps, HARD_VIDEO_MAX_FRAMES);
+        let timestamps =
+            compute_video_sample_timestamps(start_ms, end_ms, raw_fps, max_frames_for_window);
         let max_dim = max_dim_for_resolution(opts.media_resolution);
 
         let mut multimodal_parts = Vec::new();
@@ -736,6 +749,11 @@ impl LocalMediaEngine {
         opts: AudioWindowOptions,
         cancel: CancellationToken,
     ) -> Result<ExtractResult, MediaLocalError> {
+        if opts.end_time_ms == Some(0) {
+            return Err(MediaLocalError::InvalidWindow(
+                "audio end_time_ms must be > 0".to_string(),
+            ));
+        }
         if let (Some(start), Some(end)) = (opts.start_time_ms, opts.end_time_ms)
             && end <= start
         {
@@ -944,10 +962,17 @@ impl LocalMediaEngine {
             });
         }
 
+        if let Some(s) = opts.start_page
+            && s > total_pages
+        {
+            return Err(MediaLocalError::InvalidWindow(format!(
+                "document start_page ({s}) exceeds total pages ({total_pages})"
+            )));
+        }
+
         let (start_page, end_page, clamped_budget) = match (opts.start_page, opts.end_page) {
             (None, None) => (1, DEFAULT_DOCUMENT_WINDOW_PAGES.min(total_pages), false),
             (Some(s), None) => {
-                let s = s.min(total_pages);
                 let e = s
                     .saturating_add(DEFAULT_DOCUMENT_WINDOW_PAGES - 1)
                     .min(total_pages);
@@ -959,10 +984,10 @@ impl LocalMediaEngine {
                 (s, e, false)
             }
             (Some(s), Some(e)) => {
-                let s = s.min(total_pages);
+                let requested_end = e.min(total_pages);
                 let capped = s.saturating_add(HARD_DOCUMENT_MAX_PAGES - 1);
-                let budget_hit = e > capped;
-                let final_e = e.min(capped).min(total_pages);
+                let budget_hit = requested_end > capped;
+                let final_e = requested_end.min(capped);
                 (s, final_e, budget_hit)
             }
         };
@@ -1137,7 +1162,9 @@ pub(crate) fn compute_video_sample_timestamps(
 mod tests {
     use super::*;
     use async_trait::async_trait;
+    #[cfg(target_os = "macos")]
     use tempfile::TempDir;
+    #[cfg(target_os = "macos")]
     use warpin_harness_core::MediaResolution;
 
     struct StubTranscriptProvider;
@@ -1172,6 +1199,7 @@ mod tests {
         }
     }
 
+    #[cfg(target_os = "macos")]
     fn write_test_wav(path: &Path, duration_secs: u32, sample_rate: u32) {
         let num_channels: u16 = 1;
         let bits_per_sample: u16 = 16;
@@ -1200,6 +1228,45 @@ mod tests {
             buf.extend_from_slice(&sample.to_le_bytes());
         }
         fs::write(path, buf).unwrap();
+    }
+
+    #[tokio::test]
+    async fn transcript_providers_and_timestamp_budget_math_work_cross_platform() {
+        let slice = AudioSlice {
+            start_ms: 0,
+            end_ms: 1000,
+            format: "m4a".to_string(),
+            media_type: "audio/mp4".to_string(),
+            bytes: vec![1, 2, 3, 4],
+        };
+        let unconfigured = UnconfiguredTranscriptProvider;
+        assert!(!unconfigured.is_configured());
+        let res = unconfigured
+            .transcribe(&slice, CancellationToken::new())
+            .await
+            .unwrap();
+        assert_eq!(res.status, TranscriptStatus::ProviderNotConfigured);
+        assert!(res.segments.is_empty());
+
+        let stub = StubTranscriptProvider;
+        assert!(stub.is_configured());
+        let ok = stub
+            .transcribe(&slice, CancellationToken::new())
+            .await
+            .unwrap();
+        assert_eq!(ok.status, TranscriptStatus::Ok);
+        assert_eq!(ok.segments.len(), 1);
+
+        let default_3fps_span = ((DEFAULT_VIDEO_MAX_FRAMES as f64 / 3.0) * 1000.0).round() as u64;
+        assert_eq!(
+            compute_video_sample_timestamps(0, default_3fps_span, 3.0, DEFAULT_VIDEO_MAX_FRAMES)
+                .len(),
+            DEFAULT_VIDEO_MAX_FRAMES
+        );
+        assert_eq!(
+            compute_video_sample_timestamps(0, 100_000, 24.0, HARD_VIDEO_MAX_FRAMES).len(),
+            HARD_VIDEO_MAX_FRAMES
+        );
     }
 
     #[cfg(target_os = "macos")]
@@ -1266,6 +1333,29 @@ mod tests {
         // Budget clamping: requesting > 600 frames at 24 FPS over 100s clamps cleanly!
         let huge_timestamps = compute_video_sample_timestamps(0, 100_000, 24.0, HARD_VIDEO_MAX_FRAMES);
         assert_eq!(huge_timestamps.len(), HARD_VIDEO_MAX_FRAMES);
+
+        // Default single-bound video window at fps=3.0 must NOT exceed DEFAULT_VIDEO_MAX_FRAMES (60)!
+        let default_3fps_span = ((DEFAULT_VIDEO_MAX_FRAMES as f64 / 3.0) * 1000.0).round() as u64;
+        let default_3fps_ts =
+            compute_video_sample_timestamps(0, default_3fps_span, 3.0, DEFAULT_VIDEO_MAX_FRAMES);
+        assert_eq!(default_3fps_ts.len(), DEFAULT_VIDEO_MAX_FRAMES);
+
+        // Video (None, Some(0)) rejected cleanly!
+        let zero_end = engine
+            .read_file_window(
+                &mp4_path,
+                Some(ReadWindowOptions::Video(VideoWindowOptions {
+                    start_time_ms: None,
+                    end_time_ms: Some(0),
+                    fps: Some(1.0),
+                    layers: vec![VideoLayer::Frames],
+                    media_resolution: MediaResolution::Low,
+                })),
+                CancellationToken::new(),
+            )
+            .await
+            .unwrap_err();
+        assert!(matches!(zero_end, MediaLocalError::InvalidWindow(_)));
 
         // Invalid FPS (> 24) rejected cleanly!
         let bad_fps = engine
@@ -1415,5 +1505,96 @@ mod tests {
         assert_eq!(clamped.multimodal_parts.len(), HARD_DOCUMENT_MAX_PAGES as usize);
         assert_eq!(clamped.structured["budget_clamped"], true);
         assert_eq!(clamped.next_cursor.as_deref(), Some("page:101"));
+
+        // Requesting end_page=200 on a 4-page PDF must NOT overshoot cursor past EOF!
+        let no_overshoot = engine
+            .read_file_window(
+                &pdf_path,
+                Some(ReadWindowOptions::Document(DocumentWindowOptions {
+                    start_page: Some(1),
+                    end_page: Some(200),
+                    layers: vec![DocumentLayer::PageImage],
+                    media_resolution: MediaResolution::Low,
+                })),
+                CancellationToken::new(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(no_overshoot.status, ExtractStatus::Ok);
+        assert!(!no_overshoot.truncated);
+        assert_eq!(no_overshoot.next_cursor, None);
+        assert_eq!(no_overshoot.structured["budget_clamped"], false);
+
+        // Requesting start_page > total_pages returns InvalidWindow instead of looping!
+        let past_eof = engine
+            .read_file_window(
+                &pdf_path,
+                Some(ReadWindowOptions::Document(DocumentWindowOptions {
+                    start_page: Some(5),
+                    end_page: Some(10),
+                    layers: vec![DocumentLayer::PageImage],
+                    media_resolution: MediaResolution::Low,
+                })),
+                CancellationToken::new(),
+            )
+            .await
+            .unwrap_err();
+        assert!(matches!(past_eof, MediaLocalError::InvalidWindow(_)));
+
+        // Giant MediaBox PDF (100_000 x 100_000 pt) MUST clamp strictly to <= 512px at Low!
+        let giant_pdf = tmp.path().join("giant.pdf");
+        macos_backend::synthesize_test_pdf_with_box(&giant_pdf, 1, 100_000.0, 100_000.0).unwrap();
+        let giant_res = engine
+            .read_file_window(
+                &giant_pdf,
+                Some(ReadWindowOptions::Document(DocumentWindowOptions {
+                    start_page: Some(1),
+                    end_page: Some(1),
+                    layers: vec![DocumentLayer::PageImage],
+                    media_resolution: MediaResolution::Low,
+                })),
+                CancellationToken::new(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(giant_res.multimodal_parts.len(), 1);
+        let MultimodalPart::ImageBase64 { width, height, .. } = &giant_res.multimodal_parts[0]
+        else {
+            panic!("expected ImageBase64");
+        };
+        assert!(width.unwrap() <= 512 && height.unwrap() <= 512);
+
+        // Corrupt / 0-byte PDF returns clean error without panic or ObjC abort!
+        let corrupt_pdf = tmp.path().join("corrupt.pdf");
+        fs::write(&corrupt_pdf, b"%PDF-1.4\nGARBAGE-CORRUPT").unwrap();
+        let corrupt_err = engine
+            .read_file_window(
+                &corrupt_pdf,
+                Some(ReadWindowOptions::Document(DocumentWindowOptions {
+                    start_page: Some(1),
+                    end_page: Some(1),
+                    layers: vec![DocumentLayer::PageImage],
+                    media_resolution: MediaResolution::Low,
+                })),
+                CancellationToken::new(),
+            )
+            .await;
+        assert!(corrupt_err.is_err());
+
+        // end_time_ms = Some(0) rejected cleanly on video/audio!
+        let wav_path = tmp.path().join("zero-end.wav");
+        write_test_wav(&wav_path, 1, 44_100);
+        let zero_end = engine
+            .read_file_window(
+                &wav_path,
+                Some(ReadWindowOptions::Audio(AudioWindowOptions {
+                    start_time_ms: None,
+                    end_time_ms: Some(0),
+                })),
+                CancellationToken::new(),
+            )
+            .await
+            .unwrap_err();
+        assert!(matches!(zero_end, MediaLocalError::InvalidWindow(_)));
     }
 }
