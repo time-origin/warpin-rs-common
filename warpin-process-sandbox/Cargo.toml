@@ -1,0 +1,50 @@
+[package]
+name = "warpin-process-sandbox"
+version = "0.1.0"
+edition.workspace = true
+license.workspace = true
+authors.workspace = true
+repository.workspace = true
+description = "Isolated process-group sandbox runner with 2 MiB UTF-8-safe ring logs, loopback-guarded readiness probes, macOS Seatbelt write guardrails, and sub-2s process-tree cleanup"
+readme = "README.md"
+keywords = ["sandbox", "process", "seatbelt", "ring-buffer", "harness"]
+categories = ["os", "development-tools", "asynchronous"]
+include = ["src/**", "tests/**", "Cargo.toml", "LICENSE", "README.md"]
+
+[dependencies]
+chrono.workspace = true
+regex = "1.13"
+reqwest = { version = "0.13", default-features = false }
+serde.workspace = true
+serde_json.workspace = true
+tempfile.workspace = true
+thiserror.workspace = true
+tokio = { workspace = true, features = [
+    "io-util",
+    "macros",
+    "net",
+    "process",
+    "rt",
+    "rt-multi-thread",
+    "sync",
+    "time",
+] }
+tokio-util.workspace = true
+tracing.workspace = true
+url.workspace = true
+uuid.workspace = true
+
+[target.'cfg(unix)'.dependencies]
+libc = "0.2"
+
+[target.'cfg(windows)'.dependencies]
+windows-sys = { version = "0.52", features = [
+    "Win32_Foundation",
+    "Win32_Security",
+    "Win32_System_Diagnostics_ToolHelp",
+    "Win32_System_JobObjects",
+    "Win32_System_Threading",
+] }
+
+[dev-dependencies]
+axum.workspace = true

@@ -30,6 +30,8 @@ members = [
     "warpin-tauri-os-permissions",
     "warpin-os-permissions-ffi",
     "warpin-code-tools",
+    "warpin-process-sandbox",
+    "warpin-ui-observer",
 ]
 
 [workspace.package]
@@ -117,6 +119,8 @@ warpin-os-permissions = { path = "warpin-os-permissions", version = "0.1.0" }
 warpin-tauri-os-permissions = { path = "warpin-tauri-os-permissions", version = "0.1.0" }
 warpin-os-permissions-ffi = { path = "warpin-os-permissions-ffi", version = "0.1.0" }
 warpin-code-tools = { path = "warpin-code-tools", version = "0.2.0" }
+warpin-process-sandbox = { path = "warpin-process-sandbox", version = "0.1.0" }
+warpin-ui-observer = { path = "warpin-ui-observer", version = "0.1.0" }
 
 # Protocol adapters retain their distinct delivery semantics.
 rumqttc = { version = "0.25.1", default-features = false, features = ["use-native-tls"] }

@@ -1,0 +1,7 @@
+# warpin-ui-observer
+
+Pure Rust UI observation and controlled interaction engine with strict security boundaries:
+
+- **Pure Rust CDP Web Observer (`web_cdp`)**: Auto-discovers Chrome/Chromium/Edge (or `WARPIN_CHROME_BIN`), manages isolated headless browser sessions per `session_key` with process-group cleanup on `Drop`, strictly restricts URLs to loopback `http://127.0.0.1:*` / `http://localhost:*`, captures bounded interactive DOM summaries (<= 120 nodes / 16 KiB), console errors, failed network requests, layout warnings, compressed PNG screenshots (<= 2 MiB), and controlled web actions (`Click`, `Fill`, `PressKey`, `Scroll`, `WaitForSelector`, `Navigate`, `EvalReadonly`).
+- **PID-Bound macOS Native Window & Accessibility Observer (`native_macos`)**: Checks macOS `ScreenRecording` and `Accessibility` via `warpin-os-permissions` (returning structured `ERR_OS_PERMISSION_REQUIRED` + `PermissionGuide` when missing — never bypassing TCC), strictly filters `CGWindowListCopyWindowInfo` by caller-supplied `allowed_pids` (zero full-screen fallback!), captures single-window PNGs via `ScreenCaptureKit` / CoreGraphics, reads bounded `AXUIElement` trees with mandatory `AXSecureTextField` value redaction (`"[REDACTED]"`), and performs scoped `AXPress` / `SetValue` actions.
+- **Cross-platform ready**: Non-macOS targets compile cleanly via `native_stub` returning `ERR_PLATFORM_NOT_SUPPORTED`.
