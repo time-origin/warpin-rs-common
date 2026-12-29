@@ -1,11 +1,11 @@
 use axum::http::StatusCode;
-use axum::response::Html;
+use axum::response::{Html, Redirect};
 use axum::routing::get;
 use axum::Router;
 use tokio::net::TcpListener;
 use warpin_ui_observer::{
-    ERR_NON_LOOPBACK_URL_FORBIDDEN, ResolutionTier, Viewport, WebActionSpec, WebCdpObserver,
-    WebProbeSpec, WebUiAction, discover_browser_binary, validate_loopback_url,
+    ERR_NON_LOOPBACK_URL_FORBIDDEN, ERR_UI_ACTION_FAILED, ResolutionTier, Viewport, WebActionSpec,
+    WebCdpObserver, WebProbeSpec, WebUiAction, discover_browser_binary, validate_loopback_url,
 };
 
 #[cfg(target_os = "macos")]
@@ -244,6 +244,7 @@ async fn real_headless_chrome_cdp_probe_console_500_click_and_png_validation() {
   <div style="width: 1800px; height: 40px; background: #eee;">Wide overflow banner</div>
   <h1>Fixture Page</h1>
   <input id="name-input" type="text" placeholder="Enter name" />
+  <input id="pw-input" type="password" value="TOP_SECRET_PASSWORD_999" />
   <button id="action-btn">Click Me</button>
   <div id="status">idle</div>
   <script>
@@ -263,6 +264,14 @@ async fn real_headless_chrome_cdp_probe_console_500_click_and_png_validation() {
         .route(
             "/api/fail",
             get(|| async { (StatusCode::INTERNAL_SERVER_ERROR, "boom") }),
+        )
+        .route(
+            "/redirect-external",
+            get(|| async { Redirect::temporary("http://example.com/") }),
+        )
+        .route(
+            "/redirect-imds",
+            get(|| async { Redirect::temporary("http://169.254.169.254/latest/meta-data/") }),
         );
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let addr = listener.local_addr().unwrap();
@@ -314,6 +323,16 @@ async fn real_headless_chrome_cdp_probe_console_500_click_and_png_validation() {
             .iter()
             .any(|el| el.selector == "#action-btn"),
         "expected #action-btn in DOM summary: {:?}",
+        probe.dom_summary.elements
+    );
+    // Password field value MUST never leak into DOM summary.
+    assert!(
+        probe
+            .dom_summary
+            .elements
+            .iter()
+            .all(|el| !el.text.contains("TOP_SECRET_PASSWORD_999")),
+        "password input value leaked into DOM summary: {:?}",
         probe.dom_summary.elements
     );
     assert!(
@@ -395,6 +414,76 @@ async fn real_headless_chrome_cdp_probe_console_500_click_and_png_validation() {
         eval_res.eval_result.and_then(|v| v.as_str().map(str::to_string)),
         Some("clicked:warpin".to_string())
     );
+
+    // EvalReadonly must reject side-effectful JS via CDP `throwOnSideEffect: true`.
+    let side_effect_err = observer
+        .perform_web_action(WebActionSpec {
+            session_key: "cdp-e2e".into(),
+            url: None,
+            action: WebUiAction::EvalReadonly {
+                expression: "document.title = 'mutated'".into(),
+            },
+            wait_after_ms: 50,
+            capture_after: false,
+            resolution: ResolutionTier::Low,
+        })
+        .await
+        .unwrap_err();
+    assert_eq!(side_effect_err.code(), ERR_UI_ACTION_FAILED);
+
+    // Non-finite Scroll coordinates must be rejected.
+    let nan_scroll_err = observer
+        .perform_web_action(WebActionSpec {
+            session_key: "cdp-e2e".into(),
+            url: None,
+            action: WebUiAction::Scroll {
+                x: Some(f64::NAN),
+                y: Some(0.0),
+                selector: None,
+            },
+            wait_after_ms: 50,
+            capture_after: false,
+            resolution: ResolutionTier::Low,
+        })
+        .await
+        .unwrap_err();
+    assert_eq!(nan_scroll_err.code(), ERR_UI_ACTION_FAILED);
+
+    // HTTP 302 redirect from loopback to external domain or cloud IMDS MUST be blocked pre-flight!
+    for redir_path in ["/redirect-external", "/redirect-imds"] {
+        let redir_err = observer
+            .probe_web(WebProbeSpec {
+                session_key: "cdp-e2e".into(),
+                url: format!("http://127.0.0.1:{}{}", addr.port(), redir_path),
+                viewport: Viewport::default(),
+                wait_ms: 200,
+                capture_screenshot: false,
+                full_page: false,
+                resolution: ResolutionTier::Low,
+            })
+            .await
+            .unwrap_err();
+        assert_eq!(
+            redir_err.code(),
+            ERR_NON_LOOPBACK_URL_FORBIDDEN,
+            "expected pre-flight block on {redir_path}, got {redir_err:?}"
+        );
+    }
+
+    // Session stays clean after blocked redirect and can still probe valid loopback pages.
+    let recovery = observer
+        .probe_web(WebProbeSpec {
+            session_key: "cdp-e2e".into(),
+            url: base_url,
+            viewport: Viewport::default(),
+            wait_ms: 150,
+            capture_screenshot: false,
+            full_page: false,
+            resolution: ResolutionTier::Low,
+        })
+        .await
+        .unwrap();
+    assert_eq!(recovery.title, "Warpin CDP Fixture");
 
     assert!(observer.stop_session("cdp-e2e").await);
     server.abort();

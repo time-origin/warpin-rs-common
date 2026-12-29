@@ -1,11 +1,12 @@
-//! Thread-safe [`SandboxProcessManager`] with process-group lifecycle, concurrency caps,
-//! isolated environments, ephemeral port allocation, ring logs, readiness probes, and Drop cleanup.
+//! Thread-safe [`SandboxProcessManager`] with atomic concurrency-slot reservation,
+//! process-group lifecycle, orphan-tree tracking, isolated environments, ephemeral port
+//! allocation, ring logs, readiness probes, and safe `Drop` cleanup.
 
 use std::collections::{BTreeMap, HashMap};
 use std::net::TcpListener;
 use std::path::PathBuf;
 use std::process::Stdio;
-use std::sync::{Arc, Mutex, RwLock, Weak};
+use std::sync::{Arc, Mutex, Weak};
 use std::time::Duration;
 
 use chrono::Utc;
@@ -218,6 +219,11 @@ struct ProcessRuntimeStatus {
     state: ProcessState,
     exit_code: Option<i32>,
     ended_at_ms: Option<i64>,
+    /// `true` once the direct child process has been waited/reaped via `child.wait()`.
+    root_reaped: bool,
+    /// `true` once both the root child and all process-group descendants are confirmed dead.
+    /// Prevents double-signalling recycled PIDs while ensuring orphaned grandchildren are cleaned.
+    tree_cleaned: bool,
 }
 
 struct ManagedProcess {
@@ -244,10 +250,16 @@ struct ManagedProcess {
 
 impl ManagedProcess {
     fn snapshot_status(&self) -> ProcessRuntimeStatus {
-        *self
-            .status
+        self.status
             .lock()
-            .expect("managed process status mutex poisoned")
+            .map(|g| *g)
+            .unwrap_or(ProcessRuntimeStatus {
+                state: ProcessState::Stopped,
+                exit_code: None,
+                ended_at_ms: Some(now_ms()),
+                root_reaped: true,
+                tree_cleaned: true,
+            })
     }
 
     fn uptime_ms(&self, status: ProcessRuntimeStatus) -> u64 {
@@ -276,25 +288,139 @@ impl ManagedProcess {
     }
 }
 
+#[derive(Default)]
+struct ProcessTable {
+    processes: HashMap<String, Arc<ManagedProcess>>,
+    in_flight_global: usize,
+    in_flight_by_session: HashMap<String, usize>,
+}
+
 struct SandboxProcessManagerInner {
     limits: SandboxLimits,
-    processes: RwLock<HashMap<String, Arc<ManagedProcess>>>,
+    table: Mutex<ProcessTable>,
+}
+
+/// RAII reservation guard eliminating TOCTOU concurrency races before spawning an OS process.
+struct ConcurrencySlotGuard {
+    inner: Arc<SandboxProcessManagerInner>,
+    session_key: String,
+    active: bool,
+}
+
+impl ConcurrencySlotGuard {
+    fn acquire(
+        inner: Arc<SandboxProcessManagerInner>,
+        session_key: &str,
+    ) -> Result<Self, SandboxError> {
+        let mut table = inner
+            .table
+            .lock()
+            .map_err(|_| SandboxError::Internal("process table mutex poisoned".to_string()))?;
+
+        let mut global_active = table.in_flight_global;
+        let mut session_active = table
+            .in_flight_by_session
+            .get(session_key)
+            .copied()
+            .unwrap_or(0);
+
+        for proc_rec in table.processes.values() {
+            if !proc_rec.snapshot_status().tree_cleaned {
+                global_active += 1;
+                if proc_rec.session_key == session_key {
+                    session_active += 1;
+                }
+            }
+        }
+
+        if session_active >= inner.limits.max_concurrent_processes {
+            return Err(SandboxError::ConcurrencyLimitExceeded(format!(
+                "session '{session_key}' reached max concurrent processes ({})",
+                inner.limits.max_concurrent_processes
+            )));
+        }
+        let global_cap = inner.limits.effective_global_limit();
+        if global_active >= global_cap {
+            return Err(SandboxError::ConcurrencyLimitExceeded(format!(
+                "global max concurrent processes ({global_cap}) reached"
+            )));
+        }
+
+        table.in_flight_global += 1;
+        *table
+            .in_flight_by_session
+            .entry(session_key.to_string())
+            .or_insert(0) += 1;
+        drop(table);
+
+        Ok(Self {
+            inner,
+            session_key: session_key.to_string(),
+            active: true,
+        })
+    }
+
+    fn commit(mut self, process_id: String, managed: Arc<ManagedProcess>) -> Result<(), SandboxError> {
+        let mut table = self
+            .inner
+            .table
+            .lock()
+            .map_err(|_| SandboxError::Internal("process table mutex poisoned".to_string()))?;
+        release_in_flight_locked(&mut table, &self.session_key);
+        self.active = false;
+        evict_oldest_finished_locked(&mut table.processes);
+        table.processes.insert(process_id, managed);
+        Ok(())
+    }
+}
+
+impl Drop for ConcurrencySlotGuard {
+    fn drop(&mut self) {
+        if self.active
+            && let Ok(mut table) = self.inner.table.lock()
+        {
+            release_in_flight_locked(&mut table, &self.session_key);
+            self.active = false;
+        }
+    }
+}
+
+fn release_in_flight_locked(table: &mut ProcessTable, session_key: &str) {
+    table.in_flight_global = table.in_flight_global.saturating_sub(1);
+    if let Some(count) = table.in_flight_by_session.get_mut(session_key) {
+        *count = count.saturating_sub(1);
+        if *count == 0 {
+            table.in_flight_by_session.remove(session_key);
+        }
+    }
 }
 
 impl Drop for SandboxProcessManagerInner {
     fn drop(&mut self) {
-        if let Ok(map) = self.processes.read() {
-            for proc_rec in map.values() {
+        if let Ok(table) = self.table.lock() {
+            for proc_rec in table.processes.values() {
                 proc_rec.lifecycle_cancel.cancel();
-                let status = proc_rec.snapshot_status();
-                if status.state.is_active() {
+                let (needs_cleanup, root_reaped) = match proc_rec.status.lock() {
+                    Ok(st) => (!st.tree_cleaned, st.root_reaped),
+                    Err(_) => (false, true),
+                };
+                if needs_cleanup {
                     #[cfg(windows)]
                     if let Ok(mut job_guard) = proc_rec.windows_job.lock()
                         && let Some(job) = job_guard.take()
                     {
                         job.terminate();
                     }
-                    kill_process_tree_sync(proc_rec.pid, proc_rec.pgid);
+                    kill_process_tree_sync(proc_rec.pid, proc_rec.pgid, root_reaped);
+                    if let Ok(mut st) = proc_rec.status.lock() {
+                        st.tree_cleaned = true;
+                        if st.state.is_active() {
+                            st.state = ProcessState::Stopped;
+                        }
+                        if st.ended_at_ms.is_none() {
+                            st.ended_at_ms = Some(now_ms());
+                        }
+                    }
                 }
             }
         }
@@ -303,7 +429,7 @@ impl Drop for SandboxProcessManagerInner {
 
 /// Thread-safe, `Clone`able sandbox process-group manager.
 ///
-/// Dropping the last handle synchronously terminates all still-running managed process groups.
+/// Dropping the last handle synchronously terminates all still-uncleaned managed process trees.
 #[derive(Clone)]
 pub struct SandboxProcessManager {
     inner: Arc<SandboxProcessManagerInner>,
@@ -321,7 +447,7 @@ impl SandboxProcessManager {
         Self {
             inner: Arc::new(SandboxProcessManagerInner {
                 limits: limits.normalized(),
-                processes: RwLock::new(HashMap::new()),
+                table: Mutex::new(ProcessTable::default()),
             }),
         }
     }
@@ -334,34 +460,9 @@ impl SandboxProcessManager {
     pub async fn start(&self, spec: SandboxSpawnSpec) -> Result<ProcessHandleInfo, SandboxError> {
         validate_spawn_spec(&spec)?;
 
-        // Enforce per-session and global concurrency caps before allocating resources.
-        {
-            let map = self.inner.processes.read().map_err(|_| {
-                SandboxError::Internal("process table RwLock poisoned".to_string())
-            })?;
-            let mut global_active = 0usize;
-            let mut session_active = 0usize;
-            for proc_rec in map.values() {
-                if proc_rec.snapshot_status().state.is_active() {
-                    global_active += 1;
-                    if proc_rec.session_key == spec.session_key {
-                        session_active += 1;
-                    }
-                }
-            }
-            if session_active >= self.inner.limits.max_concurrent_processes {
-                return Err(SandboxError::ConcurrencyLimitExceeded(format!(
-                    "session '{}' reached max concurrent processes ({})",
-                    spec.session_key, self.inner.limits.max_concurrent_processes
-                )));
-            }
-            let global_cap = self.inner.limits.effective_global_limit();
-            if global_active >= global_cap {
-                return Err(SandboxError::ConcurrencyLimitExceeded(format!(
-                    "global max concurrent processes ({global_cap}) reached"
-                )));
-            }
-        }
+        // Atomically reserve a concurrency slot BEFORE allocating ports, tempdirs, or spawning.
+        let slot_guard =
+            ConcurrencySlotGuard::acquire(Arc::clone(&self.inner), &spec.session_key)?;
 
         let allocated_port = if spec.allocate_port {
             Some(allocate_ephemeral_loopback_port()?)
@@ -396,7 +497,10 @@ impl SandboxProcessManager {
                 let profile_path =
                     materialize_seatbelt_profile(&profile_spec, real_home.as_deref())?;
                 let mut c = Command::new(crate::seatbelt::MACOS_SANDBOX_EXEC_BIN);
-                c.arg("-f").arg(profile_path).arg(&spec.program).args(&spec.args);
+                c.arg("-f")
+                    .arg(profile_path)
+                    .arg(&spec.program)
+                    .args(&spec.args);
                 c
             }
         };
@@ -420,7 +524,6 @@ impl SandboxProcessManager {
             std::fs::create_dir_all(&iso_home).map_err(|err| {
                 SandboxError::SpawnFailed(format!("failed to create isolated HOME: {err}"))
             })?;
-            // Preserve default Cargo/Rustup/Pnpm locations if not already set in env.
             if let Some(ref host_home) = real_home {
                 if std::env::var_os("CARGO_HOME").is_none() {
                     let default_cargo = host_home.join(".cargo");
@@ -478,6 +581,8 @@ impl SandboxProcessManager {
             state: ProcessState::Running,
             exit_code: None,
             ended_at_ms: None,
+            root_reaped: false,
+            tree_cleaned: false,
         }));
         let exit_notify = Arc::new(Notify::new());
         let io_done_notify = Arc::new(Notify::new());
@@ -505,33 +610,7 @@ impl SandboxProcessManager {
             windows_job: Mutex::new(windows_job),
         });
 
-        // Double-check cap under write lock to prevent concurrent start races.
-        {
-            let mut map = self.inner.processes.write().map_err(|_| {
-                SandboxError::Internal("process table RwLock poisoned".to_string())
-            })?;
-            let mut global_active = 0usize;
-            let mut session_active = 0usize;
-            for existing in map.values() {
-                if existing.snapshot_status().state.is_active() {
-                    global_active += 1;
-                    if existing.session_key == spec.session_key {
-                        session_active += 1;
-                    }
-                }
-            }
-            if session_active >= self.inner.limits.max_concurrent_processes
-                || global_active >= self.inner.limits.effective_global_limit()
-            {
-                let _ = child.start_kill();
-                kill_process_tree_sync(pid, pgid);
-                return Err(SandboxError::ConcurrencyLimitExceeded(
-                    "concurrent process cap exceeded under parallel start".to_string(),
-                ));
-            }
-            evict_oldest_finished_locked(&mut map);
-            map.insert(process_id.clone(), Arc::clone(&managed));
-        }
+        slot_guard.commit(process_id.clone(), Arc::clone(&managed))?;
 
         // Spawn async stdout & stderr readers feeding the bounded ring buffer.
         let stdout_handle = stdout.map(|pipe| {
@@ -547,7 +626,8 @@ impl SandboxProcessManager {
             })
         });
 
-        // Spawn reaper task so exited children never become zombies.
+        // Spawn reaper task so exited children never become zombies; keep `tree_cleaned = false`
+        // if background grandchildren survive parent exit so stop/stop_session/Drop/watchdog reap them.
         {
             let status_reap = Arc::clone(&status);
             let exit_notify_reap = Arc::clone(&exit_notify);
@@ -557,8 +637,11 @@ impl SandboxProcessManager {
                 let wait_res = child.wait().await;
                 let code = wait_res.ok().and_then(|st| st.code());
 
-                // Mark exited immediately so probes wake up without delay.
+                let still_has_pgid_descendants =
+                    !enumerate_descendant_pids(pid, pgid, true).is_empty();
+
                 if let Ok(mut guard) = status_reap.lock() {
+                    guard.root_reaped = true;
                     if guard.state.is_active() {
                         guard.state = ProcessState::Exited;
                     }
@@ -568,11 +651,15 @@ impl SandboxProcessManager {
                     if guard.ended_at_ms.is_none() {
                         guard.ended_at_ms = Some(now_ms());
                     }
+                    if !still_has_pgid_descendants {
+                        guard.tree_cleaned = true;
+                    }
                 }
-                cancel_reap.cancel();
+                if !still_has_pgid_descendants {
+                    cancel_reap.cancel();
+                }
                 exit_notify_reap.notify_waiters();
 
-                // Allow readers to drain buffered output (bounded so leaked grandchild fds cannot hang).
                 let drain = async {
                     if let Some(h) = stdout_handle {
                         let _ = h.await;
@@ -587,7 +674,7 @@ impl SandboxProcessManager {
         }
 
         // Spawn max-lifetime watchdog using a Weak reference so dropping the last caller handle
-        // immediately runs `Drop` on `SandboxProcessManagerInner` instead of leaking a strong cycle.
+        // immediately runs `Drop` on `SandboxProcessManagerInner`.
         let effective_lifetime = spec
             .max_lifetime_secs
             .unwrap_or(self.inner.limits.max_lifetime_secs)
@@ -603,7 +690,7 @@ impl SandboxProcessManager {
                         if let Some(inner) = weak_inner.upgrade() {
                             let mgr = SandboxProcessManager { inner };
                             if let Ok(proc_rec) = mgr.lookup(&pid_for_watchdog)
-                                && proc_rec.snapshot_status().state.is_active()
+                                && !proc_rec.snapshot_status().tree_cleaned
                             {
                                 let _ = mgr.stop_internal(&proc_rec, false, ProcessState::TimedOut).await;
                             }
@@ -682,6 +769,8 @@ impl SandboxProcessManager {
                         state: ProcessState::Exited,
                         exit_code: None,
                         ended_at_ms: None,
+                        root_reaped: true,
+                        tree_cleaned: true,
                     });
                 ProcessExitSnapshot {
                     exited: !st.state.is_active(),
@@ -693,6 +782,8 @@ impl SandboxProcessManager {
     }
 
     /// Stops `process_id` and its entire descendant process tree within <= 2s.
+    ///
+    /// Idempotent: short-circuits with zero OS signals once the process tree is already cleaned.
     pub async fn stop(
         &self,
         process_id: &str,
@@ -710,6 +801,18 @@ impl SandboxProcessManager {
         terminal_state: ProcessState,
     ) -> Result<ProcessStopOutcome, SandboxError> {
         let _guard = proc_rec.stop_lock.lock().await;
+        let initial = proc_rec.snapshot_status();
+        if initial.tree_cleaned {
+            return Ok(ProcessStopOutcome {
+                process_id: proc_rec.process_id.clone(),
+                stopped: true,
+                exit_code: initial.exit_code,
+                killed_pids_count: 0,
+                forced_sigkill: false,
+                duration_ms: 0,
+            });
+        }
+
         proc_rec.lifecycle_cancel.cancel();
 
         #[cfg(windows)]
@@ -724,14 +827,14 @@ impl SandboxProcessManager {
             proc_rec.pgid,
             self.inner.limits.stop_grace_ms,
             force,
+            initial.root_reaped,
             Arc::clone(&proc_rec.exit_notify),
         )
         .await;
 
-        // Give the reaper task a tiny moment to store exit status if it just finished.
-        if proc_rec.snapshot_status().state.is_active() {
+        if !proc_rec.snapshot_status().root_reaped {
             let _ =
-                tokio::time::timeout(Duration::from_millis(50), proc_rec.exit_notify.notified())
+                tokio::time::timeout(Duration::from_millis(80), proc_rec.exit_notify.notified())
                     .await;
         }
 
@@ -740,6 +843,9 @@ impl SandboxProcessManager {
                 .status
                 .lock()
                 .map_err(|_| SandboxError::Internal("status mutex poisoned".to_string()))?;
+            if kill_res.remaining_pids.is_empty() {
+                st.tree_cleaned = true;
+            }
             if (st.state.is_active() || st.state == ProcessState::Exited)
                 && (kill_res.killed_pids_count > 0 || st.state.is_active())
             {
@@ -752,7 +858,6 @@ impl SandboxProcessManager {
         };
         proc_rec.exit_notify.notify_waiters();
 
-        // Clean up isolated temp directory once the tree is fully terminated.
         if kill_res.remaining_pids.is_empty()
             && let Ok(mut dir_guard) = proc_rec._sandbox_dir.lock()
         {
@@ -769,12 +874,13 @@ impl SandboxProcessManager {
         })
     }
 
-    /// Stops all active processes belonging to `session_key` concurrently.
+    /// Stops all active or uncleaned process trees belonging to `session_key` concurrently.
     pub async fn stop_session(&self, session_key: &str) -> Vec<ProcessStopOutcome> {
-        let targets: Vec<Arc<ManagedProcess>> = match self.inner.processes.read() {
-            Ok(map) => map
+        let targets: Vec<Arc<ManagedProcess>> = match self.inner.table.lock() {
+            Ok(table) => table
+                .processes
                 .values()
-                .filter(|p| p.session_key == session_key && p.snapshot_status().state.is_active())
+                .filter(|p| p.session_key == session_key && !p.snapshot_status().tree_cleaned)
                 .cloned()
                 .collect(),
             Err(_) => Vec::new(),
@@ -798,12 +904,13 @@ impl SandboxProcessManager {
         outcomes
     }
 
-    /// Stops every active managed process across all sessions.
+    /// Stops every active or uncleaned managed process tree across all sessions.
     pub async fn stop_all(&self) -> Vec<ProcessStopOutcome> {
-        let targets: Vec<Arc<ManagedProcess>> = match self.inner.processes.read() {
-            Ok(map) => map
+        let targets: Vec<Arc<ManagedProcess>> = match self.inner.table.lock() {
+            Ok(table) => table
+                .processes
                 .values()
-                .filter(|p| p.snapshot_status().state.is_active())
+                .filter(|p| !p.snapshot_status().tree_cleaned)
                 .cloned()
                 .collect(),
             Err(_) => Vec::new(),
@@ -829,8 +936,9 @@ impl SandboxProcessManager {
 
     /// Lists managed processes, optionally filtered by `session_key`, sorted newest first.
     pub fn list(&self, session_key: Option<&str>) -> Vec<ProcessSummary> {
-        let mut rows: Vec<ProcessSummary> = match self.inner.processes.read() {
-            Ok(map) => map
+        let mut rows: Vec<ProcessSummary> = match self.inner.table.lock() {
+            Ok(table) => table
+                .processes
                 .values()
                 .filter(|p| session_key.is_none_or(|sk| p.session_key == sk))
                 .map(|p| p.summary())
@@ -847,18 +955,28 @@ impl SandboxProcessManager {
     }
 
     /// Returns all currently live PIDs belonging to `process_id`'s root PID, descendants, and PGID.
+    ///
+    /// Returns an empty list once the process tree has been fully cleaned (preventing recycled-PID matches).
     pub fn descendant_pids(&self, process_id: &str) -> Result<Vec<u32>, SandboxError> {
         let proc_rec = self.lookup(process_id)?;
-        Ok(enumerate_descendant_pids(proc_rec.pid, proc_rec.pgid))
+        let st = proc_rec.snapshot_status();
+        if st.tree_cleaned {
+            return Ok(Vec::new());
+        }
+        Ok(enumerate_descendant_pids(
+            proc_rec.pid,
+            proc_rec.pgid,
+            st.root_reaped,
+        ))
     }
 
     fn lookup(&self, process_id: &str) -> Result<Arc<ManagedProcess>, SandboxError> {
-        let map = self
+        let table = self
             .inner
-            .processes
-            .read()
-            .map_err(|_| SandboxError::Internal("process table RwLock poisoned".to_string()))?;
-        map.get(process_id).cloned().ok_or_else(|| {
+            .table
+            .lock()
+            .map_err(|_| SandboxError::Internal("process table mutex poisoned".to_string()))?;
+        table.processes.get(process_id).cloned().ok_or_else(|| {
             SandboxError::ProcessNotFound(format!("unknown process_id '{process_id}'"))
         })
     }
@@ -940,7 +1058,7 @@ fn evict_oldest_finished_locked(map: &mut HashMap<String, Arc<ManagedProcess>>) 
         .iter()
         .filter_map(|(id, p)| {
             let st = p.snapshot_status();
-            if !st.state.is_active() {
+            if st.tree_cleaned && !st.state.is_active() {
                 Some((id.clone(), st.ended_at_ms.unwrap_or(p.started_at_ms)))
             } else {
                 None

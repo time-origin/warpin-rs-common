@@ -19,7 +19,8 @@ pub use web_cdp::{
     MAX_DOM_SUMMARY_BYTES, MAX_DOM_SUMMARY_NODES, MAX_SCREENSHOT_BYTES, NetworkFailure, Rect,
     ResolutionTier, Viewport, WebActionResult, WebActionSpec, WebCdpObserver, WebPageMetrics,
     WebProbeResult, WebProbeSpec, WebUiAction, compress_and_bound_png, discover_browser_binary,
-    enforce_dom_summary_caps, parse_devtools_ws_url, validate_loopback_url,
+    enforce_dom_summary_caps, is_allowed_cdp_fetch_url, parse_devtools_ws_url,
+    validate_loopback_url,
 };
 
 #[cfg(target_os = "macos")]

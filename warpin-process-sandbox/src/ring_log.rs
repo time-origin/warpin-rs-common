@@ -5,6 +5,11 @@ use std::collections::VecDeque;
 use regex::Regex;
 use serde::{Deserialize, Serialize};
 
+/// Accounted memory overhead per stored [`LogEntry`] so empty/tiny lines cannot OOM the buffer.
+pub const ENTRY_OVERHEAD_BYTES: usize = 64;
+/// Maximum number of entries returned in a single [`RingLogBuffer::read`] call.
+pub const MAX_ENTRIES_PER_READ: usize = 2048;
+
 /// Stream origin of a captured log entry.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -76,12 +81,22 @@ pub fn truncate_utf8_suffix(input: &str, max_bytes: usize) -> &str {
     &input[start..]
 }
 
+fn entry_accounted_bytes(text_len: usize) -> usize {
+    text_len.saturating_add(ENTRY_OVERHEAD_BYTES)
+}
+
 /// Fixed-capacity FIFO ring buffer for stdout/stderr entries.
+///
+/// Tracks both payload byte length (`current_bytes`) and total accounted memory including
+/// [`ENTRY_OVERHEAD_BYTES`] per entry (`accounted_bytes`) so streams of empty or 1-byte lines
+/// cannot grow memory without bound.
 #[derive(Debug)]
 pub struct RingLogBuffer {
     capacity_bytes: usize,
     current_bytes: usize,
+    accounted_bytes: usize,
     dropped_bytes: u64,
+    dropped_entries: u64,
     next_seq: u64,
     entries: VecDeque<LogEntry>,
 }
@@ -92,7 +107,9 @@ impl RingLogBuffer {
         Self {
             capacity_bytes: capacity_bytes.max(256),
             current_bytes: 0,
+            accounted_bytes: 0,
             dropped_bytes: 0,
+            dropped_entries: 0,
             next_seq: 1,
             entries: VecDeque::new(),
         }
@@ -102,12 +119,33 @@ impl RingLogBuffer {
         self.capacity_bytes
     }
 
+    /// Payload bytes currently retained across all entries.
     pub const fn current_bytes(&self) -> usize {
         self.current_bytes
     }
 
+    /// Accounted memory bytes (payload + per-entry struct overhead) currently retained.
+    pub const fn accounted_bytes(&self) -> usize {
+        self.accounted_bytes
+    }
+
+    /// Number of retained entries currently in the ring buffer.
+    pub fn len(&self) -> usize {
+        self.entries.len()
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.entries.is_empty()
+    }
+
+    /// Total payload bytes evicted or trimmed due to capacity enforcement.
     pub const fn dropped_bytes(&self) -> u64 {
         self.dropped_bytes
+    }
+
+    /// Total entries evicted due to capacity enforcement.
+    pub const fn dropped_entries(&self) -> u64 {
+        self.dropped_entries
     }
 
     pub fn earliest_cursor(&self) -> u64 {
@@ -120,24 +158,31 @@ impl RingLogBuffer {
         self.next_seq
     }
 
-    /// Appends a log entry, evicting oldest entries when capacity is exceeded.
+    /// Appends a log entry, evicting oldest entries when capacity (including per-entry overhead)
+    /// is exceeded.
     ///
-    /// If `text` alone exceeds the buffer's total capacity, its UTF-8-safe suffix is kept and
-    /// the discarded prefix byte length is added to [`Self::dropped_bytes`].
+    /// If `text` alone exceeds the buffer's maximum payload budget, its UTF-8-safe suffix is kept
+    /// and the discarded prefix byte length is added to [`Self::dropped_bytes`].
     pub fn push(&mut self, stream: LogStream, mut text: String, timestamp_ms: i64) -> u64 {
-        if text.len() > self.capacity_bytes {
-            let kept = truncate_utf8_suffix(&text, self.capacity_bytes).to_owned();
+        let max_single_payload = self.capacity_bytes.saturating_sub(ENTRY_OVERHEAD_BYTES);
+        if text.len() > max_single_payload {
+            let kept = truncate_utf8_suffix(&text, max_single_payload).to_owned();
             let discarded = text.len().saturating_sub(kept.len());
             self.dropped_bytes = self.dropped_bytes.saturating_add(discarded as u64);
             text = kept;
         }
 
-        let incoming_len = text.len();
-        while self.current_bytes + incoming_len > self.capacity_bytes {
+        let incoming_payload = text.len();
+        let incoming_accounted = entry_accounted_bytes(incoming_payload);
+
+        while self.accounted_bytes.saturating_add(incoming_accounted) > self.capacity_bytes {
             if let Some(evicted) = self.entries.pop_front() {
-                let evicted_len = evicted.text.len();
-                self.current_bytes = self.current_bytes.saturating_sub(evicted_len);
-                self.dropped_bytes = self.dropped_bytes.saturating_add(evicted_len as u64);
+                let evicted_payload = evicted.text.len();
+                let evicted_accounted = entry_accounted_bytes(evicted_payload);
+                self.current_bytes = self.current_bytes.saturating_sub(evicted_payload);
+                self.accounted_bytes = self.accounted_bytes.saturating_sub(evicted_accounted);
+                self.dropped_bytes = self.dropped_bytes.saturating_add(evicted_payload as u64);
+                self.dropped_entries = self.dropped_entries.saturating_add(1);
             } else {
                 break;
             }
@@ -145,7 +190,8 @@ impl RingLogBuffer {
 
         let seq = self.next_seq;
         self.next_seq = self.next_seq.saturating_add(1);
-        self.current_bytes += incoming_len;
+        self.current_bytes = self.current_bytes.saturating_add(incoming_payload);
+        self.accounted_bytes = self.accounted_bytes.saturating_add(incoming_accounted);
         self.entries.push_back(LogEntry {
             seq,
             stream,
@@ -155,7 +201,8 @@ impl RingLogBuffer {
         seq
     }
 
-    /// Reads entries starting at `seq >= cursor.unwrap_or(0)` up to `max_bytes`.
+    /// Reads entries starting at `seq >= cursor.unwrap_or(0)` up to `max_bytes` (accounting for
+    /// empty/short line overhead and a strict per-read entry cap).
     pub fn read(
         &self,
         cursor: Option<u64>,
@@ -165,6 +212,8 @@ impl RingLogBuffer {
         let earliest_cursor = self.earliest_cursor();
         let start_seq = cursor.unwrap_or(0);
         let budget = max_bytes.max(1);
+        // Bound entry count so empty lines cannot bypass byte budgets with massive JSON arrays.
+        let max_entries = (budget / 16).clamp(1, MAX_ENTRIES_PER_READ);
 
         let mut out = Vec::new();
         let mut used_bytes = 0usize;
@@ -179,8 +228,15 @@ impl RingLogBuffer {
                 continue;
             }
 
-            let entry_len = entry.text.len();
-            if used_bytes + entry_len > budget {
+            if out.len() >= max_entries {
+                next_cursor = entry.seq;
+                truncated = true;
+                break;
+            }
+
+            // Charge at least 1 byte for empty lines so they consume read budget.
+            let entry_cost = entry.text.len().max(1);
+            if used_bytes.saturating_add(entry_cost) > budget {
                 if out.is_empty() {
                     // Guarantee forward progress even when a single entry exceeds `max_bytes`.
                     let clipped = truncate_utf8_prefix(&entry.text, budget).to_owned();
@@ -196,7 +252,7 @@ impl RingLogBuffer {
                 break;
             }
 
-            used_bytes += entry_len;
+            used_bytes = used_bytes.saturating_add(entry_cost);
             out.push(entry.clone());
         }
 
@@ -299,13 +355,11 @@ impl Utf8LineDecoder {
                     }
                     match err.error_len() {
                         Some(invalid_len) => {
-                            // Genuine invalid UTF-8 byte sequence: replace with U+FFFD and advance.
                             self.push_valid_str("\u{FFFD}", &mut emit);
                             let drain_end = valid_up_to + invalid_len;
                             self.pending_utf8.drain(..drain_end);
                         }
                         None => {
-                            // Incomplete multi-byte UTF-8 sequence at end of chunk: retain up to 3 bytes.
                             if valid_up_to > 0 {
                                 self.pending_utf8.drain(..valid_up_to);
                             }
@@ -363,16 +417,16 @@ mod tests {
     fn ring_buffer_overflow_cjk_preserves_utf8_and_monotonic_cursor() {
         let cap = 2 * 1024 * 1024; // 2 MiB
         let mut ring = RingLogBuffer::new(cap);
-        let unit = "日志行-中文测试-🚀-".repeat(20); // ~520 bytes per line, multi-byte CJK + emoji
+        let unit = "日志行-中文测试-🚀-".repeat(20);
         let mut total_pushed = 0u64;
 
-        // Push > 3.5 MiB so buffer overflows well past 2 MiB.
         for i in 0..7500u64 {
             let line = format!("[{i:05}] {unit}");
             total_pushed += line.len() as u64;
             ring.push(LogStream::Stdout, line, 1_700_000_000_000 + i as i64);
         }
 
+        assert!(ring.accounted_bytes() <= cap);
         assert!(ring.current_bytes() <= cap);
         assert!(ring.dropped_bytes() > 0);
         assert_eq!(
@@ -381,8 +435,7 @@ mod tests {
         );
         assert!(ring.earliest_cursor() > 1);
 
-        // Drain everything via monotonic cursor continuation in 32 KiB slices.
-        let mut cursor = Some(1u64); // stale cursor from before eviction
+        let mut cursor = Some(1u64);
         let mut seen_seqs = Vec::new();
         loop {
             let slice = ring.read(cursor, 32 * 1024, LogStreamFilter::All);
@@ -407,10 +460,39 @@ mod tests {
         assert_eq!(*seen_seqs.first().unwrap(), ring.earliest_cursor());
         assert_eq!(*seen_seqs.last().unwrap(), ring.next_seq() - 1);
 
-        // Reading again from caught-up cursor returns empty without advancing backwards.
         let tail_poll = ring.read(Some(ring.next_seq()), 32 * 1024, LogStreamFilter::All);
         assert!(tail_poll.entries.is_empty());
         assert_eq!(tail_poll.next_cursor, ring.next_seq());
+    }
+
+    #[test]
+    fn empty_and_one_byte_lines_cannot_oom_buffer_or_bypass_read_cap() {
+        let cap = 64 * 1024;
+        let mut ring = RingLogBuffer::new(cap);
+        for i in 0..50_000i64 {
+            ring.push(LogStream::Stdout, String::new(), i);
+        }
+        assert!(ring.accounted_bytes() <= cap);
+        assert!(ring.len() <= cap / ENTRY_OVERHEAD_BYTES);
+        assert!(ring.dropped_entries() > 48_000);
+        assert!(ring.earliest_cursor() > 48_000);
+
+        // Reading with tiny 256-byte budget must strictly bound returned empty entries.
+        let slice = ring.read(None, 256, LogStreamFilter::All);
+        assert!(slice.entries.len() <= 16);
+        assert!(slice.truncated);
+
+        // Also test 1-byte lines.
+        let mut ring_1b = RingLogBuffer::new(cap);
+        for i in 0..50_000i64 {
+            ring_1b.push(LogStream::Stdout, "x".to_string(), i);
+        }
+        assert!(ring_1b.accounted_bytes() <= cap);
+        assert!(ring_1b.len() <= cap / (ENTRY_OVERHEAD_BYTES + 1));
+        assert_eq!(
+            ring_1b.current_bytes() as u64 + ring_1b.dropped_bytes(),
+            50_000
+        );
     }
 
     #[test]
@@ -425,7 +507,6 @@ mod tests {
             assert!(sample.ends_with(suff));
         }
 
-        // Feed 1 byte at a time across multi-byte UTF-8 boundaries.
         let raw = "第一行中文\r\n第二行🚀完成\n最后一行".as_bytes();
         let mut decoder = Utf8LineDecoder::new(1024);
         let mut lines = Vec::new();
@@ -439,12 +520,11 @@ mod tests {
     #[test]
     fn single_oversized_entry_truncates_safely_on_read_and_push() {
         let mut ring = RingLogBuffer::new(256);
-        let big = "中".repeat(200); // 600 bytes > 256 byte capacity
+        let big = "中".repeat(200);
         ring.push(LogStream::Stderr, big, 100);
-        assert!(ring.current_bytes() <= 256);
+        assert!(ring.accounted_bytes() <= 256);
         assert!(ring.dropped_bytes() > 0);
 
-        // Request tiny 10-byte read slice: should truncate cleanly on UTF-8 char boundary (9 bytes = 3 CJK chars).
         let slice = ring.read(None, 10, LogStreamFilter::Stderr);
         assert_eq!(slice.entries.len(), 1);
         assert_eq!(slice.entries[0].text, "中中中");

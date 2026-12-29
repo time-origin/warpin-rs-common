@@ -27,8 +27,8 @@ pub use probe::{
     validate_loopback_http_url,
 };
 pub use ring_log::{
-    LogEntry, LogStream, LogStreamFilter, RingLogBuffer, RingLogSlice, truncate_utf8_prefix,
-    truncate_utf8_suffix,
+    ENTRY_OVERHEAD_BYTES, LogEntry, LogStream, LogStreamFilter, MAX_ENTRIES_PER_READ,
+    RingLogBuffer, RingLogSlice, truncate_utf8_prefix, truncate_utf8_suffix,
 };
 pub use seatbelt::{
     IsolationMode, MACOS_SANDBOX_EXEC_BIN, SeatbeltProfileSpec, build_seatbelt_profile,

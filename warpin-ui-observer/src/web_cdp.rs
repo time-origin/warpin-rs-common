@@ -1,5 +1,6 @@
 //! Pure Rust Chrome DevTools Protocol (CDP) headless web observer with strict loopback guard,
-//! isolated browser session pooling, bounded DOM summary, console/network diagnostics, and PNG capture.
+//! pre-flight CDP `Fetch` request/redirect blocking, proxy isolation, RAII browser cleanup,
+//! bounded DOM summary, console/network diagnostics, and PNG capture.
 
 use std::collections::HashMap;
 use std::io::Cursor;
@@ -37,6 +38,17 @@ pub const MAX_DOM_SUMMARY_BYTES: usize = 16 * 1024;
 pub const MAX_DIAGNOSTIC_EVENTS: usize = 200;
 
 const PNG_MAGIC: &[u8; 8] = b"\x89PNG\r\n\x1a\n";
+
+const PROXY_ENV_VARS: &[&str] = &[
+    "HTTP_PROXY",
+    "http_proxy",
+    "HTTPS_PROXY",
+    "https_proxy",
+    "ALL_PROXY",
+    "all_proxy",
+    "NO_PROXY",
+    "no_proxy",
+];
 
 /// Screenshot resolution tier controlling maximum encoded width.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
@@ -96,7 +108,7 @@ pub struct ConsoleMessage {
     pub timestamp_ms: Option<i64>,
 }
 
-/// Failed network request (`Network.loadingFailed` or HTTP status >= 400).
+/// Failed network request (`Network.loadingFailed`, HTTP status >= 400, or blocked non-loopback).
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct NetworkFailure {
     pub url: String,
@@ -299,6 +311,11 @@ pub fn validate_loopback_url(raw_url: &str) -> Result<Url, UiObserverError> {
     Ok(parsed)
 }
 
+/// Returns `true` if a CDP `Fetch.requestPaused` URL is allowed to leave the browser.
+pub fn is_allowed_cdp_fetch_url(raw_url: &str) -> bool {
+    raw_url == "about:blank" || validate_loopback_url(raw_url).is_ok()
+}
+
 /// Discovers a locally installed Chromium-family browser binary (respecting `WARPIN_CHROME_BIN`).
 pub fn discover_browser_binary() -> Result<PathBuf, UiObserverError> {
     if let Ok(override_path) = std::env::var("WARPIN_CHROME_BIN") {
@@ -322,7 +339,6 @@ pub fn discover_browser_binary() -> Result<PathBuf, UiObserverError> {
         }
     }
 
-    // Fallback: search PATH for standard Chromium binaries.
     if let Some(path_var) = std::env::var_os("PATH") {
         let names: &[&str] = if cfg!(windows) {
             &["chrome.exe", "chromium.exe", "msedge.exe"]
@@ -415,7 +431,6 @@ pub fn enforce_dom_summary_caps(mut summary: DomSummary) -> DomSummary {
         summary.truncated = true;
     }
 
-    // Also clamp individual text snippets so one verbose node cannot blow the budget.
     for el in &mut summary.elements {
         if el.text.len() > 200 {
             let mut end = 200;
@@ -508,13 +523,14 @@ struct TrackedRequest {
     resource_type: Option<String>,
 }
 
-/// Stateful parser for CDP Runtime/Network/Page events (unit-testable completely offline).
+/// Stateful parser for CDP Runtime/Network/Page/Fetch events (unit-testable completely offline).
 #[derive(Debug, Default)]
 pub struct CdpEventCollector {
     pub console_errors: Vec<ConsoleMessage>,
     pub failed_requests: Vec<NetworkFailure>,
     pub main_document_status: Option<u16>,
     pub saw_load_event: bool,
+    pub blocked_navigation_url: Option<String>,
     pending_requests: HashMap<String, TrackedRequest>,
 }
 
@@ -524,6 +540,7 @@ impl CdpEventCollector {
         self.failed_requests.clear();
         self.main_document_status = None;
         self.saw_load_event = false;
+        self.blocked_navigation_url = None;
         self.pending_requests.clear();
     }
 
@@ -742,23 +759,62 @@ fn extract_stack_location(stack: Option<&Value>) -> (Option<String>, Option<i64>
 
 type CdpWs = WebSocketStream<MaybeTlsStream<TcpStream>>;
 
-struct BrowserSession {
+/// RAII process-group guard ensuring mid-launch cancellations kill all headless Chrome children
+/// while post-reap `Drop` never double-signals a recycled PID.
+struct BrowserProcessGuard {
     child: Child,
     pid: u32,
     pgid: u32,
+    terminated: bool,
+}
+
+impl BrowserProcessGuard {
+    fn new(child: Child, pid: u32) -> Self {
+        Self {
+            child,
+            pid,
+            pgid: pid,
+            terminated: false,
+        }
+    }
+
+    fn is_alive(&mut self) -> bool {
+        if self.terminated {
+            return false;
+        }
+        matches!(self.child.try_wait(), Ok(None))
+    }
+
+    async fn shutdown_async(&mut self) {
+        if self.terminated {
+            return;
+        }
+        kill_browser_group_sync(self.pid, self.pgid);
+        let _ = self.child.kill().await;
+        let _ = self.child.wait().await;
+        self.terminated = true;
+    }
+}
+
+impl Drop for BrowserProcessGuard {
+    fn drop(&mut self) {
+        if !self.terminated {
+            kill_browser_group_sync(self.pid, self.pgid);
+            let _ = self.child.start_kill();
+            self.terminated = true;
+        }
+    }
+}
+
+struct BrowserSession {
+    proc_guard: BrowserProcessGuard,
     _user_data_dir: TempDir,
     ws: CdpWs,
     page_session_id: String,
     next_cmd_id: u64,
     collector: CdpEventCollector,
     current_url: String,
-}
-
-impl Drop for BrowserSession {
-    fn drop(&mut self) {
-        kill_browser_group_sync(self.pid, self.pgid);
-        let _ = self.child.start_kill();
-    }
+    broken: bool,
 }
 
 impl BrowserSession {
@@ -773,6 +829,11 @@ impl BrowserSession {
             })?;
 
         let mut cmd = Command::new(browser_bin);
+        // Strip host proxy env variables so Chrome cannot bypass loopback restrictions via a proxy.
+        for var in PROXY_ENV_VARS {
+            cmd.env_remove(var);
+        }
+
         cmd.arg(format!("--user-data-dir={}", user_data_dir.path().display()))
             .arg("--headless=new")
             .arg("--remote-debugging-port=0")
@@ -783,13 +844,15 @@ impl BrowserSession {
             .arg("--disable-sync")
             .arg("--disable-extensions")
             .arg("--mute-audio")
+            .arg("--no-proxy-server")
+            .arg("--proxy-bypass-list=*")
             .arg("--host-resolver-rules=MAP * ~NOTFOUND, EXCLUDE localhost, EXCLUDE 127.0.0.1")
             .arg("--window-size=1280,800")
             .arg("about:blank")
             .stdin(Stdio::null())
             .stdout(Stdio::null())
             .stderr(Stdio::piped())
-            .kill_on_drop(true);
+            .kill_on_drop(false);
 
         #[cfg(unix)]
         cmd.process_group(0);
@@ -803,40 +866,31 @@ impl BrowserSession {
         let pid = child.id().ok_or_else(|| {
             UiObserverError::CdpProtocol("headless browser exited before PID was read".to_string())
         })?;
-        let pgid = pid;
-
         let stderr = child.stderr.take().ok_or_else(|| {
-            kill_browser_group_sync(pid, pgid);
+            kill_browser_group_sync(pid, pid);
             UiObserverError::CdpProtocol("failed to capture browser stderr".to_string())
         })?;
 
-        let ws_url = match read_devtools_ws_url(stderr, Duration::from_secs(15)).await {
-            Ok(url) => url,
-            Err(err) => {
-                kill_browser_group_sync(pid, pgid);
-                let _ = child.kill().await;
-                return Err(err);
-            }
-        };
+        // Immediately wrap in RAII guard so any error OR async task cancellation kills `-pgid`.
+        let proc_guard = BrowserProcessGuard::new(child, pid);
+
+        let ws_url = read_devtools_ws_url(stderr, Duration::from_secs(15)).await?;
 
         let (ws, _) = connect_async(&ws_url).await.map_err(|err| {
-            kill_browser_group_sync(pid, pgid);
             UiObserverError::CdpProtocol(format!("CDP WebSocket connect to '{ws_url}' failed: {err}"))
         })?;
 
         let mut session = Self {
-            child,
-            pid,
-            pgid,
+            proc_guard,
             _user_data_dir: user_data_dir,
             ws,
             page_session_id: String::new(),
             next_cmd_id: 1,
             collector: CdpEventCollector::default(),
             current_url: "about:blank".to_string(),
+            broken: false,
         };
 
-        // Create and attach a dedicated flattened page target over the Browser WS.
         let created = session
             .send_raw_command(
                 None,
@@ -884,6 +938,16 @@ impl BrowserSession {
         session
             .send_page_command("DOM.enable", json!({}), Duration::from_secs(5))
             .await?;
+        // Pre-flight request & redirect gate: intercept every outbound request before it leaves Chrome.
+        session
+            .send_page_command(
+                "Fetch.enable",
+                json!({
+                    "patterns": [{ "urlPattern": "*", "requestStage": "Request" }]
+                }),
+                Duration::from_secs(5),
+            )
+            .await?;
 
         Ok(session)
     }
@@ -897,6 +961,76 @@ impl BrowserSession {
         let sid = self.page_session_id.clone();
         self.send_raw_command(Some(&sid), method, params, timeout)
             .await
+    }
+
+    async fn handle_incoming_event(&mut self, parsed: &Value) -> Result<(), UiObserverError> {
+        if parsed.get("method").and_then(Value::as_str) == Some("Fetch.requestPaused") {
+            let params = parsed.get("params").unwrap_or(&Value::Null);
+            if let Some(req_id) = params.get("requestId").and_then(Value::as_str) {
+                let url = params
+                    .pointer("/request/url")
+                    .and_then(Value::as_str)
+                    .unwrap_or("");
+                let method = params
+                    .pointer("/request/method")
+                    .and_then(Value::as_str)
+                    .map(str::to_string);
+                let resource_type = params
+                    .get("resourceType")
+                    .and_then(Value::as_str)
+                    .map(str::to_string);
+                let sid = parsed
+                    .get("sessionId")
+                    .and_then(Value::as_str)
+                    .unwrap_or(&self.page_session_id)
+                    .to_string();
+
+                let ack_id = self.next_cmd_id;
+                self.next_cmd_id = self.next_cmd_id.saturating_add(1);
+
+                let reply = if is_allowed_cdp_fetch_url(url) {
+                    json!({
+                        "id": ack_id,
+                        "sessionId": sid,
+                        "method": "Fetch.continueRequest",
+                        "params": { "requestId": req_id },
+                    })
+                } else {
+                    if matches!(resource_type.as_deref(), Some("Document"))
+                        && self.collector.blocked_navigation_url.is_none()
+                    {
+                        self.collector.blocked_navigation_url = Some(url.to_string());
+                    }
+                    if self.collector.failed_requests.len() < MAX_DIAGNOSTIC_EVENTS {
+                        self.collector.failed_requests.push(NetworkFailure {
+                            url: url.to_string(),
+                            method,
+                            status: None,
+                            error_text: "blocked non-loopback request by loopback policy"
+                                .to_string(),
+                            resource_type,
+                        });
+                    }
+                    json!({
+                        "id": ack_id,
+                        "sessionId": sid,
+                        "method": "Fetch.failRequest",
+                        "params": {
+                            "requestId": req_id,
+                            "errorReason": "BlockedByClient",
+                        },
+                    })
+                };
+
+                if let Ok(text) = serde_json::to_string(&reply) {
+                    let _ = self.ws.send(Message::Text(text.into())).await;
+                }
+            }
+            return Ok(());
+        }
+
+        self.collector.handle_cdp_event(parsed);
+        Ok(())
     }
 
     async fn send_raw_command(
@@ -963,19 +1097,22 @@ impl BrowserSession {
                         }
                         return Ok(parsed.get("result").cloned().unwrap_or(Value::Null));
                     }
-                    self.collector.handle_cdp_event(&parsed);
+                    self.handle_incoming_event(&parsed).await?;
                 }
                 Some(Ok(Message::Ping(data))) => {
                     let _ = self.ws.send(Message::Pong(data)).await;
                 }
-                Some(Ok(Message::Pong(_))) | Some(Ok(Message::Frame(_))) => {}
-                Some(Ok(Message::Binary(_))) => {}
+                Some(Ok(Message::Pong(_)))
+                | Some(Ok(Message::Frame(_)))
+                | Some(Ok(Message::Binary(_))) => {}
                 Some(Ok(Message::Close(_))) | None => {
+                    self.broken = true;
                     return Err(UiObserverError::CdpProtocol(
                         "CDP WebSocket connection closed unexpectedly".to_string(),
                     ));
                 }
                 Some(Err(err)) => {
+                    self.broken = true;
                     return Err(UiObserverError::CdpProtocol(format!(
                         "CDP WebSocket read error: {err}"
                     )));
@@ -987,7 +1124,10 @@ impl BrowserSession {
     async fn drain_events(&mut self, duration: Duration, stop_on_load: bool) {
         let deadline = Instant::now() + duration;
         loop {
-            if stop_on_load && self.collector.saw_load_event {
+            if stop_on_load
+                && (self.collector.saw_load_event
+                    || self.collector.blocked_navigation_url.is_some())
+            {
                 break;
             }
             let remaining = deadline.saturating_duration_since(Instant::now());
@@ -997,7 +1137,7 @@ impl BrowserSession {
             match tokio::time::timeout(remaining, self.ws.next()).await {
                 Ok(Some(Ok(Message::Text(txt)))) => {
                     if let Ok(parsed) = serde_json::from_str::<Value>(txt.as_str()) {
-                        self.collector.handle_cdp_event(&parsed);
+                        let _ = self.handle_incoming_event(&parsed).await;
                     }
                 }
                 Ok(Some(Ok(Message::Ping(data)))) => {
@@ -1007,6 +1147,17 @@ impl BrowserSession {
                 _ => break,
             }
         }
+    }
+
+    async fn reset_to_about_blank(&mut self) {
+        self.current_url = "about:blank".to_string();
+        let _ = self
+            .send_page_command(
+                "Page.navigate",
+                json!({ "url": "about:blank" }),
+                Duration::from_secs(3),
+            )
+            .await;
     }
 
     async fn capture_png(
@@ -1041,17 +1192,21 @@ impl BrowserSession {
         Ok(bounded)
     }
 
-    async fn eval_value(&mut self, expression: &str) -> Result<Value, UiObserverError> {
+    async fn eval_value_opts(
+        &mut self,
+        expression: &str,
+        throw_on_side_effect: bool,
+    ) -> Result<Value, UiObserverError> {
+        let mut params = json!({
+            "expression": expression,
+            "returnByValue": true,
+            "awaitPromise": !throw_on_side_effect,
+        });
+        if throw_on_side_effect {
+            params["throwOnSideEffect"] = Value::Bool(true);
+        }
         let res = self
-            .send_page_command(
-                "Runtime.evaluate",
-                json!({
-                    "expression": expression,
-                    "returnByValue": true,
-                    "awaitPromise": true,
-                }),
-                Duration::from_secs(10),
-            )
+            .send_page_command("Runtime.evaluate", params, Duration::from_secs(10))
             .await?;
         if let Some(exc) = res.get("exceptionDetails") {
             let text = exc
@@ -1067,9 +1222,14 @@ impl BrowserSession {
             .unwrap_or(Value::Null))
     }
 
+    async fn eval_value(&mut self, expression: &str) -> Result<Value, UiObserverError> {
+        self.eval_value_opts(expression, false).await
+    }
+
     async fn navigate_loopback(&mut self, url: &str) -> Result<(), UiObserverError> {
         let validated = validate_loopback_url(url)?;
         self.collector.saw_load_event = false;
+        self.collector.blocked_navigation_url = None;
         let nav = self
             .send_page_command(
                 "Page.navigate",
@@ -1077,22 +1237,38 @@ impl BrowserSession {
                 Duration::from_secs(15),
             )
             .await?;
+        if let Some(blocked) = self.collector.blocked_navigation_url.take() {
+            self.reset_to_about_blank().await;
+            return Err(UiObserverError::NonLoopbackUrlForbidden(format!(
+                "blocked non-loopback navigation/redirect to '{blocked}'"
+            )));
+        }
         if let Some(err_text) = nav.get("errorText").and_then(Value::as_str)
             && !err_text.is_empty()
         {
+            if err_text.contains("ERR_BLOCKED_BY_CLIENT") {
+                self.reset_to_about_blank().await;
+                return Err(UiObserverError::NonLoopbackUrlForbidden(format!(
+                    "navigation blocked by loopback policy: {err_text}"
+                )));
+            }
             return Err(UiObserverError::CdpProtocol(format!(
                 "Page.navigate failed: {err_text}"
             )));
         }
         self.drain_events(Duration::from_secs(10), true).await;
+        if let Some(blocked) = self.collector.blocked_navigation_url.take() {
+            self.reset_to_about_blank().await;
+            return Err(UiObserverError::NonLoopbackUrlForbidden(format!(
+                "blocked non-loopback navigation/redirect to '{blocked}'"
+            )));
+        }
         self.current_url = validated.to_string();
         Ok(())
     }
 
     async fn shutdown(mut self) {
-        kill_browser_group_sync(self.pid, self.pgid);
-        let _ = self.child.kill().await;
-        let _ = self.child.wait().await;
+        self.proc_guard.shutdown_async().await;
     }
 }
 
@@ -1121,7 +1297,6 @@ async fn read_devtools_ws_url(
             }
             Ok(Ok(_)) => {
                 if let Some(ws) = parse_devtools_ws_url(&line) {
-                    // Drain stderr in background so browser never blocks on full stderr pipe.
                     tokio::spawn(async move {
                         let mut sink = String::new();
                         while let Ok(n) = reader.read_line(&mut sink).await {
@@ -1153,16 +1328,20 @@ async fn read_devtools_ws_url(
 
 #[cfg(unix)]
 fn kill_browser_group_sync(pid: u32, pgid: u32) {
-    if pgid > 1 {
-        // SAFETY: Negative pgid signals the isolated headless browser process group created via `process_group(0)`.
+    if let Ok(pgid_t) = libc::pid_t::try_from(pgid)
+        && pgid_t > 1
+    {
+        // SAFETY: `pgid_t > 1`, so `-pgid_t` signals only our isolated headless browser process group.
         unsafe {
-            let _ = libc::kill(-(pgid as libc::pid_t), libc::SIGKILL);
+            let _ = libc::kill(-pgid_t, libc::SIGKILL);
         }
     }
-    if pid > 1 {
-        // SAFETY: `pid` is the headless browser process we spawned.
+    if let Ok(pid_t) = libc::pid_t::try_from(pid)
+        && pid_t > 1
+    {
+        // SAFETY: `pid_t > 1` is the headless browser process we spawned.
         unsafe {
-            let _ = libc::kill(pid as libc::pid_t, libc::SIGKILL);
+            let _ = libc::kill(pid_t, libc::SIGKILL);
         }
     }
 }
@@ -1222,10 +1401,9 @@ impl WebCdpObserver {
 
         let mut map = self.inner.sessions.lock().await;
         if let Some(existing) = map.get(session_key) {
-            // Check whether the cached browser process is still alive; evict and relaunch if exited.
             let alive = {
                 let mut guard = existing.lock().await;
-                matches!(guard.child.try_wait(), Ok(None))
+                !guard.broken && guard.proc_guard.is_alive()
             };
             if alive {
                 return Ok(Arc::clone(existing));
@@ -1243,7 +1421,10 @@ impl WebCdpObserver {
         let bin = discover_browser_binary()?;
         let session = BrowserSession::launch(&bin).await?;
         if let Ok(mut pgids) = self.inner.active_pgids.lock() {
-            pgids.insert(session_key.to_string(), (session.pid, session.pgid));
+            pgids.insert(
+                session_key.to_string(),
+                (session.proc_guard.pid, session.proc_guard.pgid),
+            );
         }
         let arc = Arc::new(AsyncMutex::new(session));
         map.insert(session_key.to_string(), Arc::clone(&arc));
@@ -1266,8 +1447,7 @@ impl WebCdpObserver {
                 }
                 Err(still_shared) => {
                     let mut guard = still_shared.lock().await;
-                    kill_browser_group_sync(guard.pid, guard.pgid);
-                    let _ = guard.child.kill().await;
+                    guard.proc_guard.shutdown_async().await;
                 }
             }
             true
@@ -1322,17 +1502,26 @@ impl WebCdpObserver {
                 .drain_events(Duration::from_millis(wait_ms), false)
                 .await;
         }
+        if let Some(blocked) = session.collector.blocked_navigation_url.take() {
+            session.reset_to_about_blank().await;
+            return Err(UiObserverError::NonLoopbackUrlForbidden(format!(
+                "blocked non-loopback navigation/redirect to '{blocked}'"
+            )));
+        }
 
         let snapshot = session.eval_value(DOM_SUMMARY_JS).await?;
         let final_url = snapshot
             .get("finalUrl")
             .and_then(Value::as_str)
-            .unwrap_or(validated_url.as_str())
+            .ok_or_else(|| {
+                UiObserverError::CdpProtocol("DOM snapshot missing finalUrl".to_string())
+            })?
             .to_string();
 
-        // Defense-in-depth: block exfiltrating content if loopback page redirected externally.
-        if final_url != "about:blank" {
-            validate_loopback_url(&final_url)?;
+        // Defense-in-depth: reset parked page to about:blank before returning error on forbidden final_url.
+        if let Err(err) = validate_loopback_url(&final_url) {
+            session.reset_to_about_blank().await;
+            return Err(err);
         }
         session.current_url = final_url.clone();
 
@@ -1431,6 +1620,11 @@ impl WebCdpObserver {
                     detail = format!("clicked selector '{sel}' at ({px:.1}, {py:.1})");
                     (px, py)
                 } else if let (Some(px), Some(py)) = (x, y) {
+                    if !px.is_finite() || !py.is_finite() {
+                        return Err(UiObserverError::UiActionFailed(
+                            "Click coordinates must be finite numbers".to_string(),
+                        ));
+                    }
                     detail = format!("clicked coordinates ({px:.1}, {py:.1})");
                     (px, py)
                 } else {
@@ -1539,6 +1733,11 @@ impl WebCdpObserver {
                 } else {
                     let tx = x.unwrap_or(0.0);
                     let ty = y.unwrap_or(0.0);
+                    if !tx.is_finite() || !ty.is_finite() {
+                        return Err(UiObserverError::UiActionFailed(
+                            "Scroll coordinates must be finite numbers".to_string(),
+                        ));
+                    }
                     let expr = format!("window.scrollTo({tx}, {ty}); true");
                     session.eval_value(&expr).await?;
                     detail = format!("scrolled window to ({tx}, {ty})");
@@ -1574,7 +1773,7 @@ impl WebCdpObserver {
                 if session.current_url != "about:blank" {
                     validate_loopback_url(&session.current_url)?;
                 }
-                let val = session.eval_value(&expression).await?;
+                let val = session.eval_value_opts(&expression, true).await?;
                 let bytes = serde_json::to_vec(&val).unwrap_or_default();
                 eval_result = if bytes.len() > 32 * 1024 {
                     Some(json!({ "truncated": true, "byteLength": bytes.len() }))
@@ -1592,14 +1791,28 @@ impl WebCdpObserver {
                 .await;
         }
 
+        if let Some(blocked) = session.collector.blocked_navigation_url.take() {
+            session.reset_to_about_blank().await;
+            return Err(UiObserverError::NonLoopbackUrlForbidden(format!(
+                "action triggered forbidden non-loopback navigation to '{blocked}'"
+            )));
+        }
+
         let final_url = session
             .eval_value("window.location.href")
-            .await
-            .ok()
-            .and_then(|v| v.as_str().map(str::to_string))
-            .unwrap_or_else(|| session.current_url.clone());
-        if final_url != "about:blank" {
-            validate_loopback_url(&final_url)?;
+            .await?
+            .as_str()
+            .ok_or_else(|| {
+                UiObserverError::CdpProtocol(
+                    "failed to read string window.location.href after action".to_string(),
+                )
+            })?
+            .to_string();
+        if final_url != "about:blank"
+            && let Err(err) = validate_loopback_url(&final_url)
+        {
+            session.reset_to_about_blank().await;
+            return Err(err);
         }
         session.current_url = final_url.clone();
 
@@ -1687,7 +1900,9 @@ const DOM_SUMMARY_JS: &str = r#"(() => {
     if (!visible) continue;
     visibleCount += 1;
     if (elements.length >= MAX_NODES) continue;
-    const rawText = (el.innerText || el.getAttribute('aria-label') || el.getAttribute('placeholder') || el.value || '').trim().replace(/\s+/g, ' ');
+    const isPassword = el.tagName === 'INPUT' && String(el.type || '').toLowerCase() === 'password';
+    const rawValue = isPassword ? '' : (el.value || '');
+    const rawText = (el.innerText || el.getAttribute('aria-label') || el.getAttribute('placeholder') || rawValue).trim().replace(/\s+/g, ' ');
     elements.push({
       selector: selectorFor(el),
       tag: el.tagName.toLowerCase(),
@@ -1772,7 +1987,11 @@ mod tests {
                 crate::error::ERR_NON_LOOPBACK_URL_FORBIDDEN,
                 "expected rejection for '{bad}'"
             );
+            assert!(!is_allowed_cdp_fetch_url(bad));
         }
+
+        assert!(is_allowed_cdp_fetch_url("about:blank"));
+        assert!(is_allowed_cdp_fetch_url("http://127.0.0.1:5173/app.js"));
     }
 
     #[test]

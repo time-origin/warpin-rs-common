@@ -162,17 +162,26 @@ pub fn validate_ax_path(ax_path: &str) -> Result<(), UiObserverError> {
     Ok(())
 }
 
-/// Filters enumerated windows strictly to `owner_pid ∈ allowed_pids`, `layer == 0`,
+/// Returns `true` when `pid` is strictly positive and safely convertible to POSIX `pid_t` (`i32`).
+pub fn is_valid_pid(pid: u32) -> bool {
+    pid > 0 && i32::try_from(pid).is_ok()
+}
+
+/// Filters enumerated windows strictly to valid positive `owner_pid ∈ allowed_pids`, `layer == 0`,
 /// positive bounds, and optional case-insensitive title substring.
 pub fn filter_allowed_windows(
     windows: Vec<NativeWindowInfo>,
     allowed_pids: &[u32],
     title_contains: Option<&str>,
 ) -> Vec<NativeWindowInfo> {
-    if allowed_pids.is_empty() {
+    let allowed: HashSet<u32> = allowed_pids
+        .iter()
+        .copied()
+        .filter(|&pid| is_valid_pid(pid))
+        .collect();
+    if allowed.is_empty() {
         return Vec::new();
     }
-    let allowed: HashSet<u32> = allowed_pids.iter().copied().collect();
     let needle = title_contains
         .map(str::trim)
         .filter(|s| !s.is_empty())
@@ -181,7 +190,8 @@ pub fn filter_allowed_windows(
     windows
         .into_iter()
         .filter(|w| {
-            allowed.contains(&w.owner_pid)
+            is_valid_pid(w.owner_pid)
+                && allowed.contains(&w.owner_pid)
                 && w.layer == 0
                 && w.bounds.width > 0.0
                 && w.bounds.height > 0.0
@@ -381,9 +391,9 @@ impl NativeUiObserver {
         self.require_permission(OsPermissionKind::Accessibility)?;
 
         let target_pid = if let Some(explicit) = spec.target_pid {
-            if !spec.allowed_pids.contains(&explicit) {
+            if !is_valid_pid(explicit) || !spec.allowed_pids.contains(&explicit) {
                 return Err(UiObserverError::SandboxWindowNotFound(format!(
-                    "target_pid {explicit} is not in allowed_pids {:?}",
+                    "target_pid {explicit} is invalid or not in allowed_pids {:?}",
                     spec.allowed_pids
                 )));
             }
@@ -434,9 +444,12 @@ impl NativeUiObserver {
         &self,
         spec: &NativeActionSpec,
     ) -> Result<NativeActionResult, UiObserverError> {
-        if spec.allowed_pids.is_empty() || !spec.allowed_pids.contains(&spec.target_pid) {
+        if spec.allowed_pids.is_empty()
+            || !is_valid_pid(spec.target_pid)
+            || !spec.allowed_pids.contains(&spec.target_pid)
+        {
             return Err(UiObserverError::SandboxWindowNotFound(format!(
-                "target_pid {} is outside allowed_pids {:?}",
+                "target_pid {} is invalid or outside allowed_pids {:?}",
                 spec.target_pid, spec.allowed_pids
             )));
         }

@@ -41,15 +41,35 @@ pub fn default_sensitive_deny_write_paths(home_dir: Option<&Path>) -> Vec<PathBu
     ]
 }
 
+/// Lexically normalizes `.` and `..` components on an absolute path without touching the filesystem.
+fn normalize_lexical(path: &Path) -> PathBuf {
+    let mut out = PathBuf::new();
+    for comp in path.components() {
+        match comp {
+            Component::CurDir => {}
+            Component::ParentDir => {
+                // Never pop past RootDir or Prefix.
+                let can_pop = matches!(out.components().next_back(), Some(Component::Normal(_)));
+                if can_pop {
+                    out.pop();
+                }
+            }
+            other => out.push(other.as_os_str()),
+        }
+    }
+    out
+}
+
 /// Resolves symlinks for the deepest existing ancestor of `path` and re-attaches non-existent
-/// trailing components so macOS `/var` -> `/private/var` and `/tmp` -> `/private/tmp` aliases
-/// always match real kernel paths evaluated by Seatbelt.
+/// trailing components with `.` / `..` collapsed so macOS `/var` -> `/private/var` and
+/// `/tmp` -> `/private/tmp` aliases always match real kernel paths evaluated by Seatbelt.
 pub fn resolve_realpath_lossy(path: &Path) -> PathBuf {
-    if let Ok(canon) = std::fs::canonicalize(path) {
+    let lexical = normalize_lexical(path);
+    if let Ok(canon) = std::fs::canonicalize(&lexical) {
         return canon;
     }
 
-    let mut cur = path.to_path_buf();
+    let mut cur = lexical;
     let mut tail = Vec::new();
     while !cur.exists() {
         let Some(name) = cur.file_name() else {
@@ -70,14 +90,7 @@ pub fn resolve_realpath_lossy(path: &Path) -> PathBuf {
         base.push(part);
     }
 
-    // Normalize redundant `.` components cleanly.
-    let mut normalized = PathBuf::new();
-    for comp in base.components() {
-        if !matches!(comp, Component::CurDir) {
-            normalized.push(comp.as_os_str());
-        }
-    }
-    normalized
+    normalize_lexical(&base)
 }
 
 fn escape_sbpl_path(path: &Path) -> Result<String, SandboxError> {
@@ -96,16 +109,26 @@ fn escape_sbpl_path(path: &Path) -> Result<String, SandboxError> {
     Ok(escaped)
 }
 
-fn collect_canonical_variants(paths: &[PathBuf]) -> BTreeSet<PathBuf> {
+fn anchor_to_base(path: &Path, base: &Path) -> PathBuf {
+    if path.is_absolute() {
+        path.to_path_buf()
+    } else {
+        base.join(path)
+    }
+}
+
+fn collect_canonical_variants(paths: &[PathBuf], base_for_relative: &Path) -> BTreeSet<PathBuf> {
     let mut set = BTreeSet::new();
-    for path in paths {
-        if path.as_os_str().is_empty() {
+    for raw in paths {
+        if raw.as_os_str().is_empty() {
             continue;
         }
-        let resolved = resolve_realpath_lossy(path);
+        let anchored = anchor_to_base(raw, base_for_relative);
+        let lexical = normalize_lexical(&anchored);
+        let resolved = resolve_realpath_lossy(&lexical);
         set.insert(resolved.clone());
-        if path.is_absolute() && *path != resolved {
-            set.insert(path.clone());
+        if lexical.is_absolute() && lexical != resolved {
+            set.insert(lexical);
         }
     }
     set
@@ -113,19 +136,28 @@ fn collect_canonical_variants(paths: &[PathBuf]) -> BTreeSet<PathBuf> {
 
 /// Builds a deterministic SBPL v1 profile string.
 ///
-/// Rule order ensures `(allow default)` permits normal compiler/toolchain execution, explicit
-/// allows cover `workdir` and `sandbox_temp_dir`, and the final `(deny file-write* ...)` block
-/// strictly wins for all sensitive host directories and caller-supplied `extra_deny_write_paths`.
+/// Relative `extra_deny_write_paths` are anchored against `spec.workdir` and `..` segments are
+/// lexically collapsed before canonicalizing existing ancestors so macOS `sandbox-exec` enforces
+/// every rule reliably even for non-existent paths.
 pub fn build_seatbelt_profile(
     spec: &SeatbeltProfileSpec,
     home_dir: Option<&Path>,
 ) -> Result<String, SandboxError> {
-    let allow_paths =
-        collect_canonical_variants(&[spec.workdir.clone(), spec.sandbox_temp_dir.clone()]);
+    let workdir_abs = if spec.workdir.is_absolute() {
+        spec.workdir.clone()
+    } else {
+        std::env::current_dir()
+            .unwrap_or_else(|_| PathBuf::from("/"))
+            .join(&spec.workdir)
+    };
+    let allow_paths = collect_canonical_variants(
+        &[workdir_abs.clone(), spec.sandbox_temp_dir.clone()],
+        &workdir_abs,
+    );
 
     let mut deny_inputs = default_sensitive_deny_write_paths(home_dir);
     deny_inputs.extend(spec.extra_deny_write_paths.iter().cloned());
-    let deny_paths = collect_canonical_variants(&deny_inputs);
+    let deny_paths = collect_canonical_variants(&deny_inputs, &workdir_abs);
 
     let mut sbpl = String::from("(version 1)\n(allow default)\n");
 
@@ -187,31 +219,37 @@ mod tests {
     use super::*;
 
     #[test]
-    fn seatbelt_profile_contains_default_sensitive_and_extra_deny_paths() {
+    fn seatbelt_profile_normalizes_dotdot_and_relative_deny_paths() {
         let tmp = tempfile::tempdir().unwrap();
         let workdir = tmp.path().join("work dir");
         let sbx = tmp.path().join("sbx");
-        let extra = tmp.path().join("secret");
         std::fs::create_dir_all(&workdir).unwrap();
         std::fs::create_dir_all(&sbx).unwrap();
-        std::fs::create_dir_all(&extra).unwrap();
 
         let fake_home = PathBuf::from("/Users/example");
         let spec = SeatbeltProfileSpec {
             workdir: workdir.clone(),
             sandbox_temp_dir: sbx.clone(),
-            extra_deny_write_paths: vec![extra.clone()],
+            extra_deny_write_paths: vec![
+                PathBuf::from("sub/../relative-secret"),
+                tmp.path().join("nonexistent/a/../b/secret"),
+            ],
         };
         let profile = build_seatbelt_profile(&spec, Some(&fake_home)).unwrap();
         assert!(profile.contains("(version 1)"));
-        assert!(profile.contains("(allow default)"));
         assert!(profile.contains("/Users/example/.ssh"));
         assert!(profile.contains("/Users/example/Library/Keychains"));
         assert!(profile.contains("/Users/example/.gnupg"));
         assert!(profile.contains("/Users/example/.aws"));
-        assert!(profile.contains(&resolve_realpath_lossy(&extra).display().to_string()));
-        assert!(profile.contains(&resolve_realpath_lossy(&workdir).display().to_string()));
-        // Deny block must appear after allow block so deny wins for protected paths.
+        assert!(
+            !profile.contains("/../"),
+            "SBPL profile must not contain unresolved '..' segments:\n{profile}"
+        );
+        let expected_rel = resolve_realpath_lossy(&workdir.join("relative-secret"));
+        assert!(profile.contains(&expected_rel.display().to_string()));
+        let expected_nonexistent = resolve_realpath_lossy(&tmp.path().join("nonexistent/b/secret"));
+        assert!(profile.contains(&expected_nonexistent.display().to_string()));
+
         let allow_pos = profile.find("(allow file-write*").unwrap();
         let deny_pos = profile.find("(deny file-write*").unwrap();
         assert!(deny_pos > allow_pos);

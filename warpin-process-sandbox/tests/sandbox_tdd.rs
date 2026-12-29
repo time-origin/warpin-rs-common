@@ -692,3 +692,112 @@ async fn stream_filter_and_probe_cancellation_work_cleanly() {
 
     mgr.stop(&handle.process_id, true).await.unwrap();
 }
+
+#[cfg(unix)]
+#[tokio::test]
+async fn parallel_starts_enforce_concurrency_cap_without_toctou_race() {
+    let tmp = tempfile::tempdir().unwrap();
+    let mgr = SandboxProcessManager::default(); // cap = 4
+
+    let mut set = tokio::task::JoinSet::new();
+    for _ in 0..12 {
+        let m = mgr.clone();
+        let dir = tmp.path().to_path_buf();
+        set.spawn(async move {
+            m.start(SandboxSpawnSpec {
+                session_key: "sess-parallel".into(),
+                workdir: dir,
+                program: "/bin/sleep".into(),
+                args: vec!["30".into()],
+                env: BTreeMap::new(),
+                allocate_port: false,
+                isolation_mode: IsolationMode::StandardProcessGroup,
+                isolated_home: false,
+                extra_deny_write_paths: Vec::new(),
+                max_lifetime_secs: None,
+            })
+            .await
+        });
+    }
+
+    let mut ok_count = 0usize;
+    let mut cap_err_count = 0usize;
+    while let Some(res) = set.join_next().await {
+        match res.unwrap() {
+            Ok(_) => ok_count += 1,
+            Err(e) if e.code() == ERR_CONCURRENCY_LIMIT_EXCEEDED => cap_err_count += 1,
+            Err(other) => panic!("unexpected start error: {other}"),
+        }
+    }
+    assert_eq!(ok_count, 4, "exact concurrency cap must hold under parallel starts");
+    assert_eq!(cap_err_count, 8);
+
+    let stopped = mgr.stop_session("sess-parallel").await;
+    assert_eq!(stopped.len(), 4);
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn early_parent_exit_orphan_grandchild_is_reaped_and_repeated_stop_is_idempotent() {
+    let tmp = tempfile::tempdir().unwrap();
+    let mgr = SandboxProcessManager::default();
+
+    // Parent exits immediately after spawning a detached background `sleep 60` in the same PGID.
+    let handle = mgr
+        .start(SandboxSpawnSpec {
+            session_key: "sess-orphan".into(),
+            workdir: tmp.path().to_path_buf(),
+            program: "/bin/sh".into(),
+            args: vec![
+                "-c".into(),
+                "sleep 60 >/dev/null 2>&1 & echo ORPHAN_PID=$!".into(),
+            ],
+            env: BTreeMap::new(),
+            allocate_port: false,
+            isolation_mode: IsolationMode::StandardProcessGroup,
+            isolated_home: false,
+            extra_deny_write_paths: Vec::new(),
+            max_lifetime_secs: None,
+        })
+        .await
+        .unwrap();
+
+    let ready = mgr
+        .wait_ready(
+            &handle.process_id,
+            ReadyProbeSpec::LogRegex {
+                pattern: r"ORPHAN_PID=\d+".into(),
+                stream: LogStreamFilter::Stdout,
+            },
+            3_000,
+            CancellationToken::new(),
+        )
+        .await
+        .unwrap();
+    let orphan_pid: u32 = ready
+        .matched_line
+        .unwrap()
+        .trim()
+        .strip_prefix("ORPHAN_PID=")
+        .unwrap()
+        .parse()
+        .unwrap();
+
+    // Wait briefly so parent `sh` finishes exiting and is reaped.
+    tokio::time::sleep(Duration::from_millis(120)).await;
+    assert!(is_pid_alive(orphan_pid), "orphan grandchild should still be running");
+
+    // stop_session MUST still find and terminate the uncleaned PGID orphan!
+    let outcomes = mgr.stop_session("sess-orphan").await;
+    assert_eq!(outcomes.len(), 1);
+    assert!(outcomes[0].stopped);
+
+    tokio::time::sleep(Duration::from_millis(50)).await;
+    assert!(!is_pid_alive(orphan_pid), "orphan grandchild leaked after stop_session");
+
+    // Calling stop(..., true) and descendant_pids() after tree cleanup must short-circuit safely.
+    let second_stop = mgr.stop(&handle.process_id, true).await.unwrap();
+    assert!(second_stop.stopped);
+    assert_eq!(second_stop.killed_pids_count, 0);
+    assert!(mgr.descendant_pids(&handle.process_id).unwrap().is_empty());
+}

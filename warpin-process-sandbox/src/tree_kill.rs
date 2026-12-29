@@ -20,33 +20,52 @@ mod unix_impl {
 
     use super::TreeKillResult;
 
+    /// Converts a positive `u32` PID into a safe `libc::pid_t` (`> 0`, no `i32` wrap to `-1`).
+    fn to_positive_pid_t(pid: u32) -> Option<libc::pid_t> {
+        if pid == 0 {
+            return None;
+        }
+        let converted = libc::pid_t::try_from(pid).ok()?;
+        (converted > 0).then_some(converted)
+    }
+
+    /// Converts a safe process-group/kill target (`> 1`, preventing `kill(0)` or `kill(-1)`).
+    fn to_killable_pid_t(pid: u32) -> Option<libc::pid_t> {
+        let converted = to_positive_pid_t(pid)?;
+        (converted > 1).then_some(converted)
+    }
+
     /// Configures a `tokio::process::Command` to start in its own Unix process group (`pgid == pid`).
     pub fn configure_isolated_process_group(cmd: &mut tokio::process::Command) {
         cmd.process_group(0);
     }
 
-    /// Returns `true` if `pid` currently exists in the OS process table (`kill(pid, 0)`).
+    /// Returns `true` if `pid` is a valid positive PID currently in the OS process table (`kill(pid, 0)`).
     pub fn is_pid_alive(pid: u32) -> bool {
-        if pid == 0 {
+        let Some(pid_t) = to_positive_pid_t(pid) else {
             return false;
-        }
-        // SAFETY: `kill(pid, 0)` sends no signal and only checks process existence.
-        let rc = unsafe { libc::kill(pid as libc::pid_t, 0) };
+        };
+        // SAFETY: `pid_t > 0` and signal 0 only checks process existence without delivering a signal.
+        let rc = unsafe { libc::kill(pid_t, 0) };
         if rc == 0 {
             return true;
         }
         matches!(std::io::Error::last_os_error().raw_os_error(), Some(code) if code == libc::EPERM)
     }
 
-    /// Enumerates `root_pid` plus all live (non-zombie) descendants and members of `pgid`.
-    pub fn enumerate_descendant_pids(root_pid: u32, pgid: u32) -> Vec<u32> {
+    /// Enumerates live (non-zombie) descendants and process-group members.
+    ///
+    /// When `root_reaped` is `true`, `root_pid` itself is NOT queried (avoiding any match against
+    /// an unrelated process that recycled `root_pid`); only live members still belonging to `pgid`
+    /// and their descendants are returned.
+    pub fn enumerate_descendant_pids(root_pid: u32, pgid: u32, root_reaped: bool) -> Vec<u32> {
         let output = match StdCommand::new("ps")
             .args(["-axo", "pid=,ppid=,pgid=,stat="])
             .output()
         {
             Ok(out) if out.status.success() => out,
             _ => {
-                return if is_pid_alive(root_pid) {
+                return if !root_reaped && is_pid_alive(root_pid) {
                     vec![root_pid]
                 } else {
                     Vec::new()
@@ -80,14 +99,13 @@ mod unix_impl {
                 continue;
             };
 
-            // Ignore zombie entries; zombies are already exited and awaiting reap.
-            if stat.starts_with('Z') {
+            if to_positive_pid_t(pid).is_none() || stat.starts_with('Z') {
                 continue;
             }
 
             alive_non_zombie.insert(pid);
             children_by_ppid.entry(ppid).or_default().push(pid);
-            if pgid > 0 && proc_pgid == pgid {
+            if to_killable_pid_t(pgid).is_some() && proc_pgid == pgid {
                 pgid_members.push(pid);
             }
         }
@@ -95,7 +113,7 @@ mod unix_impl {
         let mut visited = BTreeSet::new();
         let mut queue = VecDeque::new();
 
-        if alive_non_zombie.contains(&root_pid) {
+        if !root_reaped && alive_non_zombie.contains(&root_pid) {
             visited.insert(root_pid);
             queue.push_back(root_pid);
         }
@@ -118,44 +136,58 @@ mod unix_impl {
         visited.into_iter().collect()
     }
 
-    fn send_signal_to_tree(pgid: u32, pids: &[u32], sig: libc::c_int) {
-        if pgid > 1 {
-            // SAFETY: Negative pid signals the entire isolated process group created via `process_group(0)`.
+    fn send_signal_to_tree(pgid: u32, pids: &[u32], sig: libc::c_int, signal_pgid: bool) {
+        if signal_pgid && let Some(pgid_t) = to_killable_pid_t(pgid) {
+            // SAFETY: `pgid_t > 1`, so `-pgid_t < -1` targets only this isolated process group.
             unsafe {
-                let _ = libc::kill(-(pgid as libc::pid_t), sig);
+                let _ = libc::kill(-pgid_t, sig);
             }
         }
         for &pid in pids {
-            if pid > 1 {
-                // SAFETY: `pid` is a validated positive process ID from our sandbox tree.
+            if let Some(pid_t) = to_killable_pid_t(pid) {
+                // SAFETY: `pid_t > 1` is a validated live PID discovered in our sandbox tree.
                 unsafe {
-                    let _ = libc::kill(pid as libc::pid_t, sig);
+                    let _ = libc::kill(pid_t, sig);
                 }
             }
         }
     }
 
     /// Stops the process group and all discovered descendants: `SIGTERM -pgid` -> grace -> `SIGKILL -pgid`.
+    ///
+    /// When `root_reaped` is `true` and no live members exist in `pgid`, returns immediately
+    /// without sending any signals (preventing hazards against recycled PIDs).
     pub async fn stop_process_tree_async(
         root_pid: u32,
         pgid: u32,
         grace_ms: u64,
         force: bool,
+        root_reaped: bool,
         exit_notify: Arc<Notify>,
     ) -> TreeKillResult {
         let started = Instant::now();
-        let mut seen_pids: BTreeSet<u32> = enumerate_descendant_pids(root_pid, pgid)
+        let mut seen_pids: BTreeSet<u32> = enumerate_descendant_pids(root_pid, pgid, root_reaped)
             .into_iter()
             .collect();
+
+        if seen_pids.is_empty() {
+            return TreeKillResult {
+                killed_pids_count: 0,
+                forced_sigkill: false,
+                duration_ms: started.elapsed().as_millis() as u64,
+                remaining_pids: Vec::new(),
+            };
+        }
+
         let mut forced_sigkill = force;
 
-        if !force && !seen_pids.is_empty() {
+        if !force {
             let snapshot: Vec<u32> = seen_pids.iter().copied().collect();
-            send_signal_to_tree(pgid, &snapshot, libc::SIGTERM);
+            send_signal_to_tree(pgid, &snapshot, libc::SIGTERM, true);
 
             let deadline = Instant::now() + Duration::from_millis(grace_ms.clamp(50, 1600));
             loop {
-                let remaining = enumerate_descendant_pids(root_pid, pgid);
+                let remaining = enumerate_descendant_pids(root_pid, pgid, root_reaped);
                 for &pid in &remaining {
                     seen_pids.insert(pid);
                 }
@@ -179,19 +211,18 @@ mod unix_impl {
             }
         }
 
-        // Escalate (or immediate force) to SIGKILL across both process group and every descendant PID.
-        let mut remaining = enumerate_descendant_pids(root_pid, pgid);
+        // Escalate (or immediate force) to SIGKILL across remaining live targets.
+        let mut remaining = enumerate_descendant_pids(root_pid, pgid, root_reaped);
         for &pid in &remaining {
             seen_pids.insert(pid);
         }
-        if !remaining.is_empty() || force {
+        if !remaining.is_empty() {
             forced_sigkill = true;
-            let targets: Vec<u32> = seen_pids.iter().copied().collect();
-            send_signal_to_tree(pgid, &targets, libc::SIGKILL);
+            send_signal_to_tree(pgid, &remaining, libc::SIGKILL, true);
 
             let kill_deadline = Instant::now() + Duration::from_millis(350);
             loop {
-                remaining = enumerate_descendant_pids(root_pid, pgid);
+                remaining = enumerate_descendant_pids(root_pid, pgid, root_reaped);
                 for &pid in &remaining {
                     seen_pids.insert(pid);
                 }
@@ -200,10 +231,9 @@ mod unix_impl {
                 }
                 let now = Instant::now();
                 if now >= kill_deadline {
-                    // One final SIGKILL sweep for any late-spawning grandchild.
-                    send_signal_to_tree(pgid, &remaining, libc::SIGKILL);
+                    send_signal_to_tree(pgid, &remaining, libc::SIGKILL, true);
                     tokio::time::sleep(Duration::from_millis(20)).await;
-                    remaining = enumerate_descendant_pids(root_pid, pgid);
+                    remaining = enumerate_descendant_pids(root_pid, pgid, root_reaped);
                     break;
                 }
                 let step = (kill_deadline - now).min(Duration::from_millis(20));
@@ -223,9 +253,11 @@ mod unix_impl {
     }
 
     /// Synchronous best-effort `SIGKILL` sweep used inside `Drop` when no async context exists.
-    pub fn kill_process_tree_sync(root_pid: u32, pgid: u32) {
-        let pids = enumerate_descendant_pids(root_pid, pgid);
-        send_signal_to_tree(pgid, &pids, libc::SIGKILL);
+    pub fn kill_process_tree_sync(root_pid: u32, pgid: u32, root_reaped: bool) {
+        let pids = enumerate_descendant_pids(root_pid, pgid, root_reaped);
+        if !pids.is_empty() {
+            send_signal_to_tree(pgid, &pids, libc::SIGKILL, true);
+        }
     }
 }
 
@@ -344,10 +376,16 @@ mod windows_impl {
     pub fn configure_isolated_process_group(_cmd: &mut tokio::process::Command) {}
 
     pub fn is_pid_alive(pid: u32) -> bool {
-        enumerate_descendant_pids(pid, pid).contains(&pid)
+        if pid == 0 {
+            return false;
+        }
+        enumerate_descendant_pids(pid, pid, false).contains(&pid)
     }
 
-    pub fn enumerate_descendant_pids(root_pid: u32, _pgid: u32) -> Vec<u32> {
+    pub fn enumerate_descendant_pids(root_pid: u32, _pgid: u32, root_reaped: bool) -> Vec<u32> {
+        if root_pid == 0 || root_reaped {
+            return Vec::new();
+        }
         // SAFETY: Standard Win32 ToolHelp process snapshot.
         let snapshot = unsafe { CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0) };
         if snapshot == INVALID_HANDLE_VALUE || snapshot == 0 {
@@ -364,8 +402,10 @@ mod windows_impl {
             loop {
                 let pid = entry.th32ProcessID;
                 let ppid = entry.th32ParentProcessID;
-                alive.insert(pid);
-                children_by_ppid.entry(ppid).or_default().push(pid);
+                if pid > 0 {
+                    alive.insert(pid);
+                    children_by_ppid.entry(ppid).or_default().push(pid);
+                }
                 if unsafe { Process32NextW(snapshot, &mut entry) } == 0 {
                     break;
                 }
@@ -413,20 +453,29 @@ mod windows_impl {
         pgid: u32,
         _grace_ms: u64,
         _force: bool,
+        root_reaped: bool,
         exit_notify: Arc<Notify>,
     ) -> TreeKillResult {
         let started = Instant::now();
-        let pids = enumerate_descendant_pids(root_pid, pgid);
+        let pids = enumerate_descendant_pids(root_pid, pgid, root_reaped);
+        if pids.is_empty() {
+            return TreeKillResult {
+                killed_pids_count: 0,
+                forced_sigkill: false,
+                duration_ms: started.elapsed().as_millis() as u64,
+                remaining_pids: Vec::new(),
+            };
+        }
         terminate_pids(&pids);
         let deadline = Instant::now() + Duration::from_millis(400);
-        let mut remaining = enumerate_descendant_pids(root_pid, pgid);
+        let mut remaining = enumerate_descendant_pids(root_pid, pgid, root_reaped);
         while !remaining.is_empty() && Instant::now() < deadline {
             terminate_pids(&remaining);
             tokio::select! {
                 _ = exit_notify.notified() => {}
                 _ = tokio::time::sleep(Duration::from_millis(25)) => {}
             }
-            remaining = enumerate_descendant_pids(root_pid, pgid);
+            remaining = enumerate_descendant_pids(root_pid, pgid, root_reaped);
         }
         TreeKillResult {
             killed_pids_count: pids.len(),
@@ -436,8 +485,8 @@ mod windows_impl {
         }
     }
 
-    pub fn kill_process_tree_sync(root_pid: u32, pgid: u32) {
-        let pids = enumerate_descendant_pids(root_pid, pgid);
+    pub fn kill_process_tree_sync(root_pid: u32, pgid: u32, root_reaped: bool) {
+        let pids = enumerate_descendant_pids(root_pid, pgid, root_reaped);
         terminate_pids(&pids);
     }
 }
@@ -453,3 +502,15 @@ pub use windows_impl::{
     WindowsJobHandle, configure_isolated_process_group, enumerate_descendant_pids, is_pid_alive,
     kill_process_tree_sync, stop_process_tree_async,
 };
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn pid_overflow_and_zero_are_never_treated_as_alive() {
+        assert!(!is_pid_alive(0));
+        assert!(!is_pid_alive(u32::MAX));
+        assert!(!is_pid_alive(i32::MAX as u32 + 1));
+    }
+}
