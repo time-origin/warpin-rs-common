@@ -2671,6 +2671,14 @@ fn run_git_with_timeout<S: AsRef<OsStr>>(
         cmd.env(k, v);
     }
 
+    #[cfg(unix)]
+    {
+        use std::os::unix::process::CommandExt;
+        // Isolate the git child and any transport/helper grandchildren into their own process
+        // group so timeout cleanup can SIGKILL the entire tree cleanly with zero orphans.
+        cmd.process_group(0);
+    }
+
     let mut child = cmd
         .spawn()
         .map_err(|err| CodeToolError::io("spawning git", err))?;
@@ -2687,8 +2695,9 @@ fn run_git_with_timeout<S: AsRef<OsStr>>(
             Ok(Some(status)) => break status,
             Ok(None) => {
                 if Instant::now() >= deadline {
-                    let _ = child.kill();
-                    let _ = child.wait();
+                    terminate_child_tree(&mut child);
+                    let _ = stdout_handle.join();
+                    let _ = stderr_handle.join();
                     return Err(CodeToolError::GitCommandFailed {
                         args: format_git_args(args),
                         stderr: format!("git command timed out after {}s", timeout.as_secs()),
@@ -2699,8 +2708,9 @@ fn run_git_with_timeout<S: AsRef<OsStr>>(
                 poll_ms = (poll_ms + 10).min(50);
             }
             Err(err) => {
-                let _ = child.kill();
-                let _ = child.wait();
+                terminate_child_tree(&mut child);
+                let _ = stdout_handle.join();
+                let _ = stderr_handle.join();
                 return Err(CodeToolError::io("waiting on git child process", err));
             }
         }
@@ -2717,6 +2727,27 @@ fn run_git_with_timeout<S: AsRef<OsStr>>(
     }
 
     Ok(GitCapturedOutput { stdout, stderr })
+}
+
+fn terminate_child_tree(child: &mut std::process::Child) {
+    #[cfg(unix)]
+    {
+        const SIGKILL: i32 = 9;
+        unsafe extern "C" {
+            fn kill(pid: i32, sig: i32) -> i32;
+        }
+        let pid = child.id();
+        if pid > 0 && pid <= i32::MAX as u32 {
+            // SAFETY: `child` was spawned with `process_group(0)`, so `-pid` targets strictly
+            // this child's isolated process group and never the caller's process group. `pid` is
+            // captured before `child.wait()` so the PID cannot be recycled yet.
+            unsafe {
+                let _ = kill(-(pid as i32), SIGKILL);
+            }
+        }
+    }
+    let _ = child.kill();
+    let _ = child.wait();
 }
 
 fn drain_pipe_bounded<R: Read>(pipe: Option<R>) -> Vec<u8> {
@@ -2878,29 +2909,53 @@ fn ensure_remote_exists(work_tree: &Path, remote: &str) -> Result<(), CodeToolEr
     }
 }
 
+fn git_branch_remote_config(work_tree: &Path, branch: &str) -> Option<String> {
+    let key = format!("branch.{branch}.remote");
+    let out = run_git_bytes(work_tree, &["config", "--get", "--", &key], &[]).ok()?;
+    let val = String::from_utf8_lossy(&out).trim().to_owned();
+    if val.is_empty() { None } else { Some(val) }
+}
+
+fn match_longest_remote_prefix(remotes: &[String], upstream: &str) -> Option<String> {
+    remotes
+        .iter()
+        .filter(|r| {
+            !r.is_empty()
+                && upstream.starts_with(r.as_str())
+                && upstream.as_bytes().get(r.len()) == Some(&b'/')
+        })
+        .max_by_key(|r| r.len())
+        .cloned()
+}
+
 fn resolve_default_remote(work_tree: &Path) -> Result<String, CodeToolError> {
-    if let Some(upstream) = git_current_upstream(work_tree)
-        && let Some((remote, _)) = upstream.split_once('/')
-        && !remote.is_empty()
-    {
-        return Ok(remote.to_owned());
-    }
     let remotes = list_git_remotes(work_tree)?;
-    if remotes.is_empty() {
+    let candidate = if let Some(branch) = git_current_branch(work_tree)
+        && let Some(configured) = git_branch_remote_config(work_tree, &branch)
+    {
+        configured
+    } else if let Some(upstream) = git_current_upstream(work_tree)
+        && let Some(matched) = match_longest_remote_prefix(&remotes, &upstream)
+    {
+        matched
+    } else if remotes.is_empty() {
         return Err(CodeToolError::GitCommandFailed {
             args: "remote".to_owned(),
             stderr: "no git remote configured".to_owned(),
         });
-    }
-    if remotes.iter().any(|r| r == "origin") {
-        return Ok("origin".to_owned());
-    }
-    if remotes.len() == 1 {
-        return Ok(remotes[0].clone());
-    }
-    Err(CodeToolError::InvalidInput {
-        message: "multiple git remotes configured; specify remote explicitly".to_owned(),
-    })
+    } else if remotes.iter().any(|r| r == "origin") {
+        "origin".to_owned()
+    } else if remotes.len() == 1 {
+        remotes[0].clone()
+    } else {
+        return Err(CodeToolError::InvalidInput {
+            message: "multiple git remotes configured; specify remote explicitly".to_owned(),
+        });
+    };
+
+    validate_remote_name(&candidate, "remote")?;
+    ensure_remote_exists(work_tree, &candidate)?;
+    Ok(candidate)
 }
 
 fn count_git_stashes(work_tree: &Path) -> Result<u32, CodeToolError> {
@@ -3076,7 +3131,7 @@ fn validate_git_worktree_rel_path(
         if seg.eq_ignore_ascii_case(CHECKPOINTS_DIR_NAME) {
             return Err(CodeToolError::CheckpointStoreMutationForbidden { path: normalized });
         }
-        if seg == WORKTREES_DIR_NAME {
+        if seg.eq_ignore_ascii_case(WORKTREES_DIR_NAME) {
             return Err(CodeToolError::PathEscape {
                 path: normalized,
                 reason: format!("direct git operations on '{WORKTREES_DIR_NAME}' are forbidden"),
@@ -3680,8 +3735,8 @@ fn parse_numstat_z(bytes: &[u8]) -> BTreeMap<String, (usize, usize)> {
 fn is_protected_restore_rel(rel: &str) -> bool {
     rel.split('/').any(|seg| {
         seg.eq_ignore_ascii_case(".git")
-            || seg == WORKTREES_DIR_NAME
-            || seg == CHECKPOINT_STORE_DIR_NONGIT
+            || seg.eq_ignore_ascii_case(WORKTREES_DIR_NAME)
+            || seg.eq_ignore_ascii_case(CHECKPOINT_STORE_DIR_NONGIT)
     })
 }
 
@@ -3692,8 +3747,8 @@ fn prune_empty_ancestors(root: &Path, mut dir: Option<&Path>) {
         }
         if let Some(name) = current.file_name().and_then(|n| n.to_str())
             && (name.eq_ignore_ascii_case(".git")
-                || name == WORKTREES_DIR_NAME
-                || name == CHECKPOINT_STORE_DIR_NONGIT)
+                || name.eq_ignore_ascii_case(WORKTREES_DIR_NAME)
+                || name.eq_ignore_ascii_case(CHECKPOINT_STORE_DIR_NONGIT))
         {
             break;
         }
@@ -3873,19 +3928,28 @@ mod tests {
     #[cfg(unix)]
     #[test]
     fn run_git_with_timeout_kills_hung_command() {
+        unsafe extern "C" {
+            fn kill(pid: i32, sig: i32) -> i32;
+        }
+
         let dir = TempDir::new().unwrap();
+        let pid_file = dir.path().join("grandchild.pid");
+        let alias_cmd = format!(
+            "alias.hang=!sleep 30 & echo $! > '{}' ; wait",
+            pid_file.display()
+        );
         let start = Instant::now();
         let err = run_git_with_timeout(
             dir.path(),
-            &["-c", "alias.hang=!sleep 10", "hang"],
+            &["-c", &alias_cmd, "hang"],
             &[],
-            Duration::from_millis(150),
+            Duration::from_millis(300),
         )
         .unwrap_err();
         let elapsed = start.elapsed();
         assert!(
             elapsed < Duration::from_secs(3),
-            "timeout should kill hung process promptly, elapsed={elapsed:?}"
+            "timeout should kill hung process tree promptly, elapsed={elapsed:?}"
         );
         match err {
             CodeToolError::GitCommandFailed { stderr, .. } => {
@@ -3893,5 +3957,46 @@ mod tests {
             }
             other => panic!("expected GitCommandFailed timeout, got {other:?}"),
         }
+
+        let raw_pid = std::fs::read_to_string(&pid_file)
+            .expect("grandchild sleep should have written its PID before timeout");
+        let grandchild_pid: i32 = raw_pid
+            .trim()
+            .parse()
+            .expect("grandchild.pid should contain a valid PID");
+        assert!(grandchild_pid > 0);
+
+        // Verify the grandchild `sleep 30` process was killed via process-group SIGKILL (no orphan!).
+        let mut alive = true;
+        for _ in 0..20 {
+            // SAFETY: `kill(pid, 0)` only checks existence of `grandchild_pid` without sending a signal.
+            let rc = unsafe { kill(grandchild_pid, 0) };
+            if rc != 0 {
+                alive = false;
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        assert!(
+            !alive,
+            "grandchild sleep process (pid={grandchild_pid}) must be dead after process-group timeout cleanup"
+        );
+    }
+
+    #[test]
+    fn match_longest_remote_prefix_preserves_slash_remotes() {
+        let remotes = vec!["team".to_owned(), "team/origin".to_owned()];
+        assert_eq!(
+            match_longest_remote_prefix(&remotes, "team/origin/main").as_deref(),
+            Some("team/origin")
+        );
+        assert_eq!(
+            match_longest_remote_prefix(&remotes, "team/main").as_deref(),
+            Some("team")
+        );
+        assert_eq!(
+            match_longest_remote_prefix(&remotes, "team/origin-extra/main").as_deref(),
+            Some("team")
+        );
     }
 }

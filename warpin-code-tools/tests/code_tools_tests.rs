@@ -2619,14 +2619,16 @@ fn git_workbench_security_injection_and_jail_confinement() {
         Err(CodeToolError::InvalidInput { .. })
     ));
 
-    // 2. Path validation blocks .git, .warpin-checkpoints, .worktrees, and .. across stage/unstage/discard
+    // 2. Path validation blocks .git, .warpin-checkpoints, .worktrees (case-insensitive!), and .. across stage/unstage/discard
     for bad_path in [
         "../outside.txt",
         "/etc/passwd",
         ".git/config",
         ".GIT/HEAD",
         ".warpin-checkpoints/index.json",
+        ".WARPIN-CHECKPOINTS/index.json",
         ".worktrees/wt-1/file.txt",
+        ".WORKTREES/wt-1/file.txt",
     ] {
         assert!(
             git_stage(
@@ -2776,6 +2778,81 @@ fn git_workbench_security_injection_and_jail_confinement() {
         ));
         assert_eq!(fs::read_to_string(&victim).unwrap(), "keep-outside\n");
     }
+
+    // 4. Malicious `-`-prefixed remote in `.git/config` MUST be rejected by `git_pull` & `git_push`
+    //    when resolving the default remote, and slash-containing remotes (`team/origin`) work cleanly!
+    let malicious_repo = init_git_repo();
+    fs::write(malicious_repo.path().join("x.txt"), "hello\n").unwrap();
+    run_git(malicious_repo.path(), &["add", "."]);
+    run_git(malicious_repo.path(), &["commit", "-m", "init"]);
+    run_git(
+        malicious_repo.path(),
+        &["config", "remote.--upload-pack=evil.url", "https://example.invalid/repo.git"],
+    );
+    run_git(
+        malicious_repo.path(),
+        &["config", "branch.main.remote", "--upload-pack=evil"],
+    );
+    let malicious_jail = WorkspaceJail::new(malicious_repo.path()).unwrap();
+    assert!(matches!(
+        git_pull(
+            &malicious_jail,
+            &GitPullRequest {
+                remote: None,
+                branch: Some("main".to_owned()),
+                rebase: false,
+                ff_only: false,
+            }
+        ),
+        Err(CodeToolError::InvalidInput { .. })
+    ));
+    assert!(matches!(
+        git_push(
+            &malicious_jail,
+            &GitPushRequest {
+                remote: None,
+                branch: Some("main".to_owned()),
+                set_upstream: true,
+            }
+        ),
+        Err(CodeToolError::InvalidInput { .. })
+    ));
+
+    // Legitimate slash-containing remote (`team/origin`) resolves cleanly in default remote lookup!
+    let slash_bare = TempDir::new().unwrap();
+    run_git(slash_bare.path(), &["init", "--bare", "-b", "main"]);
+    let slash_bare_url = slash_bare.path().to_string_lossy().into_owned();
+    let slash_repo = init_git_repo();
+    fs::write(slash_repo.path().join("s.txt"), "v1\n").unwrap();
+    run_git(slash_repo.path(), &["add", "."]);
+    run_git(slash_repo.path(), &["commit", "-m", "init"]);
+    run_git(slash_repo.path(), &["remote", "add", "team/origin", &slash_bare_url]);
+    let slash_jail = WorkspaceJail::new(slash_repo.path()).unwrap();
+    assert!(
+        git_push(
+            &slash_jail,
+            &GitPushRequest {
+                remote: Some("team/origin".to_owned()),
+                branch: Some("main".to_owned()),
+                set_upstream: true,
+            }
+        )
+        .unwrap()
+        .ok
+    );
+    assert!(
+        git_pull(
+            &slash_jail,
+            &GitPullRequest {
+                remote: None,
+                branch: Some("main".to_owned()),
+                rebase: false,
+                ff_only: true,
+            }
+        )
+        .unwrap()
+        .ok
+    );
 }
 
 #[test]
