@@ -6,12 +6,17 @@ use std::sync::Arc;
 use serde_json::json;
 use tempfile::TempDir;
 use warpin_code_tools::{
-    CodeOutlineRequest, CodeToolError, DeleteFileRequest, DeletedKind, EditFileRequest,
-    FindFilesRequest, GitDiffMode, GitDiffRequest, GitWorktreeRequest, GitWorktreeResult,
+    CodeOutlineRequest, CodeToolError, DEFAULT_GIT_LOG_LIMIT, DEFAULT_GIT_SUMMARY_MAX_FILES,
+    DeleteFileRequest, DeletedKind, EditFileRequest, FindFilesRequest, GitCheckoutRequest,
+    GitCommitRequest, GitDiffMode, GitDiffRequest, GitDiscardRequest, GitFetchRequest,
+    GitLogRequest, GitPullRequest, GitPushRequest, GitStageRequest, GitStashRequest,
+    GitUnstageRequest, GitWorktreeRequest, GitWorktreeResult, HARD_GIT_LOG_LIMIT,
     ReadFileWindowRequest, SearchTextRequest, TextEdit, WorkspaceJail, WriteFileRequest,
     checkpoint_create, checkpoint_list, checkpoint_restore, code_outline, delete_file, edit_file,
-    find_files, git_diff, git_status, git_worktree, read_file_window, register_code_tools,
-    search_text, validate_worktree_name, write_file,
+    find_files, git_branches, git_checkout, git_commit, git_diff, git_discard, git_fetch, git_init,
+    git_log, git_pull, git_push, git_stage, git_stash, git_status, git_summary, git_unstage,
+    git_worktree, read_file_window, register_code_tools, search_text, validate_worktree_name,
+    write_file,
 };
 use warpin_harness_core::{HarnessRegistry, ToolContext, ToolStatus};
 
@@ -1811,6 +1816,1118 @@ fn p2_git_ref_whitespace_and_dangling_worktree_guards() {
             Err(CodeToolError::PathEscape { .. })
         ));
     }
+}
+
+// ── 7. Full Local Git Workbench v0.2.0 Lifecycle & Security Tests ──
+
+fn configure_test_git_identity(dir: &Path) {
+    run_git(dir, &["config", "user.name", "Warpin Test"]);
+    run_git(dir, &["config", "user.email", "test@warpin.io"]);
+    run_git(dir, &["config", "commit.gpgsign", "false"]);
+}
+
+#[test]
+fn git_workbench_full_bare_remote_lifecycle() {
+    // 1. Bare remote repository
+    let bare = TempDir::new().unwrap();
+    run_git(bare.path(), &["init", "--bare", "-b", "main"]);
+    let bare_url = bare.path().to_string_lossy().into_owned();
+
+    // 2. Non-git directory -> git_summary returns cleanly with is_git_repo == false
+    let repo_a = TempDir::new().unwrap();
+    let jail_a = WorkspaceJail::new(repo_a.path()).unwrap();
+    let non_git = git_summary(&jail_a).unwrap();
+    assert!(!non_git.is_git_repo);
+    assert!(non_git.clean);
+    assert!(non_git.branch.is_none());
+    assert!(non_git.changed_files.is_empty());
+
+    // 3. git_init strictly initializes jail_a and refuses re-initialization
+    let init_res = git_init(&jail_a).unwrap();
+    assert!(init_res.initialized);
+    assert!(!init_res.branch.is_empty());
+    assert!(matches!(
+        git_init(&jail_a),
+        Err(CodeToolError::AlreadyExists { .. })
+    ));
+
+    // Standardize default branch to `main` and identity for deterministic assertions
+    run_git(repo_a.path(), &["symbolic-ref", "HEAD", "refs/heads/main"]);
+    configure_test_git_identity(repo_a.path());
+
+    // 4. Unborn repo: git_summary, git_log, git_branches, git_stage & git_unstage all work cleanly
+    let unborn_sum = git_summary(&jail_a).unwrap();
+    assert!(unborn_sum.is_git_repo);
+    assert_eq!(unborn_sum.branch.as_deref(), Some("main"));
+    assert!(!unborn_sum.detached_head);
+    assert!(unborn_sum.head_sha.is_none());
+    assert!(unborn_sum.short_sha.is_none());
+    assert!(unborn_sum.clean);
+
+    let unborn_log = git_log(&jail_a, &GitLogRequest::default()).unwrap();
+    assert!(unborn_log.commits.is_empty());
+
+    let unborn_branches = git_branches(&jail_a).unwrap();
+    assert_eq!(unborn_branches.current.as_deref(), Some("main"));
+    assert!(unborn_branches.local.is_empty());
+
+    // Stage and unstage files on unborn HEAD without deleting them from disk
+    fs::write(repo_a.path().join("README.md"), "# Demo\n").unwrap();
+    fs::create_dir_all(repo_a.path().join("src")).unwrap();
+    fs::write(repo_a.path().join("src/lib.rs"), "pub fn v1() -> i32 { 1 }\n").unwrap();
+
+    let stg = git_stage(
+        &jail_a,
+        &GitStageRequest {
+            paths: vec!["README.md".to_owned()],
+            all: false,
+        },
+    )
+    .unwrap();
+    assert_eq!(stg.staged_count, 1);
+
+    let dirty_unborn = git_summary(&jail_a).unwrap();
+    assert_eq!(dirty_unborn.staged_count, 1);
+    assert_eq!(dirty_unborn.untracked_count, 1);
+    assert!(!dirty_unborn.clean);
+
+    let unstg_one = git_unstage(
+        &jail_a,
+        &GitUnstageRequest {
+            paths: vec!["README.md".to_owned()],
+            all: false,
+        },
+    )
+    .unwrap();
+    assert_eq!(unstg_one.staged_count, 0);
+    assert!(repo_a.path().join("README.md").exists());
+
+    // Stage all & unstage all on unborn HEAD
+    let stg_all = git_stage(
+        &jail_a,
+        &GitStageRequest {
+            paths: vec![],
+            all: true,
+        },
+    )
+    .unwrap();
+    assert_eq!(stg_all.staged_count, 2);
+    let unstg_all = git_unstage(
+        &jail_a,
+        &GitUnstageRequest {
+            paths: vec![],
+            all: true,
+        },
+    )
+    .unwrap();
+    assert_eq!(unstg_all.staged_count, 0);
+    assert!(repo_a.path().join("src/lib.rs").exists());
+
+    // 5. git_commit rejects empty / whitespace-only messages, succeeds with stage_all + UTF-8 + leading dash
+    for bad_msg in ["", "   ", "\n\t  ", "bad\0msg"] {
+        assert!(matches!(
+            git_commit(
+                &jail_a,
+                &GitCommitRequest {
+                    message: bad_msg.to_owned(),
+                    stage_all: true,
+                }
+            ),
+            Err(CodeToolError::InvalidInput { .. })
+        ));
+    }
+
+    let c1 = git_commit(
+        &jail_a,
+        &GitCommitRequest {
+            message: "- feat: 初始化核心模块".to_owned(),
+            stage_all: true,
+        },
+    )
+    .unwrap();
+    assert_eq!(c1.branch.as_deref(), Some("main"));
+    assert_eq!(c1.short_sha.len(), 7);
+    assert!(c1.commit_sha.starts_with(&c1.short_sha));
+
+    // 6. Add bare remote and push with set_upstream: true
+    run_git(repo_a.path(), &["remote", "add", "origin", &bare_url]);
+    let push1 = git_push(
+        &jail_a,
+        &GitPushRequest {
+            remote: Some("origin".to_owned()),
+            branch: Some("main".to_owned()),
+            set_upstream: true,
+        },
+    )
+    .unwrap();
+    assert!(push1.ok);
+
+    let sum_a_after_push = git_summary(&jail_a).unwrap();
+    assert_eq!(sum_a_after_push.upstream.as_deref(), Some("origin/main"));
+    assert_eq!(sum_a_after_push.ahead, 0);
+    assert_eq!(sum_a_after_push.behind, 0);
+    assert_eq!(sum_a_after_push.remotes, vec!["origin"]);
+    assert!(sum_a_after_push.clean);
+
+    // 7. Clone into repo_b from bare remote
+    let repo_b_parent = TempDir::new().unwrap();
+    let repo_b_dir = repo_b_parent.path().join("clone_b");
+    run_git(
+        repo_b_parent.path(),
+        &["clone", &bare_url, repo_b_dir.to_str().unwrap()],
+    );
+    configure_test_git_identity(&repo_b_dir);
+    let jail_b = WorkspaceJail::new(&repo_b_dir).unwrap();
+
+    let log_b_initial = git_log(&jail_b, &GitLogRequest::default()).unwrap();
+    assert_eq!(log_b_initial.commits.len(), 1);
+    assert_eq!(log_b_initial.commits[0].sha, c1.commit_sha);
+    assert_eq!(log_b_initial.commits[0].subject, "- feat: 初始化核心模块");
+
+    // 8. Push 2 more commits on main from repo_a, plus a new feature branch (testing auto-upstream!)
+    fs::write(repo_a.path().join("src/lib.rs"), "pub fn v2() -> i32 { 2 }\n").unwrap();
+    git_commit(
+        &jail_a,
+        &GitCommitRequest {
+            message: "feat: commit two".to_owned(),
+            stage_all: true,
+        },
+    )
+    .unwrap();
+    fs::write(repo_a.path().join("src/lib.rs"), "pub fn v3() -> i32 { 3 }\n").unwrap();
+    let c3 = git_commit(
+        &jail_a,
+        &GitCommitRequest {
+            message: "feat: commit three".to_owned(),
+            stage_all: true,
+        },
+    )
+    .unwrap();
+
+    // Before pushing: ahead == 2, behind == 0
+    let sum_a_ahead = git_summary(&jail_a).unwrap();
+    assert_eq!(sum_a_ahead.ahead, 2);
+    assert_eq!(sum_a_ahead.behind, 0);
+
+    let push_main = git_push(&jail_a, &GitPushRequest::default()).unwrap();
+    assert!(push_main.ok);
+
+    // Create feature branch from HEAD~1 and push with set_upstream: false -> auto-upstream sets origin/feat/alpha!
+    let co_feat = git_checkout(
+        &jail_a,
+        &GitCheckoutRequest {
+            branch: "feat/alpha".to_owned(),
+            create: true,
+            start_point: Some("HEAD~1".to_owned()),
+        },
+    )
+    .unwrap();
+    assert!(co_feat.created);
+    assert_eq!(co_feat.branch, "feat/alpha");
+    fs::write(repo_a.path().join("feature.txt"), "alpha\n").unwrap();
+    git_commit(
+        &jail_a,
+        &GitCommitRequest {
+            message: "feat: alpha branch".to_owned(),
+            stage_all: true,
+        },
+    )
+    .unwrap();
+    let push_feat = git_push(&jail_a, &GitPushRequest::default()).unwrap();
+    assert!(push_feat.ok);
+    let sum_feat = git_summary(&jail_a).unwrap();
+    assert_eq!(sum_feat.upstream.as_deref(), Some("origin/feat/alpha"));
+
+    // Switch repo_a back to main
+    let co_back = git_checkout(
+        &jail_a,
+        &GitCheckoutRequest {
+            branch: "main".to_owned(),
+            create: false,
+            start_point: None,
+        },
+    )
+    .unwrap();
+    assert!(!co_back.created);
+    assert_eq!(co_back.branch, "main");
+    assert_eq!(co_back.head_sha.as_deref(), Some(c3.commit_sha.as_str()));
+
+    // 9. repo_b: git_fetch(prune: true) updates ahead/behind and remote branches!
+    let fetch_b = git_fetch(
+        &jail_b,
+        &GitFetchRequest {
+            remote: Some("origin".to_owned()),
+            prune: true,
+        },
+    )
+    .unwrap();
+    assert!(fetch_b.ok);
+
+    let sum_b_behind = git_summary(&jail_b).unwrap();
+    assert_eq!(sum_b_behind.ahead, 0);
+    assert_eq!(sum_b_behind.behind, 2);
+
+    let branches_b = git_branches(&jail_b).unwrap();
+    assert_eq!(branches_b.current.as_deref(), Some("main"));
+    let main_b = branches_b.local.iter().find(|b| b.name == "main").unwrap();
+    assert!(main_b.is_current);
+    assert_eq!(main_b.upstream.as_deref(), Some("origin/main"));
+    assert_eq!(main_b.ahead, 0);
+    assert_eq!(main_b.behind, 2);
+    assert_eq!(main_b.subject, "- feat: 初始化核心模块");
+    assert!(branches_b.remote.contains(&"origin/main".to_owned()));
+    assert!(branches_b.remote.contains(&"origin/feat/alpha".to_owned()));
+
+    // Pull with ff_only: true brings repo_b up to date cleanly
+    let pull_b = git_pull(
+        &jail_b,
+        &GitPullRequest {
+            remote: Some("origin".to_owned()),
+            branch: Some("main".to_owned()),
+            rebase: false,
+            ff_only: true,
+        },
+    )
+    .unwrap();
+    assert!(pull_b.ok);
+    let sum_b_synced = git_summary(&jail_b).unwrap();
+    assert_eq!(sum_b_synced.behind, 0);
+    assert_eq!(sum_b_synced.head_sha.as_deref(), Some(c3.commit_sha.as_str()));
+
+    // 10. Diverge repo_a and repo_b: verify non-ff git_push is REJECTED (never --force!), then pull --rebase succeeds
+    fs::write(repo_b_dir.join("from_b.txt"), "from b\n").unwrap();
+    git_commit(
+        &jail_b,
+        &GitCommitRequest {
+            message: "chore: add from_b".to_owned(),
+            stage_all: true,
+        },
+    )
+    .unwrap();
+    git_push(&jail_b, &GitPushRequest::default()).unwrap();
+
+    fs::write(repo_a.path().join("from_a.txt"), "from a\n").unwrap();
+    git_commit(
+        &jail_a,
+        &GitCommitRequest {
+            message: "chore: add from_a".to_owned(),
+            stage_all: true,
+        },
+    )
+    .unwrap();
+    // Non-fast-forward push MUST fail because git_push never uses --force!
+    assert!(matches!(
+        git_push(&jail_a, &GitPushRequest::default()),
+        Err(CodeToolError::GitCommandFailed { .. })
+    ));
+
+    // Fetch + verify both ahead=1 and behind=1
+    git_fetch(
+        &jail_a,
+        &GitFetchRequest {
+            remote: None,
+            prune: true,
+        },
+    )
+    .unwrap();
+    let diverged = git_summary(&jail_a).unwrap();
+    assert_eq!(diverged.ahead, 1);
+    assert_eq!(diverged.behind, 1);
+
+    // Pull with rebase=true replays repo_a commit cleanly on top of origin/main
+    let pull_rebase = git_pull(
+        &jail_a,
+        &GitPullRequest {
+            remote: None,
+            branch: None,
+            rebase: true,
+            ff_only: false,
+        },
+    )
+    .unwrap();
+    assert!(pull_rebase.ok);
+    assert!(repo_a.path().join("from_a.txt").exists());
+    assert!(repo_a.path().join("from_b.txt").exists());
+    let post_rebase = git_summary(&jail_a).unwrap();
+    assert_eq!(post_rebase.ahead, 1);
+    assert_eq!(post_rebase.behind, 0);
+
+    // 11. git_checkout refuses to overwrite a file whose name is not an existing branch
+    fs::write(repo_a.path().join("README.md"), "# Uncommitted edit\n").unwrap();
+    assert!(matches!(
+        git_checkout(
+            &jail_a,
+            &GitCheckoutRequest {
+                branch: "README.md".to_owned(),
+                create: false,
+                start_point: None,
+            }
+        ),
+        Err(CodeToolError::GitCommandFailed { .. })
+    ));
+    assert_eq!(
+        fs::read_to_string(repo_a.path().join("README.md")).unwrap(),
+        "# Uncommitted edit\n"
+    );
+
+    // git_checkout refuses to clobber conflicting uncommitted edits on branch switch (never --force!)
+    fs::write(repo_a.path().join("src/lib.rs"), "dirty conflict\n").unwrap();
+    assert!(matches!(
+        git_checkout(
+            &jail_a,
+            &GitCheckoutRequest {
+                branch: "feat/alpha".to_owned(),
+                create: false,
+                start_point: None,
+            }
+        ),
+        Err(CodeToolError::GitCommandFailed { .. })
+    ));
+    assert_eq!(
+        fs::read_to_string(repo_a.path().join("src/lib.rs")).unwrap(),
+        "dirty conflict\n"
+    );
+
+    // 12. Stage & unstage on born HEAD (tracked + new file)
+    git_discard(
+        &jail_a,
+        &GitDiscardRequest {
+            paths: vec!["README.md".to_owned(), "src/lib.rs".to_owned()],
+            include_untracked: false,
+        },
+    )
+    .unwrap();
+    fs::write(repo_a.path().join("README.md"), "# Staged edit\n").unwrap();
+    fs::write(repo_a.path().join("brand_new.txt"), "new\n").unwrap();
+    git_stage(
+        &jail_a,
+        &GitStageRequest {
+            paths: vec!["README.md".to_owned(), "brand_new.txt".to_owned()],
+            all: false,
+        },
+    )
+    .unwrap();
+    assert_eq!(git_summary(&jail_a).unwrap().staged_count, 2);
+
+    git_unstage(
+        &jail_a,
+        &GitUnstageRequest {
+            paths: vec!["brand_new.txt".to_owned()],
+            all: false,
+        },
+    )
+    .unwrap();
+    let mid = git_summary(&jail_a).unwrap();
+    assert_eq!(mid.staged_count, 1);
+    assert_eq!(mid.untracked_count, 1);
+
+    git_unstage(
+        &jail_a,
+        &GitUnstageRequest {
+            paths: vec![],
+            all: true,
+        },
+    )
+    .unwrap();
+    assert_eq!(git_summary(&jail_a).unwrap().staged_count, 0);
+}
+
+#[test]
+fn git_stash_log_and_summary_edge_cases() {
+    let repo = init_git_repo();
+    fs::write(repo.path().join("base.txt"), "v1\n").unwrap();
+    run_git(repo.path(), &["add", "."]);
+    run_git(repo.path(), &["commit", "-m", "initial"]);
+
+    let jail = WorkspaceJail::new(repo.path()).unwrap();
+
+    // 1. Stash lifecycle: List -> Push (with untracked & leading-dash msg) -> Push #2 -> Pop -> Drop
+    let empty_list = git_stash(&jail, &GitStashRequest::List).unwrap();
+    assert!(empty_list.stashes.is_empty());
+
+    fs::write(repo.path().join("base.txt"), "v1-modified\n").unwrap();
+    fs::write(repo.path().join("extra_untracked.txt"), "scratch\n").unwrap();
+    let push1 = git_stash(
+        &jail,
+        &GitStashRequest::Push {
+            message: Some("- first wip".to_owned()),
+            include_untracked: true,
+        },
+    )
+    .unwrap();
+    assert_eq!(push1.action, "push");
+    assert_eq!(push1.stashes.len(), 1);
+    assert_eq!(push1.stashes[0].index, 0);
+    assert_eq!(push1.stashes[0].reference, "stash@{0}");
+    assert!(push1.stashes[0].message.contains("- first wip"));
+    assert!(!push1.stashes[0].created_at.is_empty());
+    assert!(!repo.path().join("extra_untracked.txt").exists());
+    assert_eq!(git_summary(&jail).unwrap().stash_count, 1);
+
+    fs::write(repo.path().join("base.txt"), "v2-wip\n").unwrap();
+    let push2 = git_stash(
+        &jail,
+        &GitStashRequest::Push {
+            message: Some("second wip".to_owned()),
+            include_untracked: false,
+        },
+    )
+    .unwrap();
+    assert_eq!(push2.stashes.len(), 2);
+    assert_eq!(git_summary(&jail).unwrap().stash_count, 2);
+
+    let pop = git_stash(&jail, &GitStashRequest::Pop { index: Some(0) }).unwrap();
+    assert_eq!(pop.action, "pop");
+    assert_eq!(pop.stashes.len(), 1);
+    assert_eq!(fs::read_to_string(repo.path().join("base.txt")).unwrap(), "v2-wip\n");
+
+    let dropped = git_stash(&jail, &GitStashRequest::Drop { index: 0 }).unwrap();
+    assert_eq!(dropped.action, "drop");
+    assert!(dropped.stashes.is_empty());
+    assert_eq!(git_summary(&jail).unwrap().stash_count, 0);
+
+    // Restore base.txt before log tests
+    git_discard(
+        &jail,
+        &GitDiscardRequest {
+            paths: vec!["base.txt".to_owned()],
+            include_untracked: false,
+        },
+    )
+    .unwrap();
+
+    // 2. git_log defaults (15), hard cap (50), and zero rejection
+    assert!(matches!(
+        git_log(&jail, &GitLogRequest { limit: Some(0) }),
+        Err(CodeToolError::InvalidInput { .. })
+    ));
+
+    // Create 55 fast commits using plumbing commit-tree so test stays sub-second
+    let tree_sha = run_git(repo.path(), &["rev-parse", "HEAD^{tree}"]);
+    let mut parent = run_git(repo.path(), &["rev-parse", "HEAD"]);
+    for n in 2..=56 {
+        let msg = format!("commit #{n}");
+        parent = run_git(
+            repo.path(),
+            &["commit-tree", &tree_sha, "-p", &parent, "-m", &msg],
+        );
+    }
+    run_git(repo.path(), &["update-ref", "refs/heads/main", &parent]);
+
+    let default_log = git_log(&jail, &GitLogRequest::default()).unwrap();
+    assert_eq!(default_log.commits.len(), DEFAULT_GIT_LOG_LIMIT);
+    assert_eq!(default_log.commits[0].subject, "commit #56");
+    assert_eq!(default_log.commits[0].author_name, "Warpin Test");
+    assert_eq!(default_log.commits[0].short_sha.len(), 7);
+    assert!(!default_log.commits[0].committed_at.is_empty());
+
+    let capped_log = git_log(&jail, &GitLogRequest { limit: Some(999) }).unwrap();
+    assert_eq!(capped_log.commits.len(), HARD_GIT_LOG_LIMIT);
+
+    // 3. git_summary detached HEAD + >200 changed files truncation
+    run_git(repo.path(), &["checkout", "--detach", "HEAD"]);
+    let detached = git_summary(&jail).unwrap();
+    assert!(detached.detached_head);
+    assert!(detached.branch.is_none());
+    assert!(detached.head_sha.is_some());
+    assert!(detached.short_sha.is_some());
+
+    fs::create_dir_all(repo.path().join("many")).unwrap();
+    for idx in 0..(DEFAULT_GIT_SUMMARY_MAX_FILES + 5) {
+        fs::write(repo.path().join(format!("many/f_{idx:03}.txt")), "x\n").unwrap();
+    }
+    let truncated_sum = git_summary(&jail).unwrap();
+    assert!(truncated_sum.truncated);
+    assert_eq!(truncated_sum.changed_files.len(), DEFAULT_GIT_SUMMARY_MAX_FILES);
+    assert_eq!(
+        truncated_sum.untracked_count as usize,
+        DEFAULT_GIT_SUMMARY_MAX_FILES + 5
+    );
+    assert!(!truncated_sum.clean);
+}
+
+#[test]
+fn git_discard_restores_tracked_and_guards_untracked() {
+    let repo = init_git_repo();
+    fs::write(repo.path().join("tracked.txt"), "original\n").unwrap();
+    fs::write(repo.path().join("deleted.txt"), "keep-me\n").unwrap();
+    fs::write(repo.path().join("staged_del.txt"), "keep-head\n").unwrap();
+    run_git(repo.path(), &["add", "."]);
+    run_git(repo.path(), &["commit", "-m", "initial"]);
+
+    let jail = WorkspaceJail::new(repo.path()).unwrap();
+
+    // 1. Empty paths MUST be rejected so whole repo is never wiped accidentally
+    fs::write(repo.path().join("tracked.txt"), "modified\n").unwrap();
+    assert!(matches!(
+        git_discard(
+            &jail,
+            &GitDiscardRequest {
+                paths: vec![],
+                include_untracked: false,
+            }
+        ),
+        Err(CodeToolError::InvalidInput { .. })
+    ));
+    assert_eq!(
+        fs::read_to_string(repo.path().join("tracked.txt")).unwrap(),
+        "modified\n"
+    );
+
+    // 2. Untracked file rejected when include_untracked == false (all-or-nothing preflight!)
+    fs::create_dir_all(repo.path().join("tmp_dir")).unwrap();
+    fs::write(repo.path().join("tmp_dir/untracked.txt"), "scratch\n").unwrap();
+    assert!(matches!(
+        git_discard(
+            &jail,
+            &GitDiscardRequest {
+                paths: vec!["tracked.txt".to_owned(), "tmp_dir/untracked.txt".to_owned()],
+                include_untracked: false,
+            }
+        ),
+        Err(CodeToolError::InvalidInput { .. })
+    ));
+    // Preflight failure left tracked.txt AND untracked.txt untouched
+    assert_eq!(
+        fs::read_to_string(repo.path().join("tracked.txt")).unwrap(),
+        "modified\n"
+    );
+    assert!(repo.path().join("tmp_dir/untracked.txt").exists());
+
+    // 3. Restore modified tracked, worktree-deleted tracked, staged-deleted tracked, and delete untracked with opt-in
+    fs::remove_file(repo.path().join("deleted.txt")).unwrap();
+    run_git(repo.path(), &["rm", "staged_del.txt"]);
+
+    let res = git_discard(
+        &jail,
+        &GitDiscardRequest {
+            paths: vec![
+                "tracked.txt".to_owned(),
+                "deleted.txt".to_owned(),
+                "staged_del.txt".to_owned(),
+                "tmp_dir/untracked.txt".to_owned(),
+            ],
+            include_untracked: true,
+        },
+    )
+    .unwrap();
+    assert_eq!(
+        res.restored_paths,
+        vec!["deleted.txt", "staged_del.txt", "tracked.txt"]
+    );
+    assert_eq!(res.deleted_untracked_paths, vec!["tmp_dir/untracked.txt"]);
+    assert_eq!(
+        fs::read_to_string(repo.path().join("tracked.txt")).unwrap(),
+        "original\n"
+    );
+    assert_eq!(
+        fs::read_to_string(repo.path().join("deleted.txt")).unwrap(),
+        "keep-me\n"
+    );
+    assert_eq!(
+        fs::read_to_string(repo.path().join("staged_del.txt")).unwrap(),
+        "keep-head\n"
+    );
+    assert!(!repo.path().join("tmp_dir/untracked.txt").exists());
+    assert!(!repo.path().join("tmp_dir").exists());
+
+    // 4. Non-empty untracked directory refused even with include_untracked == true
+    fs::create_dir_all(repo.path().join("nonempty_dir")).unwrap();
+    fs::write(repo.path().join("nonempty_dir/file.txt"), "stay\n").unwrap();
+    assert!(matches!(
+        git_discard(
+            &jail,
+            &GitDiscardRequest {
+                paths: vec!["nonempty_dir".to_owned()],
+                include_untracked: true,
+            }
+        ),
+        Err(CodeToolError::InvalidInput { .. })
+    ));
+    assert!(repo.path().join("nonempty_dir/file.txt").exists());
+}
+
+#[test]
+fn git_workbench_security_injection_and_jail_confinement() {
+    let repo = init_git_repo();
+    fs::write(repo.path().join("a.txt"), "v1\n").unwrap();
+    fs::create_dir_all(repo.path().join("nested_pkg")).unwrap();
+    fs::write(repo.path().join("nested_pkg/app.rs"), "fn main() {}\n").unwrap();
+    run_git(repo.path(), &["add", "."]);
+    run_git(repo.path(), &["commit", "-m", "initial"]);
+
+    let jail = WorkspaceJail::new(repo.path()).unwrap();
+
+    // 1. Remote & ref option injection defense across fetch / pull / push / checkout
+    let bad_remotes = [
+        "-c",
+        "--upload-pack=sh",
+        "--receive-pack=sh",
+        "-u",
+        "../outside",
+        "a..b",
+        "origin extra",
+        "origin\n",
+        "ext::sh -c id",
+        "file:///etc/passwd",
+    ];
+    for bad in bad_remotes {
+        assert!(
+            matches!(
+                git_fetch(
+                    &jail,
+                    &GitFetchRequest {
+                        remote: Some(bad.to_owned()),
+                        prune: false,
+                    }
+                ),
+                Err(CodeToolError::InvalidInput { .. })
+            ),
+            "git_fetch must reject remote {bad:?}"
+        );
+        assert!(
+            matches!(
+                git_pull(
+                    &jail,
+                    &GitPullRequest {
+                        remote: Some(bad.to_owned()),
+                        ..Default::default()
+                    }
+                ),
+                Err(CodeToolError::InvalidInput { .. })
+            ),
+            "git_pull must reject remote {bad:?}"
+        );
+        assert!(
+            matches!(
+                git_push(
+                    &jail,
+                    &GitPushRequest {
+                        remote: Some(bad.to_owned()),
+                        ..Default::default()
+                    }
+                ),
+                Err(CodeToolError::InvalidInput { .. })
+            ),
+            "git_push must reject remote {bad:?}"
+        );
+    }
+
+    // Unconfigured remote (including local path disguised as remote) is rejected!
+    assert!(matches!(
+        git_fetch(
+            &jail,
+            &GitFetchRequest {
+                remote: Some("nested_pkg".to_owned()),
+                prune: false,
+            }
+        ),
+        Err(CodeToolError::GitCommandFailed { .. })
+    ));
+
+    let bad_branches = [
+        "-c",
+        "--force",
+        "-f",
+        "+main",
+        ":main",
+        "main:other",
+        "a..b",
+        "feat@{0}",
+        "feat space",
+        "feat\nline",
+        ".hidden",
+        "feat.lock",
+    ];
+    for bad in bad_branches {
+        assert!(
+            matches!(
+                git_checkout(
+                    &jail,
+                    &GitCheckoutRequest {
+                        branch: bad.to_owned(),
+                        create: true,
+                        start_point: None,
+                    }
+                ),
+                Err(CodeToolError::InvalidInput { .. })
+            ),
+            "git_checkout must reject branch {bad:?}"
+        );
+        assert!(
+            matches!(
+                git_push(
+                    &jail,
+                    &GitPushRequest {
+                        remote: None,
+                        branch: Some(bad.to_owned()),
+                        set_upstream: false,
+                    }
+                ),
+                Err(CodeToolError::InvalidInput { .. })
+            ),
+            "git_push must reject branch {bad:?}"
+        );
+        assert!(
+            matches!(
+                git_pull(
+                    &jail,
+                    &GitPullRequest {
+                        remote: None,
+                        branch: Some(bad.to_owned()),
+                        ..Default::default()
+                    }
+                ),
+                Err(CodeToolError::InvalidInput { .. })
+            ),
+            "git_pull must reject branch {bad:?}"
+        );
+    }
+
+    // Bad start_point & conflicting flags rejected
+    assert!(matches!(
+        git_checkout(
+            &jail,
+            &GitCheckoutRequest {
+                branch: "valid-branch".to_owned(),
+                create: true,
+                start_point: Some("--track".to_owned()),
+            }
+        ),
+        Err(CodeToolError::InvalidInput { .. })
+    ));
+    assert!(matches!(
+        git_checkout(
+            &jail,
+            &GitCheckoutRequest {
+                branch: "main".to_owned(),
+                create: false,
+                start_point: Some("HEAD".to_owned()),
+            }
+        ),
+        Err(CodeToolError::InvalidInput { .. })
+    ));
+    assert!(matches!(
+        git_pull(
+            &jail,
+            &GitPullRequest {
+                rebase: true,
+                ff_only: true,
+                ..Default::default()
+            }
+        ),
+        Err(CodeToolError::InvalidInput { .. })
+    ));
+
+    // 2. Path validation blocks .git, .warpin-checkpoints, .worktrees, and .. across stage/unstage/discard
+    for bad_path in [
+        "../outside.txt",
+        "/etc/passwd",
+        ".git/config",
+        ".GIT/HEAD",
+        ".warpin-checkpoints/index.json",
+        ".worktrees/wt-1/file.txt",
+    ] {
+        assert!(
+            git_stage(
+                &jail,
+                &GitStageRequest {
+                    paths: vec![bad_path.to_owned()],
+                    all: false,
+                }
+            )
+            .is_err(),
+            "git_stage must reject {bad_path:?}"
+        );
+        assert!(
+            git_unstage(
+                &jail,
+                &GitUnstageRequest {
+                    paths: vec![bad_path.to_owned()],
+                    all: false,
+                }
+            )
+            .is_err(),
+            "git_unstage must reject {bad_path:?}"
+        );
+        assert!(
+            git_discard(
+                &jail,
+                &GitDiscardRequest {
+                    paths: vec![bad_path.to_owned()],
+                    include_untracked: true,
+                }
+            )
+            .is_err(),
+            "git_discard must reject {bad_path:?}"
+        );
+    }
+
+    // Empty paths with all == false rejected for stage & unstage
+    assert!(matches!(
+        git_stage(&jail, &GitStageRequest::default()),
+        Err(CodeToolError::InvalidInput { .. })
+    ));
+    assert!(matches!(
+        git_unstage(&jail, &GitUnstageRequest::default()),
+        Err(CodeToolError::InvalidInput { .. })
+    ));
+
+    // 3. Parent-repo jail confinement across ALL new workbench APIs!
+    let sub_jail = WorkspaceJail::new(repo.path().join("nested_pkg")).unwrap();
+    let sub_summary = git_summary(&sub_jail).unwrap();
+    assert!(
+        !sub_summary.is_git_repo,
+        "subdirectory inside parent git repo must NOT leak parent repo summary"
+    );
+    assert!(matches!(
+        git_branches(&sub_jail),
+        Err(CodeToolError::NotAGitRepository { .. })
+    ));
+    assert!(matches!(
+        git_checkout(
+            &sub_jail,
+            &GitCheckoutRequest {
+                branch: "escape".to_owned(),
+                create: true,
+                start_point: None,
+            }
+        ),
+        Err(CodeToolError::NotAGitRepository { .. })
+    ));
+    assert!(matches!(
+        git_stage(
+            &sub_jail,
+            &GitStageRequest {
+                paths: vec![],
+                all: true,
+            }
+        ),
+        Err(CodeToolError::NotAGitRepository { .. })
+    ));
+    assert!(matches!(
+        git_unstage(
+            &sub_jail,
+            &GitUnstageRequest {
+                paths: vec![],
+                all: true,
+            }
+        ),
+        Err(CodeToolError::NotAGitRepository { .. })
+    ));
+    assert!(matches!(
+        git_commit(
+            &sub_jail,
+            &GitCommitRequest {
+                message: "nope".to_owned(),
+                stage_all: true,
+            }
+        ),
+        Err(CodeToolError::NotAGitRepository { .. })
+    ));
+    assert!(matches!(
+        git_fetch(&sub_jail, &GitFetchRequest::default()),
+        Err(CodeToolError::NotAGitRepository { .. })
+    ));
+    assert!(matches!(
+        git_pull(&sub_jail, &GitPullRequest::default()),
+        Err(CodeToolError::NotAGitRepository { .. })
+    ));
+    assert!(matches!(
+        git_push(&sub_jail, &GitPushRequest::default()),
+        Err(CodeToolError::NotAGitRepository { .. })
+    ));
+    assert!(matches!(
+        git_stash(&sub_jail, &GitStashRequest::List),
+        Err(CodeToolError::NotAGitRepository { .. })
+    ));
+    assert!(matches!(
+        git_log(&sub_jail, &GitLogRequest::default()),
+        Err(CodeToolError::NotAGitRepository { .. })
+    ));
+    assert!(matches!(
+        git_discard(
+            &sub_jail,
+            &GitDiscardRequest {
+                paths: vec!["app.rs".to_owned()],
+                include_untracked: false,
+            }
+        ),
+        Err(CodeToolError::NotAGitRepository { .. })
+    ));
+
+    // Symlink escape guard on git_discard untracked deletion
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::symlink;
+        let outside = TempDir::new().unwrap();
+        let victim = outside.path().join("victim.txt");
+        fs::write(&victim, "keep-outside\n").unwrap();
+        symlink(&victim, repo.path().join("evil_link.txt")).unwrap();
+        assert!(matches!(
+            git_discard(
+                &jail,
+                &GitDiscardRequest {
+                    paths: vec!["evil_link.txt".to_owned()],
+                    include_untracked: true,
+                }
+            ),
+            Err(CodeToolError::PathEscape { .. })
+        ));
+        assert_eq!(fs::read_to_string(&victim).unwrap(), "keep-outside\n");
+    }
+}
+
+#[test]
+fn git_summary_handles_conflicts_renames_both_staged_and_unstaged_and_prune() {
+    let bare = TempDir::new().unwrap();
+    run_git(bare.path(), &["init", "--bare", "-b", "main"]);
+    let bare_url = bare.path().to_string_lossy().into_owned();
+
+    let repo = init_git_repo();
+    fs::write(repo.path().join("shared.txt"), "line1\n").unwrap();
+    fs::write(repo.path().join("old_name.txt"), "rename-me\n").unwrap();
+    run_git(repo.path(), &["add", "."]);
+    run_git(repo.path(), &["commit", "-m", "initial"]);
+    run_git(repo.path(), &["remote", "add", "origin", &bare_url]);
+
+    let jail = WorkspaceJail::new(repo.path()).unwrap();
+    git_push(
+        &jail,
+        &GitPushRequest {
+            remote: Some("origin".to_owned()),
+            branch: Some("main".to_owned()),
+            set_upstream: true,
+        },
+    )
+    .unwrap();
+
+    // Create & push temporary branch, then delete it on bare remote and verify fetch --prune removes it
+    git_checkout(
+        &jail,
+        &GitCheckoutRequest {
+            branch: "temp/to-prune".to_owned(),
+            create: true,
+            start_point: None,
+        },
+    )
+    .unwrap();
+    git_push(&jail, &GitPushRequest::default()).unwrap();
+    git_checkout(
+        &jail,
+        &GitCheckoutRequest {
+            branch: "main".to_owned(),
+            create: false,
+            start_point: None,
+        },
+    )
+    .unwrap();
+    assert!(
+        git_branches(&jail)
+            .unwrap()
+            .remote
+            .contains(&"origin/temp/to-prune".to_owned())
+    );
+    run_git(bare.path(), &["branch", "-D", "temp/to-prune"]);
+    git_fetch(
+        &jail,
+        &GitFetchRequest {
+            remote: Some("origin".to_owned()),
+            prune: true,
+        },
+    )
+    .unwrap();
+    assert!(
+        !git_branches(&jail)
+            .unwrap()
+            .remote
+            .contains(&"origin/temp/to-prune".to_owned())
+    );
+
+    // Test staged rename + both staged-and-unstaged (MM) in git_summary
+    run_git(repo.path(), &["mv", "old_name.txt", "new_name.txt"]);
+    fs::write(repo.path().join("shared.txt"), "staged-v2\n").unwrap();
+    git_stage(
+        &jail,
+        &GitStageRequest {
+            paths: vec!["shared.txt".to_owned()],
+            all: false,
+        },
+    )
+    .unwrap();
+    fs::write(repo.path().join("shared.txt"), "unstaged-v3\n").unwrap();
+
+    let sum = git_summary(&jail).unwrap();
+    assert_eq!(sum.staged_count, 2);
+    assert_eq!(sum.unstaged_count, 1);
+    let renamed = sum.changed_files.iter().find(|f| f.path == "new_name.txt").unwrap();
+    assert_eq!(renamed.index_status, "R");
+    assert!(renamed.staged);
+    assert!(!renamed.unstaged);
+    let mm = sum.changed_files.iter().find(|f| f.path == "shared.txt").unwrap();
+    assert_eq!(mm.index_status, "M");
+    assert_eq!(mm.worktree_status, "M");
+    assert!(mm.staged && mm.unstaged);
+
+    // Reset before creating a real merge conflict
+    run_git(repo.path(), &["reset", "--hard", "HEAD"]);
+
+    git_checkout(
+        &jail,
+        &GitCheckoutRequest {
+            branch: "conflict-branch".to_owned(),
+            create: true,
+            start_point: None,
+        },
+    )
+    .unwrap();
+    fs::write(repo.path().join("shared.txt"), "branch-side\n").unwrap();
+    git_commit(
+        &jail,
+        &GitCommitRequest {
+            message: "branch edit".to_owned(),
+            stage_all: true,
+        },
+    )
+    .unwrap();
+
+    git_checkout(
+        &jail,
+        &GitCheckoutRequest {
+            branch: "main".to_owned(),
+            create: false,
+            start_point: None,
+        },
+    )
+    .unwrap();
+    fs::write(repo.path().join("shared.txt"), "main-side\n").unwrap();
+    git_commit(
+        &jail,
+        &GitCommitRequest {
+            message: "main edit".to_owned(),
+            stage_all: true,
+        },
+    )
+    .unwrap();
+
+    let merge_out = Command::new("git")
+        .args(["merge", "conflict-branch"])
+        .current_dir(repo.path())
+        .output()
+        .unwrap();
+    assert!(!merge_out.status.success(), "expected merge conflict");
+
+    let conflict_sum = git_summary(&jail).unwrap();
+    assert_eq!(conflict_sum.conflicted_count, 1);
+    assert!(!conflict_sum.clean);
+    let cf = conflict_sum
+        .changed_files
+        .iter()
+        .find(|f| f.path == "shared.txt")
+        .unwrap();
+    assert!(cf.conflicted);
+    assert_eq!(cf.index_status, "U");
+    assert_eq!(cf.worktree_status, "U");
 }
 
 

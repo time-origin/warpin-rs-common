@@ -1,7 +1,9 @@
 use std::collections::{BTreeMap, BTreeSet};
 use std::ffi::OsStr;
+use std::io::Read;
 use std::path::{Path, PathBuf};
-use std::process::Command;
+use std::process::{Command, Stdio};
+use std::time::{Duration, Instant};
 
 use chrono::{DateTime, Utc};
 use serde::{Deserialize, Serialize};
@@ -10,8 +12,8 @@ use uuid::Uuid;
 
 use crate::edit::{atomic_write_bytes, sha256_hex};
 use crate::jail::{
-    CHECKPOINTS_DIR_NAME, WORKTREES_DIR_NAME, parse_rel_components, strip_windows_verbatim_prefix,
-    validate_worktree_name,
+    CHECKPOINTS_DIR_NAME, ResolvedPath, WORKTREES_DIR_NAME, parse_rel_components,
+    strip_windows_verbatim_prefix, validate_worktree_name,
 };
 use crate::read::floor_char_boundary;
 use crate::search::collect_workspace_files;
@@ -19,10 +21,18 @@ use crate::{CodeToolError, WorkspaceJail};
 
 pub const DEFAULT_GIT_DIFF_MAX_BYTES: usize = 128 * 1024; // 128 KiB
 pub const HARD_GIT_DIFF_MAX_BYTES: usize = 128 * 1024; // 128 KiB
+pub const DEFAULT_GIT_SUMMARY_MAX_FILES: usize = 200;
+pub const DEFAULT_GIT_LOG_LIMIT: usize = 15;
+pub const HARD_GIT_LOG_LIMIT: usize = 50;
+pub const GIT_FETCH_TIMEOUT_SECS: u64 = 60;
+pub const GIT_PULL_TIMEOUT_SECS: u64 = 90;
+pub const GIT_PUSH_TIMEOUT_SECS: u64 = 90;
 
 const GIT_EMPTY_TREE_SHA: &str = "4b825dc642cb6eb9a060e54bf8d69288fbee4904";
 const CHECKPOINT_STORE_DIR_GIT: &str = "warpin-checkpoints";
 const CHECKPOINT_STORE_DIR_NONGIT: &str = ".warpin-checkpoints";
+const MAX_GIT_OUTPUT_CAPTURE_BYTES: usize = 2 * 1024 * 1024; // 2 MiB pipe cap
+const MAX_GIT_SUMMARY_OUTPUT_BYTES: usize = 64 * 1024; // 64 KiB summary text cap
 
 /// Structured repository status returned by `git_status`.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -148,6 +158,265 @@ pub struct CheckpointRestoreResult {
     pub removed_files: Vec<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub head_sha: Option<String>,
+}
+
+/// Single changed-file entry returned by `git_summary`.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct GitChangedFile {
+    pub path: String,
+    pub index_status: String,
+    pub worktree_status: String,
+    pub staged: bool,
+    pub unstaged: bool,
+    pub untracked: bool,
+    pub conflicted: bool,
+}
+
+/// Fast single-call repository snapshot returned by `git_summary`.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct GitSummaryResult {
+    pub is_git_repo: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub branch: Option<String>,
+    pub detached_head: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub head_sha: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub short_sha: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub upstream: Option<String>,
+    pub ahead: u32,
+    pub behind: u32,
+    pub staged_count: u32,
+    pub unstaged_count: u32,
+    pub untracked_count: u32,
+    pub conflicted_count: u32,
+    pub clean: bool,
+    pub remotes: Vec<String>,
+    pub stash_count: u32,
+    pub changed_files: Vec<GitChangedFile>,
+    pub truncated: bool,
+}
+
+/// Result returned by `git_init`.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct GitInitResult {
+    pub initialized: bool,
+    pub branch: String,
+}
+
+/// Local branch metadata item returned by `git_branches`.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct GitBranchItem {
+    pub name: String,
+    pub is_current: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub upstream: Option<String>,
+    pub ahead: u32,
+    pub behind: u32,
+    pub short_sha: String,
+    pub subject: String,
+}
+
+/// Local and remote-tracking branches returned by `git_branches`.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct GitBranchesResult {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub current: Option<String>,
+    pub local: Vec<GitBranchItem>,
+    pub remote: Vec<String>,
+}
+
+/// Request parameters for `git_checkout`.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct GitCheckoutRequest {
+    pub branch: String,
+    #[serde(default)]
+    pub create: bool,
+    #[serde(default, alias = "startPoint", skip_serializing_if = "Option::is_none")]
+    pub start_point: Option<String>,
+}
+
+/// Result returned by `git_checkout`.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct GitCheckoutResult {
+    pub branch: String,
+    pub created: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub head_sha: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub short_sha: Option<String>,
+}
+
+/// Request parameters for `git_stage`.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct GitStageRequest {
+    #[serde(default)]
+    pub paths: Vec<String>,
+    #[serde(default)]
+    pub all: bool,
+}
+
+/// Result returned by `git_stage`.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct GitStageResult {
+    pub staged_all: bool,
+    pub paths: Vec<String>,
+    pub staged_count: u32,
+}
+
+/// Request parameters for `git_unstage`.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct GitUnstageRequest {
+    #[serde(default)]
+    pub paths: Vec<String>,
+    #[serde(default)]
+    pub all: bool,
+}
+
+/// Result returned by `git_unstage`.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct GitUnstageResult {
+    pub unstaged_all: bool,
+    pub paths: Vec<String>,
+    pub staged_count: u32,
+}
+
+/// Request parameters for `git_commit`.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct GitCommitRequest {
+    pub message: String,
+    #[serde(default, alias = "stageAll")]
+    pub stage_all: bool,
+}
+
+/// Result returned by `git_commit`.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct GitCommitResult {
+    pub commit_sha: String,
+    pub short_sha: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub branch: Option<String>,
+    pub summary: String,
+}
+
+/// Request parameters for `git_fetch`.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct GitFetchRequest {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub remote: Option<String>,
+    #[serde(default)]
+    pub prune: bool,
+}
+
+/// Request parameters for `git_pull`.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct GitPullRequest {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub remote: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub branch: Option<String>,
+    #[serde(default)]
+    pub rebase: bool,
+    #[serde(default, alias = "ffOnly")]
+    pub ff_only: bool,
+}
+
+/// Request parameters for `git_push`.
+///
+/// Intentionally does not expose `--force` / `-f`.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct GitPushRequest {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub remote: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub branch: Option<String>,
+    #[serde(default, alias = "setUpstream")]
+    pub set_upstream: bool,
+}
+
+/// Structured command outcome returned by `git_fetch`, `git_pull`, and `git_push`.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct GitCommandSummary {
+    pub ok: bool,
+    pub stdout: String,
+    pub stderr: String,
+    pub summary: String,
+}
+
+/// Action variants for `git_stash`.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "action", rename_all = "snake_case")]
+pub enum GitStashRequest {
+    List,
+    Push {
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        message: Option<String>,
+        #[serde(default, alias = "includeUntracked")]
+        include_untracked: bool,
+    },
+    Pop {
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        index: Option<u32>,
+    },
+    Drop {
+        index: u32,
+    },
+}
+
+/// Metadata describing a single Git stash entry.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct GitStashItem {
+    pub index: u32,
+    pub reference: String,
+    pub message: String,
+    pub created_at: String,
+}
+
+/// Result returned by `git_stash`.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct GitStashResult {
+    pub action: String,
+    pub summary: String,
+    pub stashes: Vec<GitStashItem>,
+}
+
+/// Request parameters for `git_log`.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct GitLogRequest {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub limit: Option<usize>,
+}
+
+/// Single commit metadata item returned by `git_log`.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct GitCommitLogItem {
+    pub sha: String,
+    pub short_sha: String,
+    pub author_name: String,
+    pub committed_at: String,
+    pub subject: String,
+}
+
+/// Bounded commit log returned by `git_log`.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct GitLogResult {
+    pub commits: Vec<GitCommitLogItem>,
+}
+
+/// Request parameters for `git_discard`.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct GitDiscardRequest {
+    pub paths: Vec<String>,
+    #[serde(default, alias = "includeUntracked")]
+    pub include_untracked: bool,
+}
+
+/// Result returned by `git_discard`.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct GitDiscardResult {
+    pub restored_paths: Vec<String>,
+    pub deleted_untracked_paths: Vec<String>,
 }
 
 #[derive(Clone, Debug)]
@@ -283,6 +552,960 @@ pub fn git_status(jail: &WorkspaceJail) -> Result<GitStatusResult, CodeToolError
         unstaged: unstaged.into_iter().collect(),
         untracked: untracked.into_iter().collect(),
         unmerged: unmerged.into_iter().collect(),
+    })
+}
+
+/// Fast single-call Git repository snapshot for UI footer bars and workbenches.
+///
+/// Returns cleanly with `is_git_repo: false` (instead of erroring) when `jail.root()`
+/// is not itself a Git repository root.
+pub fn git_summary(jail: &WorkspaceJail) -> Result<GitSummaryResult, CodeToolError> {
+    let ctx = match resolve_git_context(jail) {
+        Ok(ctx) => ctx,
+        Err(CodeToolError::NotAGitRepository { .. }) => {
+            return Ok(GitSummaryResult {
+                is_git_repo: false,
+                branch: None,
+                detached_head: false,
+                head_sha: None,
+                short_sha: None,
+                upstream: None,
+                ahead: 0,
+                behind: 0,
+                staged_count: 0,
+                unstaged_count: 0,
+                untracked_count: 0,
+                conflicted_count: 0,
+                clean: true,
+                remotes: Vec::new(),
+                stash_count: 0,
+                changed_files: Vec::new(),
+                truncated: false,
+            });
+        }
+        Err(err) => return Err(err),
+    };
+
+    let stdout = run_git_bytes(
+        &ctx.work_tree,
+        &[
+            "-c",
+            "core.quotepath=false",
+            "status",
+            "--porcelain=v2",
+            "--branch",
+            "--untracked-files=all",
+            "-z",
+        ],
+        &[],
+    )?;
+
+    let mut branch: Option<String> = None;
+    let mut detached_head = false;
+    let mut head_sha: Option<String> = None;
+    let mut short_sha: Option<String> = None;
+    let mut upstream: Option<String> = None;
+    let mut ahead: u32 = 0;
+    let mut behind: u32 = 0;
+    let mut changed_map: BTreeMap<String, GitChangedFile> = BTreeMap::new();
+
+    let records: Vec<&[u8]> = stdout.split(|&b| b == 0).collect();
+    let mut i = 0usize;
+    while i < records.len() {
+        let rec = records[i];
+        i += 1;
+        if rec.is_empty() {
+            continue;
+        }
+        let line = String::from_utf8_lossy(rec);
+        if let Some(rest) = line.strip_prefix("# branch.oid ") {
+            let val = rest.trim();
+            if val != "(initial)" && !val.is_empty() {
+                short_sha = Some(short_oid(val));
+                head_sha = Some(val.to_owned());
+            }
+        } else if let Some(rest) = line.strip_prefix("# branch.head ") {
+            let val = rest.trim();
+            if val == "(detached)" {
+                detached_head = true;
+                branch = None;
+            } else if !val.is_empty() {
+                detached_head = false;
+                branch = Some(val.to_owned());
+            }
+        } else if let Some(rest) = line.strip_prefix("# branch.upstream ") {
+            let val = rest.trim();
+            if !val.is_empty() {
+                upstream = Some(val.to_owned());
+            }
+        } else if let Some(rest) = line.strip_prefix("# branch.ab ") {
+            for token in rest.split_whitespace() {
+                if let Some(a) = token.strip_prefix('+') {
+                    if let Ok(n) = a.parse::<u32>() {
+                        ahead = n;
+                    }
+                } else if let Some(b) = token.strip_prefix('-')
+                    && let Ok(n) = b.parse::<u32>()
+                {
+                    behind = n;
+                }
+            }
+        } else if let Some(rest) = line.strip_prefix("1 ") {
+            let parts: Vec<&str> = rest.splitn(8, ' ').collect();
+            if parts.len() == 8 {
+                let xy = parts[0].as_bytes();
+                let path = parts[7].trim_end_matches('/').to_owned();
+                if xy.len() == 2 && !path.is_empty() {
+                    let index_status = porcelain_code(xy[0]);
+                    let worktree_status = porcelain_code(xy[1]);
+                    let staged = !index_status.is_empty();
+                    let unstaged = !worktree_status.is_empty();
+                    changed_map.insert(
+                        path.clone(),
+                        GitChangedFile {
+                            path,
+                            index_status,
+                            worktree_status,
+                            staged,
+                            unstaged,
+                            untracked: false,
+                            conflicted: false,
+                        },
+                    );
+                }
+            }
+        } else if let Some(rest) = line.strip_prefix("2 ") {
+            let parts: Vec<&str> = rest.splitn(9, ' ').collect();
+            if parts.len() == 9 {
+                let xy = parts[0].as_bytes();
+                let path = parts[8].trim_end_matches('/').to_owned();
+                if xy.len() == 2 && !path.is_empty() {
+                    let index_status = porcelain_code(xy[0]);
+                    let worktree_status = porcelain_code(xy[1]);
+                    let staged = !index_status.is_empty();
+                    let unstaged = !worktree_status.is_empty();
+                    changed_map.insert(
+                        path.clone(),
+                        GitChangedFile {
+                            path,
+                            index_status,
+                            worktree_status,
+                            staged,
+                            unstaged,
+                            untracked: false,
+                            conflicted: false,
+                        },
+                    );
+                }
+            }
+            if i < records.len() {
+                i += 1;
+            }
+        } else if let Some(rest) = line.strip_prefix("u ") {
+            let parts: Vec<&str> = rest.splitn(10, ' ').collect();
+            if parts.len() == 10 {
+                let xy = parts[0].as_bytes();
+                let path = parts[9].trim_end_matches('/').to_owned();
+                if xy.len() == 2 && !path.is_empty() {
+                    changed_map.insert(
+                        path.clone(),
+                        GitChangedFile {
+                            path,
+                            index_status: (xy[0] as char).to_string(),
+                            worktree_status: (xy[1] as char).to_string(),
+                            staged: false,
+                            unstaged: false,
+                            untracked: false,
+                            conflicted: true,
+                        },
+                    );
+                }
+            }
+        } else if let Some(rest) = line.strip_prefix("? ") {
+            let path = rest.trim_end_matches('/').to_owned();
+            if !path.is_empty() {
+                changed_map.insert(
+                    path.clone(),
+                    GitChangedFile {
+                        path,
+                        index_status: "?".to_owned(),
+                        worktree_status: "?".to_owned(),
+                        staged: false,
+                        unstaged: false,
+                        untracked: true,
+                        conflicted: false,
+                    },
+                );
+            }
+        }
+    }
+
+    let mut staged_count: u32 = 0;
+    let mut unstaged_count: u32 = 0;
+    let mut untracked_count: u32 = 0;
+    let mut conflicted_count: u32 = 0;
+    for entry in changed_map.values() {
+        if entry.staged {
+            staged_count += 1;
+        }
+        if entry.unstaged {
+            unstaged_count += 1;
+        }
+        if entry.untracked {
+            untracked_count += 1;
+        }
+        if entry.conflicted {
+            conflicted_count += 1;
+        }
+    }
+
+    let clean = staged_count == 0
+        && unstaged_count == 0
+        && untracked_count == 0
+        && conflicted_count == 0;
+
+    let truncated = changed_map.len() > DEFAULT_GIT_SUMMARY_MAX_FILES;
+    let changed_files: Vec<GitChangedFile> = changed_map
+        .into_values()
+        .take(DEFAULT_GIT_SUMMARY_MAX_FILES)
+        .collect();
+
+    let remotes = list_git_remotes(&ctx.work_tree)?;
+    let stash_count = count_git_stashes(&ctx.work_tree)?;
+
+    Ok(GitSummaryResult {
+        is_git_repo: true,
+        branch,
+        detached_head,
+        head_sha,
+        short_sha,
+        upstream,
+        ahead,
+        behind,
+        staged_count,
+        unstaged_count,
+        untracked_count,
+        conflicted_count,
+        clean,
+        remotes,
+        stash_count,
+        changed_files,
+        truncated,
+    })
+}
+
+/// Initializes a new Git repository strictly at `jail.root()`.
+///
+/// Refuses if `jail.root()` is already a Git repository root or already contains a `.git` entry.
+pub fn git_init(jail: &WorkspaceJail) -> Result<GitInitResult, CodeToolError> {
+    if resolve_git_context(jail).is_ok()
+        || std::fs::symlink_metadata(jail.root().join(".git")).is_ok()
+    {
+        return Err(CodeToolError::AlreadyExists {
+            path: ".git".to_owned(),
+        });
+    }
+
+    run_git_bytes(&jail.git_working_dir(), &["init"], &[])?;
+    let ctx = resolve_git_context(jail)?;
+    let branch = git_current_branch(&ctx.work_tree).unwrap_or_else(|| "main".to_owned());
+
+    Ok(GitInitResult {
+        initialized: true,
+        branch,
+    })
+}
+
+/// Lists local branches (with upstream tracking and ahead/behind counts) and remote-tracking branches.
+pub fn git_branches(jail: &WorkspaceJail) -> Result<GitBranchesResult, CodeToolError> {
+    let ctx = resolve_git_context(jail)?;
+    let current = git_current_branch(&ctx.work_tree);
+
+    let local_bytes = run_git_bytes(
+        &ctx.work_tree,
+        &[
+            "-c",
+            "core.quotepath=false",
+            "for-each-ref",
+            "--sort=-HEAD",
+            "--sort=refname",
+            "--format=%(HEAD)%1f%(refname:strip=2)%1f%(upstream:short)%1f%(upstream:track,nobracket)%1f%(objectname:short=7)%1f%(contents:subject)%00",
+            "refs/heads",
+        ],
+        &[
+            ("LC_ALL", "C".to_owned()),
+            ("LC_MESSAGES", "C".to_owned()),
+            ("LANGUAGE", "C".to_owned()),
+        ],
+    )?;
+
+    let mut local = Vec::new();
+    for raw_rec in local_bytes.split(|&b| b == 0) {
+        let rec = String::from_utf8_lossy(raw_rec);
+        let trimmed = rec.trim_matches(|c| c == '\r' || c == '\n');
+        if trimmed.is_empty() {
+            continue;
+        }
+        let cols: Vec<&str> = trimmed.splitn(6, '\x1f').collect();
+        if cols.len() != 6 {
+            continue;
+        }
+        let is_current = cols[0] == "*";
+        let name = cols[1].to_owned();
+        if name.is_empty() {
+            continue;
+        }
+        let upstream = if cols[2].is_empty() {
+            None
+        } else {
+            Some(cols[2].to_owned())
+        };
+        let (ahead, behind) = parse_upstream_track(cols[3]);
+        let short_sha = cols[4].to_owned();
+        let subject = cols[5].to_owned();
+        local.push(GitBranchItem {
+            name,
+            is_current,
+            upstream,
+            ahead,
+            behind,
+            short_sha,
+            subject,
+        });
+    }
+
+    let remote_bytes = run_git_bytes(
+        &ctx.work_tree,
+        &[
+            "-c",
+            "core.quotepath=false",
+            "for-each-ref",
+            "--sort=refname",
+            "--format=%(symref)%1f%(refname:strip=2)%00",
+            "refs/remotes",
+        ],
+        &[],
+    )?;
+
+    let mut remote = Vec::new();
+    for raw_rec in remote_bytes.split(|&b| b == 0) {
+        let rec = String::from_utf8_lossy(raw_rec);
+        let trimmed = rec.trim_matches(|c| c == '\r' || c == '\n');
+        if trimmed.is_empty() {
+            continue;
+        }
+        let cols: Vec<&str> = trimmed.splitn(2, '\x1f').collect();
+        if cols.len() != 2 {
+            continue;
+        }
+        // Skip symbolic remote HEAD pointers (e.g. `origin/HEAD`).
+        if !cols[0].is_empty() || cols[1].is_empty() {
+            continue;
+        }
+        remote.push(cols[1].to_owned());
+    }
+
+    Ok(GitBranchesResult {
+        current,
+        local,
+        remote,
+    })
+}
+
+/// Switches to an existing branch (`git checkout <branch>`) or creates and switches to a new branch
+/// (`git checkout -b <branch> [start_point]`). Never passes `--force`.
+pub fn git_checkout(
+    jail: &WorkspaceJail,
+    req: &GitCheckoutRequest,
+) -> Result<GitCheckoutResult, CodeToolError> {
+    let ctx = resolve_git_context(jail)?;
+    validate_git_branch_name(&req.branch, "branch")?;
+
+    if let Some(sp) = req.start_point.as_deref() {
+        if !req.create {
+            return Err(CodeToolError::InvalidInput {
+                message: "start_point can only be specified when create is true".to_owned(),
+            });
+        }
+        validate_git_start_point(sp, "start_point")?;
+    }
+
+    if req.create {
+        let mut args = vec!["checkout".to_owned(), "-b".to_owned(), req.branch.clone()];
+        if let Some(sp) = req.start_point.as_deref() {
+            args.push(sp.to_owned());
+        }
+        run_git_bytes(&ctx.work_tree, &args, &[])?;
+    } else {
+        if !git_local_branch_exists(&ctx.work_tree, &req.branch)
+            && !git_remote_tracking_branch_exists(&ctx.work_tree, &req.branch)
+        {
+            return Err(CodeToolError::GitCommandFailed {
+                args: format!("checkout {}", req.branch),
+                stderr: format!("branch '{}' does not exist", req.branch),
+            });
+        }
+        run_git_bytes(&ctx.work_tree, &["checkout", &req.branch], &[])?;
+    }
+
+    let head_sha = git_head_sha(&ctx.work_tree);
+    let short_sha = head_sha.as_deref().map(short_oid);
+    let branch = git_current_branch(&ctx.work_tree).unwrap_or_else(|| req.branch.clone());
+
+    Ok(GitCheckoutResult {
+        branch,
+        created: req.create,
+        head_sha,
+        short_sha,
+    })
+}
+
+/// Stages workspace paths (or all changes when `all == true`) strictly inside `jail`.
+pub fn git_stage(
+    jail: &WorkspaceJail,
+    req: &GitStageRequest,
+) -> Result<GitStageResult, CodeToolError> {
+    let ctx = resolve_git_context(jail)?;
+    let clean_paths = validate_git_worktree_rel_paths(jail, &req.paths)?;
+
+    if req.all {
+        stage_all_workspace(&ctx)?;
+    } else {
+        if clean_paths.is_empty() {
+            return Err(CodeToolError::InvalidInput {
+                message: "paths must not be empty when all is false".to_owned(),
+            });
+        }
+        for rel in &clean_paths {
+            verify_no_symlink_ancestors(&ctx.work_tree, rel)?;
+        }
+        let mut args = Vec::with_capacity(clean_paths.len() + 3);
+        args.push("--literal-pathspecs".to_owned());
+        args.push("add".to_owned());
+        args.push("--".to_owned());
+        args.extend(clean_paths.iter().cloned());
+        run_git_bytes(&ctx.work_tree, &args, &[])?;
+    }
+
+    let staged_count = count_staged_files(&ctx.work_tree)?;
+    Ok(GitStageResult {
+        staged_all: req.all,
+        paths: clean_paths,
+        staged_count,
+    })
+}
+
+/// Unstages workspace paths (or all staged changes when `all == true`), handling unborn `HEAD` cleanly.
+pub fn git_unstage(
+    jail: &WorkspaceJail,
+    req: &GitUnstageRequest,
+) -> Result<GitUnstageResult, CodeToolError> {
+    let ctx = resolve_git_context(jail)?;
+    let clean_paths = validate_git_worktree_rel_paths(jail, &req.paths)?;
+    let has_head = git_head_sha(&ctx.work_tree).is_some();
+
+    if req.all {
+        if has_head {
+            run_git_bytes(&ctx.work_tree, &["reset", "HEAD", "--"], &[])?;
+        } else {
+            run_git_bytes(
+                &ctx.work_tree,
+                &["rm", "-r", "--cached", "--ignore-unmatch", "-q", "--", "."],
+                &[],
+            )?;
+        }
+    } else {
+        if clean_paths.is_empty() {
+            return Err(CodeToolError::InvalidInput {
+                message: "paths must not be empty when all is false".to_owned(),
+            });
+        }
+        for rel in &clean_paths {
+            verify_no_symlink_ancestors(&ctx.work_tree, rel)?;
+        }
+        if has_head {
+            let mut args = Vec::with_capacity(clean_paths.len() + 4);
+            args.push("--literal-pathspecs".to_owned());
+            args.push("reset".to_owned());
+            args.push("HEAD".to_owned());
+            args.push("--".to_owned());
+            args.extend(clean_paths.iter().cloned());
+            run_git_bytes(&ctx.work_tree, &args, &[])?;
+        } else {
+            let mut args = Vec::with_capacity(clean_paths.len() + 7);
+            args.push("--literal-pathspecs".to_owned());
+            args.push("rm".to_owned());
+            args.push("-r".to_owned());
+            args.push("--cached".to_owned());
+            args.push("--ignore-unmatch".to_owned());
+            args.push("-q".to_owned());
+            args.push("--".to_owned());
+            args.extend(clean_paths.iter().cloned());
+            run_git_bytes(&ctx.work_tree, &args, &[])?;
+        }
+    }
+
+    let staged_count = count_staged_files(&ctx.work_tree)?;
+    Ok(GitUnstageResult {
+        unstaged_all: req.all,
+        paths: clean_paths,
+        staged_count,
+    })
+}
+
+/// Commits staged changes (optionally staging all workspace changes first) using exact argv.
+pub fn git_commit(
+    jail: &WorkspaceJail,
+    req: &GitCommitRequest,
+) -> Result<GitCommitResult, CodeToolError> {
+    if req.message.contains('\0') {
+        return Err(CodeToolError::InvalidInput {
+            message: "commit message must not contain NUL bytes".to_owned(),
+        });
+    }
+    let trimmed = req.message.trim();
+    if trimmed.is_empty() {
+        return Err(CodeToolError::InvalidInput {
+            message: "commit message must not be empty".to_owned(),
+        });
+    }
+
+    let ctx = resolve_git_context(jail)?;
+    if req.stage_all {
+        stage_all_workspace(&ctx)?;
+    }
+
+    let stdout_bytes = run_git_bytes(&ctx.work_tree, &["commit", "-m", trimmed], &[])?;
+    let commit_sha = git_head_sha(&ctx.work_tree).ok_or_else(|| CodeToolError::GitCommandFailed {
+        args: "commit".to_owned(),
+        stderr: "HEAD commit SHA unavailable after git commit".to_owned(),
+    })?;
+    let short_sha = short_oid(&commit_sha);
+    let branch = git_current_branch(&ctx.work_tree);
+    let stdout_str = String::from_utf8_lossy(&stdout_bytes);
+    let summary = stdout_str
+        .lines()
+        .find(|line| !line.trim().is_empty())
+        .map(|line| line.trim().to_owned())
+        .unwrap_or_else(|| {
+            let subject = trimmed.lines().next().unwrap_or(trimmed);
+            format!("Committed {short_sha}: {subject}")
+        });
+
+    Ok(GitCommitResult {
+        commit_sha,
+        short_sha,
+        branch,
+        summary,
+    })
+}
+
+/// Fetches from a validated remote or all remotes with `GIT_TERMINAL_PROMPT=0` and a 60s timeout.
+pub fn git_fetch(
+    jail: &WorkspaceJail,
+    req: &GitFetchRequest,
+) -> Result<GitCommandSummary, CodeToolError> {
+    let ctx = resolve_git_context(jail)?;
+    if let Some(remote) = req.remote.as_deref() {
+        validate_remote_name(remote, "remote")?;
+        ensure_remote_exists(&ctx.work_tree, remote)?;
+    }
+
+    let mut args = vec!["fetch".to_owned()];
+    if req.prune {
+        args.push("--prune".to_owned());
+    }
+    if let Some(remote) = req.remote.as_deref() {
+        args.push(remote.to_owned());
+    } else {
+        args.push("--all".to_owned());
+    }
+
+    let output = run_git_with_timeout(
+        &ctx.work_tree,
+        &args,
+        &[],
+        Duration::from_secs(GIT_FETCH_TIMEOUT_SECS),
+    )?;
+    let fallback = match req.remote.as_deref() {
+        Some(r) => format!("Fetched from {r}"),
+        None => "Fetched all remotes".to_owned(),
+    };
+    Ok(build_command_summary(&output.stdout, &output.stderr, &fallback))
+}
+
+/// Pulls from upstream or a validated remote/branch with `GIT_TERMINAL_PROMPT=0` and a 90s timeout.
+pub fn git_pull(
+    jail: &WorkspaceJail,
+    req: &GitPullRequest,
+) -> Result<GitCommandSummary, CodeToolError> {
+    let ctx = resolve_git_context(jail)?;
+    if req.rebase && req.ff_only {
+        return Err(CodeToolError::InvalidInput {
+            message: "cannot specify both rebase and ff_only".to_owned(),
+        });
+    }
+
+    let mut target_remote = None;
+    if let Some(remote) = req.remote.as_deref() {
+        validate_remote_name(remote, "remote")?;
+        ensure_remote_exists(&ctx.work_tree, remote)?;
+        target_remote = Some(remote.to_owned());
+    }
+    if let Some(branch) = req.branch.as_deref() {
+        validate_git_branch_name(branch, "branch")?;
+        if target_remote.is_none() {
+            target_remote = Some(resolve_default_remote(&ctx.work_tree)?);
+        }
+    }
+
+    let mut args = vec!["pull".to_owned()];
+    if req.rebase {
+        args.push("--rebase".to_owned());
+    } else if req.ff_only {
+        args.push("--ff-only".to_owned());
+    }
+    if let Some(ref remote) = target_remote {
+        args.push(remote.clone());
+        if let Some(branch) = req.branch.as_deref() {
+            args.push(branch.to_owned());
+        }
+    }
+
+    let output = run_git_with_timeout(
+        &ctx.work_tree,
+        &args,
+        &[],
+        Duration::from_secs(GIT_PULL_TIMEOUT_SECS),
+    )?;
+    Ok(build_command_summary(
+        &output.stdout,
+        &output.stderr,
+        "Pull completed",
+    ))
+}
+
+/// Pushes to upstream or a validated remote/branch with `GIT_TERMINAL_PROMPT=0` and a 90s timeout.
+///
+/// Never exposes or passes `--force` / `-f` or force-push refspecs (`+<ref>`).
+pub fn git_push(
+    jail: &WorkspaceJail,
+    req: &GitPushRequest,
+) -> Result<GitCommandSummary, CodeToolError> {
+    let ctx = resolve_git_context(jail)?;
+
+    if let Some(remote) = req.remote.as_deref() {
+        validate_remote_name(remote, "remote")?;
+        ensure_remote_exists(&ctx.work_tree, remote)?;
+    }
+    if let Some(branch) = req.branch.as_deref() {
+        validate_git_branch_name(branch, "branch")?;
+    }
+
+    let current_branch = git_current_branch(&ctx.work_tree);
+    let current_upstream = git_current_upstream(&ctx.work_tree);
+    let remotes = list_git_remotes(&ctx.work_tree)?;
+    let needs_upstream = req.set_upstream || (current_upstream.is_none() && !remotes.is_empty());
+
+    let mut args = vec!["push".to_owned()];
+    if needs_upstream {
+        let target_remote = match req.remote.as_deref() {
+            Some(r) => r.to_owned(),
+            None => resolve_default_remote(&ctx.work_tree)?,
+        };
+        let target_branch = match req.branch.as_deref() {
+            Some(b) => b.to_owned(),
+            None => current_branch.ok_or_else(|| CodeToolError::InvalidInput {
+                message: "cannot set upstream from detached HEAD without specifying branch"
+                    .to_owned(),
+            })?,
+        };
+        validate_remote_name(&target_remote, "remote")?;
+        validate_git_branch_name(&target_branch, "branch")?;
+        args.push("-u".to_owned());
+        args.push(target_remote);
+        args.push(target_branch);
+    } else if let Some(remote) = req.remote.as_deref() {
+        args.push(remote.to_owned());
+        if let Some(branch) = req.branch.as_deref() {
+            args.push(branch.to_owned());
+        }
+    } else if let Some(branch) = req.branch.as_deref() {
+        let target_remote = resolve_default_remote(&ctx.work_tree)?;
+        validate_remote_name(&target_remote, "remote")?;
+        args.push(target_remote);
+        args.push(branch.to_owned());
+    }
+
+    let output = run_git_with_timeout(
+        &ctx.work_tree,
+        &args,
+        &[],
+        Duration::from_secs(GIT_PUSH_TIMEOUT_SECS),
+    )?;
+    Ok(build_command_summary(
+        &output.stdout,
+        &output.stderr,
+        "Push completed",
+    ))
+}
+
+/// Manages Git stashes (`list`, `push`, `pop`, `drop`) with strict stash reference validation.
+pub fn git_stash(
+    jail: &WorkspaceJail,
+    req: &GitStashRequest,
+) -> Result<GitStashResult, CodeToolError> {
+    let ctx = resolve_git_context(jail)?;
+    match req {
+        GitStashRequest::List => {
+            let stashes = list_git_stashes(&ctx.work_tree)?;
+            let summary = format!("Found {} stash(es)", stashes.len());
+            Ok(GitStashResult {
+                action: "list".to_owned(),
+                summary,
+                stashes,
+            })
+        }
+        GitStashRequest::Push {
+            message,
+            include_untracked,
+        } => {
+            let mut args = vec!["stash".to_owned(), "push".to_owned()];
+            if *include_untracked {
+                args.push("--include-untracked".to_owned());
+            }
+            if let Some(raw_msg) = message.as_deref() {
+                if raw_msg.contains('\0') {
+                    return Err(CodeToolError::InvalidInput {
+                        message: "stash message must not contain NUL bytes".to_owned(),
+                    });
+                }
+                let trimmed = raw_msg.trim();
+                if !trimmed.is_empty() {
+                    args.push(format!("--message={trimmed}"));
+                }
+            }
+            if *include_untracked
+                && ctx.work_tree.join(WORKTREES_DIR_NAME).exists()
+                && !git_path_is_ignored(&ctx.work_tree, WORKTREES_DIR_NAME)
+            {
+                args.push("--".to_owned());
+                args.push(".".to_owned());
+                args.push(format!(":(exclude){WORKTREES_DIR_NAME}"));
+            }
+
+            let out = run_git_bytes(&ctx.work_tree, &args, &[])?;
+            let stashes = list_git_stashes(&ctx.work_tree)?;
+            let summary = first_nonempty_line(&out).unwrap_or_else(|| "Stashed changes".to_owned());
+            Ok(GitStashResult {
+                action: "push".to_owned(),
+                summary,
+                stashes,
+            })
+        }
+        GitStashRequest::Pop { index } => {
+            let idx = index.unwrap_or(0);
+            let stash_ref = format_validated_stash_ref(idx)?;
+            let out = run_git_bytes(&ctx.work_tree, &["stash", "pop", &stash_ref], &[])?;
+            let stashes = list_git_stashes(&ctx.work_tree)?;
+            let summary =
+                first_nonempty_line(&out).unwrap_or_else(|| format!("Popped {stash_ref}"));
+            Ok(GitStashResult {
+                action: "pop".to_owned(),
+                summary,
+                stashes,
+            })
+        }
+        GitStashRequest::Drop { index } => {
+            let stash_ref = format_validated_stash_ref(*index)?;
+            let out = run_git_bytes(&ctx.work_tree, &["stash", "drop", &stash_ref], &[])?;
+            let stashes = list_git_stashes(&ctx.work_tree)?;
+            let summary =
+                first_nonempty_line(&out).unwrap_or_else(|| format!("Dropped {stash_ref}"));
+            Ok(GitStashResult {
+                action: "drop".to_owned(),
+                summary,
+                stashes,
+            })
+        }
+    }
+}
+
+/// Reads recent commit history (default 15, hard cap 50), returning an empty list for unborn repos.
+pub fn git_log(
+    jail: &WorkspaceJail,
+    req: &GitLogRequest,
+) -> Result<GitLogResult, CodeToolError> {
+    let ctx = resolve_git_context(jail)?;
+    let limit = match req.limit {
+        Some(0) => {
+            return Err(CodeToolError::InvalidInput {
+                message: "limit must be >= 1".to_owned(),
+            });
+        }
+        Some(n) => n.min(HARD_GIT_LOG_LIMIT),
+        None => DEFAULT_GIT_LOG_LIMIT,
+    };
+
+    if git_head_sha(&ctx.work_tree).is_none() {
+        return Ok(GitLogResult {
+            commits: Vec::new(),
+        });
+    }
+
+    let limit_arg = limit.to_string();
+    let stdout = run_git_bytes(
+        &ctx.work_tree,
+        &[
+            "-c",
+            "core.quotepath=false",
+            "log",
+            "-n",
+            &limit_arg,
+            "--format=%H%x1f%an%x1f%cI%x1f%s",
+            "-z",
+        ],
+        &[],
+    )?;
+
+    let mut commits = Vec::new();
+    for raw_rec in stdout.split(|&b| b == 0) {
+        if raw_rec.is_empty() {
+            continue;
+        }
+        let rec = String::from_utf8_lossy(raw_rec);
+        let cols: Vec<&str> = rec.splitn(4, '\x1f').collect();
+        if cols.len() != 4 {
+            continue;
+        }
+        let sha = cols[0].trim().to_owned();
+        if sha.is_empty() {
+            continue;
+        }
+        commits.push(GitCommitLogItem {
+            short_sha: short_oid(&sha),
+            sha,
+            author_name: cols[1].to_owned(),
+            committed_at: cols[2].to_owned(),
+            subject: cols[3].to_owned(),
+        });
+    }
+
+    Ok(GitLogResult { commits })
+}
+
+/// Safely discards working-tree changes for explicitly named paths inside `jail`.
+///
+/// Refuses an empty `paths` list so the repository can never be wiped accidentally.
+/// Tracked files are restored via `git checkout -- <paths>`; untracked files are deleted
+/// ONLY when `include_untracked == true` using `WorkspaceJail::resolve_delete`.
+pub fn git_discard(
+    jail: &WorkspaceJail,
+    req: &GitDiscardRequest,
+) -> Result<GitDiscardResult, CodeToolError> {
+    let ctx = resolve_git_context(jail)?;
+    if req.paths.is_empty() {
+        return Err(CodeToolError::InvalidInput {
+            message: "paths must not be empty for git_discard".to_owned(),
+        });
+    }
+
+    let clean_paths = validate_git_worktree_rel_paths(jail, &req.paths)?;
+    let has_head = git_head_sha(&ctx.work_tree).is_some();
+
+    let mut tracked_in_index = Vec::new();
+    let mut tracked_in_head_only = Vec::new();
+    let mut untracked_to_delete: Vec<(ResolvedPath, bool)> = Vec::new();
+
+    // All-or-nothing preflight validation BEFORE mutating disk.
+    for rel in &clean_paths {
+        verify_no_symlink_ancestors(&ctx.work_tree, rel)?;
+        if git_path_tracked_in_index(&ctx.work_tree, rel) {
+            tracked_in_index.push(rel.clone());
+        } else if has_head && git_path_tracked_in_head(&ctx.work_tree, rel) {
+            tracked_in_head_only.push(rel.clone());
+        } else {
+            if !req.include_untracked {
+                return Err(CodeToolError::InvalidInput {
+                    message: format!(
+                        "cannot discard untracked path '{rel}' unless include_untracked is true"
+                    ),
+                });
+            }
+            let resolved = jail.resolve_delete(rel)?;
+            let meta = std::fs::symlink_metadata(&resolved.abs_path).map_err(|err| {
+                CodeToolError::io(format!("inspecting untracked path '{rel}'"), err)
+            })?;
+            if meta.file_type().is_dir() {
+                let mut entries = std::fs::read_dir(&resolved.abs_path).map_err(|err| {
+                    CodeToolError::io(format!("reading directory '{rel}'"), err)
+                })?;
+                if entries.next().transpose().map_err(|err| {
+                    CodeToolError::io(format!("reading directory '{rel}'"), err)
+                })?.is_some()
+                {
+                    return Err(CodeToolError::InvalidInput {
+                        message: format!(
+                            "refusing to discard non-empty untracked directory '{rel}'"
+                        ),
+                    });
+                }
+                untracked_to_delete.push((resolved, true));
+            } else if meta.file_type().is_file() {
+                untracked_to_delete.push((resolved, false));
+            } else {
+                return Err(CodeToolError::NotAFile { path: rel.clone() });
+            }
+        }
+    }
+
+    let mut restored_paths = Vec::new();
+    if !tracked_in_index.is_empty() {
+        let mut args = Vec::with_capacity(tracked_in_index.len() + 3);
+        args.push("--literal-pathspecs".to_owned());
+        args.push("checkout".to_owned());
+        args.push("--".to_owned());
+        args.extend(tracked_in_index.iter().cloned());
+        run_git_bytes(&ctx.work_tree, &args, &[])?;
+        restored_paths.extend(tracked_in_index);
+    }
+    if !tracked_in_head_only.is_empty() {
+        let mut args = Vec::with_capacity(tracked_in_head_only.len() + 4);
+        args.push("--literal-pathspecs".to_owned());
+        args.push("checkout".to_owned());
+        args.push("HEAD".to_owned());
+        args.push("--".to_owned());
+        args.extend(tracked_in_head_only.iter().cloned());
+        run_git_bytes(&ctx.work_tree, &args, &[])?;
+        restored_paths.extend(tracked_in_head_only);
+    }
+
+    let mut deleted_untracked_paths = Vec::new();
+    for (resolved, is_dir) in untracked_to_delete {
+        if is_dir {
+            std::fs::remove_dir(&resolved.abs_path).map_err(|err| {
+                CodeToolError::io(
+                    format!("removing untracked directory '{}'", resolved.rel_path),
+                    err,
+                )
+            })?;
+        } else {
+            std::fs::remove_file(&resolved.abs_path).map_err(|err| {
+                CodeToolError::io(
+                    format!("removing untracked file '{}'", resolved.rel_path),
+                    err,
+                )
+            })?;
+        }
+        prune_empty_ancestors(jail.root(), resolved.abs_path.parent());
+        deleted_untracked_paths.push(resolved.rel_path);
+    }
+
+    restored_paths.sort();
+    deleted_untracked_paths.sort();
+    Ok(GitDiscardResult {
+        restored_paths,
+        deleted_untracked_paths,
     })
 }
 
@@ -1323,6 +2546,10 @@ fn resolve_git_context(jail: &WorkspaceJail) -> Result<GitRepoContext, CodeToolE
     let output = Command::new("git")
         .args(["rev-parse", "--show-toplevel", "--git-dir", "--git-common-dir"])
         .current_dir(&cwd)
+        .stdin(Stdio::null())
+        .env_remove("GIT_DIR")
+        .env_remove("GIT_WORK_TREE")
+        .env_remove("GIT_INDEX_FILE")
         .env("GIT_TERMINAL_PROMPT", "0")
         .env("GCM_INTERACTIVE", "never")
         .output()
@@ -1382,6 +2609,12 @@ fn canonicalize_git_path(base: &Path, raw: &str) -> Result<PathBuf, CodeToolErro
         .map_err(|err| CodeToolError::io(format!("canonicalizing git path '{}'", joined.display()), err))
 }
 
+#[derive(Debug)]
+struct GitCapturedOutput {
+    stdout: Vec<u8>,
+    stderr: Vec<u8>,
+}
+
 fn run_git_bytes<S: AsRef<OsStr>>(
     cwd: &Path,
     args: &[S],
@@ -1391,6 +2624,10 @@ fn run_git_bytes<S: AsRef<OsStr>>(
     let mut cmd = Command::new("git");
     cmd.args(args)
         .current_dir(&clean_cwd)
+        .stdin(Stdio::null())
+        .env_remove("GIT_DIR")
+        .env_remove("GIT_WORK_TREE")
+        .env_remove("GIT_INDEX_FILE")
         .env("GIT_TERMINAL_PROMPT", "0")
         .env("GCM_INTERACTIVE", "never");
     for (k, v) in extra_env {
@@ -1401,12 +2638,8 @@ fn run_git_bytes<S: AsRef<OsStr>>(
         .map_err(|err| CodeToolError::io("spawning git", err))?;
 
     if !output.status.success() {
-        let joined_args = args
-            .iter()
-            .map(|a| a.as_ref().to_string_lossy().into_owned())
-            .collect::<Vec<_>>()
-            .join(" ");
-        let stderr = String::from_utf8_lossy(&output.stderr).trim().to_owned();
+        let joined_args = format_git_args(args);
+        let stderr = format_git_failure_detail(&output.stderr, &output.stdout);
         return Err(CodeToolError::GitCommandFailed {
             args: joined_args,
             stderr,
@@ -1414,6 +2647,572 @@ fn run_git_bytes<S: AsRef<OsStr>>(
     }
 
     Ok(output.stdout)
+}
+
+fn run_git_with_timeout<S: AsRef<OsStr>>(
+    cwd: &Path,
+    args: &[S],
+    extra_env: &[(&str, String)],
+    timeout: Duration,
+) -> Result<GitCapturedOutput, CodeToolError> {
+    let clean_cwd = strip_windows_verbatim_prefix(cwd);
+    let mut cmd = Command::new("git");
+    cmd.args(args)
+        .current_dir(&clean_cwd)
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .env_remove("GIT_DIR")
+        .env_remove("GIT_WORK_TREE")
+        .env_remove("GIT_INDEX_FILE")
+        .env("GIT_TERMINAL_PROMPT", "0")
+        .env("GCM_INTERACTIVE", "never");
+    for (k, v) in extra_env {
+        cmd.env(k, v);
+    }
+
+    let mut child = cmd
+        .spawn()
+        .map_err(|err| CodeToolError::io("spawning git", err))?;
+
+    let stdout_pipe = child.stdout.take();
+    let stderr_pipe = child.stderr.take();
+    let stdout_handle = std::thread::spawn(move || drain_pipe_bounded(stdout_pipe));
+    let stderr_handle = std::thread::spawn(move || drain_pipe_bounded(stderr_pipe));
+
+    let deadline = Instant::now() + timeout;
+    let mut poll_ms = 10u64;
+    let status = loop {
+        match child.try_wait() {
+            Ok(Some(status)) => break status,
+            Ok(None) => {
+                if Instant::now() >= deadline {
+                    let _ = child.kill();
+                    let _ = child.wait();
+                    return Err(CodeToolError::GitCommandFailed {
+                        args: format_git_args(args),
+                        stderr: format!("git command timed out after {}s", timeout.as_secs()),
+                    });
+                }
+                let remaining = deadline.saturating_duration_since(Instant::now());
+                std::thread::sleep(Duration::from_millis(poll_ms).min(remaining));
+                poll_ms = (poll_ms + 10).min(50);
+            }
+            Err(err) => {
+                let _ = child.kill();
+                let _ = child.wait();
+                return Err(CodeToolError::io("waiting on git child process", err));
+            }
+        }
+    };
+
+    let stdout = stdout_handle.join().unwrap_or_default();
+    let stderr = stderr_handle.join().unwrap_or_default();
+
+    if !status.success() {
+        return Err(CodeToolError::GitCommandFailed {
+            args: format_git_args(args),
+            stderr: format_git_failure_detail(&stderr, &stdout),
+        });
+    }
+
+    Ok(GitCapturedOutput { stdout, stderr })
+}
+
+fn drain_pipe_bounded<R: Read>(pipe: Option<R>) -> Vec<u8> {
+    let Some(mut reader) = pipe else {
+        return Vec::new();
+    };
+    let mut captured = Vec::new();
+    let mut buf = [0u8; 8192];
+    loop {
+        match reader.read(&mut buf) {
+            Ok(0) | Err(_) => break,
+            Ok(n) => {
+                if captured.len() < MAX_GIT_OUTPUT_CAPTURE_BYTES {
+                    let remain = MAX_GIT_OUTPUT_CAPTURE_BYTES - captured.len();
+                    let take = n.min(remain);
+                    captured.extend_from_slice(&buf[..take]);
+                }
+            }
+        }
+    }
+    captured
+}
+
+fn format_git_args<S: AsRef<OsStr>>(args: &[S]) -> String {
+    args.iter()
+        .map(|a| a.as_ref().to_string_lossy().into_owned())
+        .collect::<Vec<_>>()
+        .join(" ")
+}
+
+fn format_git_failure_detail(stderr: &[u8], stdout: &[u8]) -> String {
+    let err_str = String::from_utf8_lossy(stderr).trim().to_owned();
+    if !err_str.is_empty() {
+        return truncate_utf8_lossy(&err_str, MAX_GIT_SUMMARY_OUTPUT_BYTES);
+    }
+    let out_str = String::from_utf8_lossy(stdout).trim().to_owned();
+    truncate_utf8_lossy(&out_str, MAX_GIT_SUMMARY_OUTPUT_BYTES)
+}
+
+fn truncate_utf8_lossy(text: &str, max_bytes: usize) -> String {
+    if text.len() <= max_bytes {
+        text.to_owned()
+    } else {
+        let cut = floor_char_boundary(text, max_bytes);
+        text[..cut].to_owned()
+    }
+}
+
+fn build_command_summary(stdout: &[u8], stderr: &[u8], fallback: &str) -> GitCommandSummary {
+    let out_str = truncate_utf8_lossy(
+        String::from_utf8_lossy(stdout).trim(),
+        MAX_GIT_SUMMARY_OUTPUT_BYTES,
+    );
+    let err_str = truncate_utf8_lossy(
+        String::from_utf8_lossy(stderr).trim(),
+        MAX_GIT_SUMMARY_OUTPUT_BYTES,
+    );
+    let summary = out_str
+        .lines()
+        .chain(err_str.lines())
+        .map(str::trim)
+        .find(|line| !line.is_empty())
+        .map(str::to_owned)
+        .unwrap_or_else(|| fallback.to_owned());
+
+    GitCommandSummary {
+        ok: true,
+        stdout: out_str,
+        stderr: err_str,
+        summary,
+    }
+}
+
+fn first_nonempty_line(bytes: &[u8]) -> Option<String> {
+    String::from_utf8_lossy(bytes)
+        .lines()
+        .map(str::trim)
+        .find(|line| !line.is_empty())
+        .map(str::to_owned)
+}
+
+fn short_oid(sha: &str) -> String {
+    sha.chars().take(7).collect()
+}
+
+fn porcelain_code(byte: u8) -> String {
+    if byte == b'.' || byte == b' ' {
+        String::new()
+    } else {
+        (byte as char).to_string()
+    }
+}
+
+fn parse_upstream_track(track: &str) -> (u32, u32) {
+    let mut ahead = 0u32;
+    let mut behind = 0u32;
+    for part in track.split(',') {
+        let trimmed = part.trim();
+        if let Some(rest) = trimmed.strip_prefix("ahead ") {
+            if let Ok(n) = rest.trim().parse::<u32>() {
+                ahead = n;
+            }
+        } else if let Some(rest) = trimmed.strip_prefix("behind ")
+            && let Ok(n) = rest.trim().parse::<u32>()
+        {
+            behind = n;
+        }
+    }
+    (ahead, behind)
+}
+
+fn git_current_branch(work_tree: &Path) -> Option<String> {
+    let out = run_git_bytes(work_tree, &["symbolic-ref", "--short", "-q", "HEAD"], &[]).ok()?;
+    let branch = String::from_utf8_lossy(&out).trim().to_owned();
+    if branch.is_empty() {
+        None
+    } else {
+        Some(branch)
+    }
+}
+
+fn git_current_upstream(work_tree: &Path) -> Option<String> {
+    let out = run_git_bytes(
+        work_tree,
+        &["rev-parse", "--abbrev-ref", "--symbolic-full-name", "@{upstream}"],
+        &[],
+    )
+    .ok()?;
+    let upstream = String::from_utf8_lossy(&out).trim().to_owned();
+    if upstream.is_empty() {
+        None
+    } else {
+        Some(upstream)
+    }
+}
+
+fn list_git_remotes(work_tree: &Path) -> Result<Vec<String>, CodeToolError> {
+    let out = run_git_bytes(work_tree, &["remote"], &[])?;
+    let mut remotes: Vec<String> = String::from_utf8_lossy(&out)
+        .lines()
+        .map(str::trim)
+        .filter(|l| !l.is_empty())
+        .map(str::to_owned)
+        .collect();
+    remotes.sort();
+    remotes.dedup();
+    Ok(remotes)
+}
+
+fn ensure_remote_exists(work_tree: &Path, remote: &str) -> Result<(), CodeToolError> {
+    let remotes = list_git_remotes(work_tree)?;
+    if remotes.iter().any(|r| r == remote) {
+        Ok(())
+    } else {
+        Err(CodeToolError::GitCommandFailed {
+            args: format!("remote {remote}"),
+            stderr: format!("git remote '{remote}' is not configured"),
+        })
+    }
+}
+
+fn resolve_default_remote(work_tree: &Path) -> Result<String, CodeToolError> {
+    if let Some(upstream) = git_current_upstream(work_tree)
+        && let Some((remote, _)) = upstream.split_once('/')
+        && !remote.is_empty()
+    {
+        return Ok(remote.to_owned());
+    }
+    let remotes = list_git_remotes(work_tree)?;
+    if remotes.is_empty() {
+        return Err(CodeToolError::GitCommandFailed {
+            args: "remote".to_owned(),
+            stderr: "no git remote configured".to_owned(),
+        });
+    }
+    if remotes.iter().any(|r| r == "origin") {
+        return Ok("origin".to_owned());
+    }
+    if remotes.len() == 1 {
+        return Ok(remotes[0].clone());
+    }
+    Err(CodeToolError::InvalidInput {
+        message: "multiple git remotes configured; specify remote explicitly".to_owned(),
+    })
+}
+
+fn count_git_stashes(work_tree: &Path) -> Result<u32, CodeToolError> {
+    let out = run_git_bytes(work_tree, &["stash", "list", "--format=%gd"], &[])?;
+    let count = String::from_utf8_lossy(&out)
+        .lines()
+        .filter(|l| !l.trim().is_empty())
+        .count();
+    Ok(u32::try_from(count).unwrap_or(u32::MAX))
+}
+
+fn list_git_stashes(work_tree: &Path) -> Result<Vec<GitStashItem>, CodeToolError> {
+    let out = run_git_bytes(
+        work_tree,
+        &["stash", "list", "--format=%gd%x1f%cI%x1f%gs"],
+        &[],
+    )?;
+    let mut items = Vec::new();
+    for (pos, line) in String::from_utf8_lossy(&out).lines().enumerate() {
+        let trimmed = line.trim();
+        if trimmed.is_empty() {
+            continue;
+        }
+        let cols: Vec<&str> = trimmed.splitn(3, '\x1f').collect();
+        if cols.len() != 3 {
+            continue;
+        }
+        let reference = cols[0].to_owned();
+        let index = parse_stash_index(&reference).unwrap_or(pos as u32);
+        items.push(GitStashItem {
+            index,
+            reference,
+            created_at: cols[1].to_owned(),
+            message: cols[2].to_owned(),
+        });
+    }
+    Ok(items)
+}
+
+fn parse_stash_index(reference: &str) -> Option<u32> {
+    let inner = reference.strip_prefix("stash@{")?.strip_suffix('}')?;
+    inner.parse::<u32>().ok()
+}
+
+fn format_validated_stash_ref(index: u32) -> Result<String, CodeToolError> {
+    let reference = format!("stash@{{{index}}}");
+    validate_stash_ref(&reference)?;
+    Ok(reference)
+}
+
+fn validate_stash_ref(reference: &str) -> Result<u32, CodeToolError> {
+    if reference.starts_with('-')
+        || reference.contains("..")
+        || reference
+            .bytes()
+            .any(|b| b < 0x20 || b == 0x7f || b.is_ascii_whitespace())
+    {
+        return Err(CodeToolError::InvalidInput {
+            message: format!("invalid stash reference '{reference}'"),
+        });
+    }
+    let Some(inner) = reference.strip_prefix("stash@{").and_then(|s| s.strip_suffix('}')) else {
+        return Err(CodeToolError::InvalidInput {
+            message: format!("stash reference must match 'stash@{{<index>}}': '{reference}'"),
+        });
+    };
+    if inner.is_empty() || !inner.bytes().all(|b| b.is_ascii_digit()) {
+        return Err(CodeToolError::InvalidInput {
+            message: format!("stash reference index must be digits: '{reference}'"),
+        });
+    }
+    inner.parse::<u32>().map_err(|_| CodeToolError::InvalidInput {
+        message: format!("stash reference index out of range: '{reference}'"),
+    })
+}
+
+fn stage_all_workspace(ctx: &GitRepoContext) -> Result<(), CodeToolError> {
+    let mut args = vec!["add".to_owned(), "-A".to_owned()];
+    if ctx.work_tree.join(WORKTREES_DIR_NAME).exists()
+        && !git_path_is_ignored(&ctx.work_tree, WORKTREES_DIR_NAME)
+    {
+        args.push("--".to_owned());
+        args.push(".".to_owned());
+        args.push(format!(":(exclude){WORKTREES_DIR_NAME}"));
+    }
+    run_git_bytes(&ctx.work_tree, &args, &[])?;
+    Ok(())
+}
+
+fn count_staged_files(work_tree: &Path) -> Result<u32, CodeToolError> {
+    let stdout = run_git_bytes(
+        work_tree,
+        &[
+            "-c",
+            "core.quotepath=false",
+            "status",
+            "--porcelain=v2",
+            "-z",
+        ],
+        &[],
+    )?;
+    let mut staged = BTreeSet::new();
+    let records: Vec<&[u8]> = stdout.split(|&b| b == 0).collect();
+    let mut i = 0usize;
+    while i < records.len() {
+        let rec = records[i];
+        i += 1;
+        if rec.is_empty() {
+            continue;
+        }
+        let line = String::from_utf8_lossy(rec);
+        if let Some(rest) = line.strip_prefix("1 ") {
+            let parts: Vec<&str> = rest.splitn(8, ' ').collect();
+            if parts.len() == 8 && parts[0].as_bytes().first().copied().unwrap_or(b'.') != b'.' {
+                staged.insert(parts[7].to_owned());
+            }
+        } else if let Some(rest) = line.strip_prefix("2 ") {
+            let parts: Vec<&str> = rest.splitn(9, ' ').collect();
+            if parts.len() == 9 && parts[0].as_bytes().first().copied().unwrap_or(b'.') != b'.' {
+                staged.insert(parts[8].to_owned());
+            }
+            if i < records.len() {
+                i += 1;
+            }
+        }
+    }
+    Ok(u32::try_from(staged.len()).unwrap_or(u32::MAX))
+}
+
+fn git_remote_tracking_branch_exists(repo_root: &Path, branch: &str) -> bool {
+    let exact = format!("refs/remotes/{branch}");
+    if run_git_bytes(repo_root, &["show-ref", "--verify", "--quiet", &exact], &[]).is_ok() {
+        return true;
+    }
+    let Ok(remotes) = list_git_remotes(repo_root) else {
+        return false;
+    };
+    remotes.iter().any(|remote| {
+        let candidate = format!("refs/remotes/{remote}/{branch}");
+        run_git_bytes(repo_root, &["show-ref", "--verify", "--quiet", &candidate], &[]).is_ok()
+    })
+}
+
+fn git_path_tracked_in_index(work_tree: &Path, rel_path: &str) -> bool {
+    run_git_bytes(
+        work_tree,
+        &["--literal-pathspecs", "ls-files", "--error-unmatch", "--", rel_path],
+        &[],
+    )
+    .is_ok()
+}
+
+fn git_path_tracked_in_head(work_tree: &Path, rel_path: &str) -> bool {
+    match run_git_bytes(
+        work_tree,
+        &["--literal-pathspecs", "ls-tree", "--name-only", "HEAD", "--", rel_path],
+        &[],
+    ) {
+        Ok(bytes) => !bytes.iter().all(|b| b.is_ascii_whitespace()),
+        Err(_) => false,
+    }
+}
+
+fn validate_git_worktree_rel_path(
+    jail: &WorkspaceJail,
+    raw: &str,
+) -> Result<String, CodeToolError> {
+    let normalized = jail.normalize_rel_path(raw)?;
+    for seg in normalized.split('/') {
+        if seg.eq_ignore_ascii_case(".git") {
+            return Err(CodeToolError::GitInternalMutationForbidden { path: normalized });
+        }
+        if seg.eq_ignore_ascii_case(CHECKPOINTS_DIR_NAME) {
+            return Err(CodeToolError::CheckpointStoreMutationForbidden { path: normalized });
+        }
+        if seg == WORKTREES_DIR_NAME {
+            return Err(CodeToolError::PathEscape {
+                path: normalized,
+                reason: format!("direct git operations on '{WORKTREES_DIR_NAME}' are forbidden"),
+            });
+        }
+    }
+    Ok(normalized)
+}
+
+fn validate_git_worktree_rel_paths(
+    jail: &WorkspaceJail,
+    raw_paths: &[String],
+) -> Result<Vec<String>, CodeToolError> {
+    let mut seen = BTreeSet::new();
+    let mut out = Vec::with_capacity(raw_paths.len());
+    for raw in raw_paths {
+        let clean = validate_git_worktree_rel_path(jail, raw)?;
+        if seen.insert(clean.clone()) {
+            out.push(clean);
+        }
+    }
+    Ok(out)
+}
+
+fn validate_remote_name(value: &str, field: &str) -> Result<(), CodeToolError> {
+    if value.is_empty() {
+        return Err(CodeToolError::InvalidInput {
+            message: format!("{field} must not be empty"),
+        });
+    }
+    if value.starts_with('-') {
+        return Err(CodeToolError::InvalidInput {
+            message: format!("{field} must not start with '-'"),
+        });
+    }
+    if value == "." || value.contains("..") || value.starts_with('/') || value.ends_with('/') || value.contains("//") {
+        return Err(CodeToolError::InvalidInput {
+            message: format!("{field} contains invalid path traversal or slash sequence"),
+        });
+    }
+    if !value
+        .bytes()
+        .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'_' | b'/' | b'-'))
+    {
+        return Err(CodeToolError::InvalidInput {
+            message: format!(
+                "{field} may contain only ASCII letters, digits, '.', '_', '/', or '-'"
+            ),
+        });
+    }
+    Ok(())
+}
+
+fn validate_git_branch_name(value: &str, field: &str) -> Result<(), CodeToolError> {
+    if value.is_empty() || value.len() > 255 {
+        return Err(CodeToolError::InvalidInput {
+            message: format!("{field} must be 1..=255 bytes"),
+        });
+    }
+    if value != value.trim() {
+        return Err(CodeToolError::InvalidInput {
+            message: format!("{field} must not contain leading or trailing whitespace"),
+        });
+    }
+    if value.starts_with('-') {
+        return Err(CodeToolError::InvalidInput {
+            message: format!("{field} must not start with '-'"),
+        });
+    }
+    if value == "@" || value.contains("..") || value.contains("@{") {
+        return Err(CodeToolError::InvalidInput {
+            message: format!("{field} contains forbidden git ref sequence"),
+        });
+    }
+    if value.starts_with('/') || value.ends_with('/') || value.contains("//") {
+        return Err(CodeToolError::InvalidInput {
+            message: format!("{field} contains invalid slash placement"),
+        });
+    }
+    if value.chars().any(|c| {
+        c.is_whitespace()
+            || c.is_control()
+            || matches!(
+                c,
+                '~' | '^' | ':' | '?' | '*' | '[' | '\\' | '+' | '"' | '\'' | '`'
+            )
+    }) {
+        return Err(CodeToolError::InvalidInput {
+            message: format!("{field} contains forbidden git branch characters"),
+        });
+    }
+    for segment in value.split('/') {
+        if segment.is_empty()
+            || segment.starts_with('.')
+            || segment.ends_with('.')
+            || segment.ends_with(".lock")
+        {
+            return Err(CodeToolError::InvalidInput {
+                message: format!("{field} contains an invalid branch component '{segment}'"),
+            });
+        }
+    }
+    Ok(())
+}
+
+fn validate_git_start_point(value: &str, field: &str) -> Result<(), CodeToolError> {
+    if value.is_empty() || value.len() > 255 {
+        return Err(CodeToolError::InvalidInput {
+            message: format!("{field} must be 1..=255 bytes"),
+        });
+    }
+    if value != value.trim() {
+        return Err(CodeToolError::InvalidInput {
+            message: format!("{field} must not contain leading or trailing whitespace"),
+        });
+    }
+    if value.starts_with('-') {
+        return Err(CodeToolError::InvalidInput {
+            message: format!("{field} must not start with '-'"),
+        });
+    }
+    if value.contains("..") || value.contains("@{") || value.starts_with('/') || value.ends_with('/') || value.contains("//") {
+        return Err(CodeToolError::InvalidInput {
+            message: format!("{field} contains forbidden git ref sequence"),
+        });
+    }
+    if value.chars().any(|c| {
+        c.is_whitespace()
+            || c.is_control()
+            || matches!(c, ':' | '?' | '*' | '[' | '\\' | '+' | '"' | '\'' | '`')
+    }) {
+        return Err(CodeToolError::InvalidInput {
+            message: format!("{field} contains forbidden git ref characters"),
+        });
+    }
+    Ok(())
 }
 
 fn build_isolated_index_env(ctx: &GitRepoContext, tmp_index: &Path) -> Vec<(&'static str, String)> {
@@ -1647,6 +3446,11 @@ fn validate_git_ref_token(value: &str, field: &str) -> Result<(), CodeToolError>
     if value.starts_with('-') {
         return Err(CodeToolError::InvalidInput {
             message: format!("{field} must not start with '-'"),
+        });
+    }
+    if value.contains("..") {
+        return Err(CodeToolError::InvalidInput {
+            message: format!("{field} must not contain '..'"),
         });
     }
     if value
@@ -1937,5 +3741,157 @@ mod tests {
             resolve_verified_existing_parent(&canonical_root, "sub/victim.txt"),
             Err(CodeToolError::PathEscape { .. })
         ));
+    }
+
+    #[test]
+    fn parses_upstream_track_and_validates_git_tokens() {
+        assert_eq!(parse_upstream_track(""), (0, 0));
+        assert_eq!(parse_upstream_track("gone"), (0, 0));
+        assert_eq!(parse_upstream_track("ahead 3"), (3, 0));
+        assert_eq!(parse_upstream_track("behind 7"), (0, 7));
+        assert_eq!(parse_upstream_track("ahead 2, behind 5"), (2, 5));
+
+        for ok_remote in ["origin", "upstream", "team/origin", "gh.prod_1-a"] {
+            assert!(validate_remote_name(ok_remote, "remote").is_ok(), "{ok_remote}");
+        }
+        for bad_remote in [
+            "",
+            "-c",
+            "--upload-pack=evil",
+            "..",
+            "../other",
+            "a..b",
+            ".",
+            "/origin",
+            "origin/",
+            "a//b",
+            "origin extra",
+            "origin\n",
+            "ext::sh -c id",
+            "file:///tmp/repo",
+        ] {
+            assert!(
+                matches!(
+                    validate_remote_name(bad_remote, "remote"),
+                    Err(CodeToolError::InvalidInput { .. })
+                ),
+                "expected remote rejection for {bad_remote:?}"
+            );
+        }
+
+        for ok_branch in ["main", "feat/login-2", "release/v1.2.3", "fix_123"] {
+            assert!(validate_git_branch_name(ok_branch, "branch").is_ok(), "{ok_branch}");
+        }
+        for bad_branch in [
+            "",
+            "-b",
+            "--force",
+            "+main",
+            ":main",
+            "main:other",
+            "a..b",
+            "feat@{0}",
+            "@",
+            ".hidden",
+            "feat/.hidden",
+            "feat.lock",
+            "feat.",
+            "/main",
+            "main/",
+            "a//b",
+            "feat name",
+            "feat\nname",
+            "feat~1",
+            "feat^",
+            "feat*glob",
+        ] {
+            assert!(
+                matches!(
+                    validate_git_branch_name(bad_branch, "branch"),
+                    Err(CodeToolError::InvalidInput { .. })
+                ),
+                "expected branch rejection for {bad_branch:?}"
+            );
+        }
+
+        assert!(validate_git_start_point("HEAD~1", "start_point").is_ok());
+        assert!(validate_git_start_point("origin/main", "start_point").is_ok());
+        assert!(validate_git_start_point("HEAD^", "start_point").is_ok());
+        for bad_sp in ["-c", "--track", "a..b", "HEAD@{0}", "+HEAD", "HEAD:file", "HEAD 1"] {
+            assert!(
+                matches!(
+                    validate_git_start_point(bad_sp, "start_point"),
+                    Err(CodeToolError::InvalidInput { .. })
+                ),
+                "expected start_point rejection for {bad_sp:?}"
+            );
+        }
+
+        assert_eq!(validate_stash_ref("stash@{0}").unwrap(), 0);
+        assert_eq!(validate_stash_ref("stash@{42}").unwrap(), 42);
+        for bad_stash in ["", "-p", "stash@{0} --drop", "stash@{..}", "stash@{-1}", "HEAD"] {
+            assert!(
+                matches!(
+                    validate_stash_ref(bad_stash),
+                    Err(CodeToolError::InvalidInput { .. })
+                ),
+                "expected stash ref rejection for {bad_stash:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn request_structs_accept_snake_case_and_camel_case_aliases() {
+        let pull: GitPullRequest =
+            serde_json::from_str(r#"{"remote":"origin","rebase":false,"ffOnly":true}"#).unwrap();
+        assert!(pull.ff_only);
+        let push: GitPushRequest =
+            serde_json::from_str(r#"{"setUpstream":true}"#).unwrap();
+        assert!(push.set_upstream);
+        let commit: GitCommitRequest =
+            serde_json::from_str(r#"{"message":"hi","stageAll":true}"#).unwrap();
+        assert!(commit.stage_all);
+        let checkout: GitCheckoutRequest =
+            serde_json::from_str(r#"{"branch":"feat/a","create":true,"startPoint":"HEAD"}"#)
+                .unwrap();
+        assert_eq!(checkout.start_point.as_deref(), Some("HEAD"));
+        let discard: GitDiscardRequest =
+            serde_json::from_str(r#"{"paths":["a.txt"],"includeUntracked":true}"#).unwrap();
+        assert!(discard.include_untracked);
+        let stash: GitStashRequest =
+            serde_json::from_str(r#"{"action":"push","message":"wip","includeUntracked":true}"#)
+                .unwrap();
+        assert!(matches!(
+            stash,
+            GitStashRequest::Push {
+                include_untracked: true,
+                ..
+            }
+        ));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn run_git_with_timeout_kills_hung_command() {
+        let dir = TempDir::new().unwrap();
+        let start = Instant::now();
+        let err = run_git_with_timeout(
+            dir.path(),
+            &["-c", "alias.hang=!sleep 10", "hang"],
+            &[],
+            Duration::from_millis(150),
+        )
+        .unwrap_err();
+        let elapsed = start.elapsed();
+        assert!(
+            elapsed < Duration::from_secs(3),
+            "timeout should kill hung process promptly, elapsed={elapsed:?}"
+        );
+        match err {
+            CodeToolError::GitCommandFailed { stderr, .. } => {
+                assert!(stderr.contains("timed out"), "unexpected stderr: {stderr}");
+            }
+            other => panic!("expected GitCommandFailed timeout, got {other:?}"),
+        }
     }
 }

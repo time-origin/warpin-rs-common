@@ -1,11 +1,11 @@
 [package]
 name = "warpin-code-tools"
-version = "0.1.0"
+version = "0.2.0"
 edition.workspace = true
 license.workspace = true
 authors.workspace = true
 repository.workspace = true
-description = "Workspace-jailed file search, ripgrep text search, code outlines, optimistic-lock atomic edits, Git worktrees, and anonymous-tree checkpoints for the Warpin Harness SDK"
+description = "Workspace-jailed file search, ripgrep text search, code outlines, optimistic-lock atomic edits, full local Git workbench operations, Git worktrees, and anonymous-tree checkpoints for the Warpin Harness SDK"
 readme = "README.md"
 keywords = ["agent", "code", "ripgrep", "git", "diff"]
 categories = ["development-tools", "filesystem"]
