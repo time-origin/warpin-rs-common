@@ -1,5 +1,5 @@
-//! Terminal transport abstraction (`Pipe` vs POSIX `Pty`), `vt100` virtual terminal screen
-//! buffer, ANSI escape stripping, and Unix `openpty` lifecycle management.
+//! Terminal transport abstraction (`Pipe`, POSIX `Pty`, and Windows ConPTY), `vt100` virtual
+//! terminal screen buffer, ANSI escape stripping, and platform PTY lifecycle management.
 
 use std::num::NonZeroU16;
 
@@ -42,7 +42,8 @@ pub enum TerminalMode {
     /// Separate `stdout` / `stderr` pipes (and optional `stdin` pipe when `enable_stdin = true`).
     #[default]
     Pipe,
-    /// Real POSIX pseudo-terminal (`openpty` + `setsid` + `TIOCSCTTY`) with `vt100` screen buffer.
+    /// Real pseudo-terminal (POSIX `openpty` + `setsid` + `TIOCSCTTY` on Unix, ConPTY on Windows)
+    /// with `vt100` screen buffer.
     Pty {
         #[serde(default = "default_pty_cols")]
         cols: u16,
@@ -1038,6 +1039,738 @@ pub(crate) mod unix_pty {
     }
 }
 
+/// Quotes a single command-line argument according to Microsoft C runtime (`CommandLineToArgvW`) rules.
+#[cfg(any(windows, test))]
+pub(crate) fn quote_windows_arg(arg: &str) -> String {
+    if !arg.is_empty() && !arg.bytes().any(|b| matches!(b, b' ' | b'\t' | b'\n' | b'\x0B' | b'"')) {
+        return arg.to_string();
+    }
+    let mut out = String::with_capacity(arg.len() + 2);
+    out.push('"');
+    let mut backslashes = 0usize;
+    for ch in arg.chars() {
+        if ch == '\\' {
+            backslashes += 1;
+        } else if ch == '"' {
+            // Double preceding backslashes and escape the quote itself.
+            for _ in 0..(backslashes * 2 + 1) {
+                out.push('\\');
+            }
+            out.push('"');
+            backslashes = 0;
+        } else {
+            for _ in 0..backslashes {
+                out.push('\\');
+            }
+            backslashes = 0;
+            out.push(ch);
+        }
+    }
+    // Double trailing backslashes before closing quote.
+    for _ in 0..(backslashes * 2) {
+        out.push('\\');
+    }
+    out.push('"');
+    out
+}
+
+/// Builds a NUL-terminated UTF-16 Windows command line for `CreateProcessW`.
+#[cfg(any(windows, test))]
+pub(crate) fn build_windows_command_line(
+    program: &str,
+    args: &[String],
+) -> Result<Vec<u16>, crate::error::SandboxError> {
+    if program.contains('\0')
+        || program.contains('"')
+        || program.contains('\r')
+        || program.contains('\n')
+    {
+        return Err(crate::error::SandboxError::InvalidSpec(
+            "program contains forbidden NUL, quote, or newline character".to_string(),
+        ));
+    }
+    let mut line = quote_windows_arg(program);
+    for arg in args {
+        if arg.contains('\0') {
+            return Err(crate::error::SandboxError::InvalidSpec(
+                "argument contains NUL byte".to_string(),
+            ));
+        }
+        line.push(' ');
+        line.push_str(&quote_windows_arg(arg));
+    }
+    let mut wide: Vec<u16> = line.encode_utf16().collect();
+    wide.push(0);
+    Ok(wide)
+}
+
+/// Builds a case-insensitively deduplicated, sorted, double-NUL-terminated UTF-16 environment
+/// block suitable for `CreateProcessW(..., CREATE_UNICODE_ENVIRONMENT, ...)`.
+///
+/// Preserves valid Windows hidden per-drive variables (leading `'='` such as `=C:`, `=D:`,
+/// `=::`, `=ExitCode`) inherited from `base_env`, while strictly rejecting any `'='` or NUL
+/// in caller-supplied `overrides`.
+#[cfg(any(windows, test))]
+pub(crate) fn build_windows_environment_block(
+    base_env: &[(String, String)],
+    overrides: &[(String, String)],
+) -> Result<Vec<u16>, crate::error::SandboxError> {
+    use std::collections::BTreeMap;
+
+    // Key by uppercase name for case-insensitive Windows deduplication while preserving casing.
+    let mut merged: BTreeMap<String, (String, String)> = BTreeMap::new();
+    for (k, v) in base_env {
+        if k.is_empty() || k.contains('\0') || v.contains('\0') {
+            continue;
+        }
+        if let Some(rest) = k.strip_prefix('=') {
+            // Valid Windows hidden per-drive / exit-code entries have a single leading '='.
+            if rest.is_empty() || rest.contains('=') {
+                continue;
+            }
+        } else if k.contains('=') {
+            continue;
+        }
+        merged.insert(k.to_uppercase(), (k.clone(), v.clone()));
+    }
+
+    for (k, v) in overrides {
+        if k.is_empty() || k.contains('=') || k.contains('\0') || v.contains('\0') {
+            return Err(crate::error::SandboxError::InvalidSpec(format!(
+                "invalid environment entry for key '{k}'"
+            )));
+        }
+        merged.insert(k.to_uppercase(), (k.clone(), v.clone()));
+    }
+
+    let mut block = Vec::new();
+    for (k, v) in merged.into_values() {
+        block.extend(k.encode_utf16());
+        block.push(b'=' as u16);
+        block.extend(v.encode_utf16());
+        block.push(0);
+    }
+    if block.is_empty() {
+        block.push(0);
+    }
+    block.push(0);
+    Ok(block)
+}
+
+#[cfg(windows)]
+pub(crate) mod windows_pty {
+    use std::ffi::c_void;
+    use std::mem::size_of;
+    use std::os::windows::ffi::OsStrExt;
+    use std::path::Path;
+    use std::ptr::{null, null_mut};
+    use std::sync::atomic::{AtomicBool, Ordering};
+    use std::sync::{Arc, Mutex};
+    use std::time::Duration;
+
+    use chrono::Utc;
+    use windows_sys::Win32::Foundation::{
+        CloseHandle, ERROR_BROKEN_PIPE, ERROR_NO_DATA, ERROR_OPERATION_ABORTED, HANDLE,
+        INVALID_HANDLE_VALUE, WAIT_OBJECT_0,
+    };
+    use windows_sys::Win32::Security::SECURITY_ATTRIBUTES;
+    use windows_sys::Win32::Storage::FileSystem::{ReadFile, WriteFile};
+    use windows_sys::Win32::System::Console::{
+        COORD, ClosePseudoConsole, CreatePseudoConsole, HPCON, ResizePseudoConsole,
+    };
+    use windows_sys::Win32::System::IO::CancelIoEx;
+    use windows_sys::Win32::System::Pipes::CreatePipe;
+    use windows_sys::Win32::System::Threading::{
+        CREATE_NEW_PROCESS_GROUP, CREATE_SUSPENDED, CREATE_UNICODE_ENVIRONMENT, CreateProcessW,
+        DeleteProcThreadAttributeList, EXTENDED_STARTUPINFO_PRESENT, GetExitCodeProcess, INFINITE,
+        InitializeProcThreadAttributeList, LPPROC_THREAD_ATTRIBUTE_LIST,
+        PROC_THREAD_ATTRIBUTE_PSEUDOCONSOLE, PROCESS_INFORMATION, ResumeThread, STARTUPINFOEXW,
+        STARTUPINFOW, TerminateProcess, UpdateProcThreadAttribute, WaitForSingleObject,
+    };
+
+    use super::{
+        PtySize, VirtualTerminalScreen, build_windows_command_line,
+        build_windows_environment_block,
+    };
+    use crate::error::SandboxError;
+    use crate::ring_log::{LogStream, RingLogBuffer, Utf8LineDecoder};
+    use crate::tree_kill::WindowsJobHandle;
+
+    const PTY_READ_CHUNK_BYTES: usize = 8 * 1024;
+    const PTY_MAX_CHUNKS_PER_YIELD: usize = 8;
+    const PTY_MAX_LINE_BYTES: usize = 16 * 1024;
+    const PTY_WRITE_TIMEOUT: Duration = Duration::from_secs(5);
+
+    /// RAII wrapper around an owned Win32 kernel `HANDLE`.
+    pub(crate) struct OwnedWinHandle {
+        handle: HANDLE,
+    }
+
+    // SAFETY: Win32 kernel handles (pipes, process handles, thread handles) are thread-safe to
+    // transfer across threads and synchronize via kernel APIs.
+    unsafe impl Send for OwnedWinHandle {}
+    unsafe impl Sync for OwnedWinHandle {}
+
+    impl OwnedWinHandle {
+        pub(crate) fn new(handle: HANDLE) -> Option<Self> {
+            if handle == 0 || handle == INVALID_HANDLE_VALUE {
+                None
+            } else {
+                Some(Self { handle })
+            }
+        }
+
+        pub(crate) fn raw(&self) -> HANDLE {
+            self.handle
+        }
+    }
+
+    impl Drop for OwnedWinHandle {
+        fn drop(&mut self) {
+            if self.handle != 0 && self.handle != INVALID_HANDLE_VALUE {
+                // SAFETY: `self.handle` is exclusively owned and closed exactly once here.
+                unsafe {
+                    let _ = CloseHandle(self.handle);
+                }
+                self.handle = 0;
+            }
+        }
+    }
+
+    /// Pointer-aligned RAII wrapper around a Win32 `PROC_THREAD_ATTRIBUTE_LIST`.
+    struct ProcThreadAttrList {
+        _storage: Vec<usize>,
+        ptr: LPPROC_THREAD_ATTRIBUTE_LIST,
+    }
+
+    impl ProcThreadAttrList {
+        fn new_for_pseudoconsole(hpc: HPCON) -> Result<Self, SandboxError> {
+            let mut required_bytes: usize = 0;
+            // First call queries the required byte size (expected to return FALSE with ERROR_INSUFFICIENT_BUFFER).
+            unsafe {
+                let _ = InitializeProcThreadAttributeList(null_mut(), 1, 0, &mut required_bytes);
+            }
+            if required_bytes == 0 {
+                return Err(SandboxError::PtyOperationFailed(format!(
+                    "InitializeProcThreadAttributeList size query failed: {}",
+                    std::io::Error::last_os_error()
+                )));
+            }
+
+            let words = required_bytes.div_ceil(size_of::<usize>());
+            let mut storage = vec![0usize; words];
+            let ptr = storage.as_mut_ptr().cast::<c_void>();
+            let mut buf_size = storage.len() * size_of::<usize>();
+
+            // SAFETY: `ptr` points to a pointer-aligned buffer of `buf_size` bytes.
+            let init_ok =
+                unsafe { InitializeProcThreadAttributeList(ptr, 1, 0, &mut buf_size) };
+            if init_ok == 0 {
+                return Err(SandboxError::PtyOperationFailed(format!(
+                    "InitializeProcThreadAttributeList failed: {}",
+                    std::io::Error::last_os_error()
+                )));
+            }
+
+            let guard = Self {
+                _storage: storage,
+                ptr,
+            };
+
+            // SAFETY: Per MSDN, `PROC_THREAD_ATTRIBUTE_PSEUDOCONSOLE` takes the `HPCON` value
+            // directly cast to `*const c_void` (NOT a pointer to `HPCON`) with size `size_of::<HPCON>()`.
+            let update_ok = unsafe {
+                UpdateProcThreadAttribute(
+                    guard.ptr,
+                    0,
+                    PROC_THREAD_ATTRIBUTE_PSEUDOCONSOLE as usize,
+                    hpc as *const c_void,
+                    size_of::<HPCON>(),
+                    null_mut(),
+                    null(),
+                )
+            };
+            if update_ok == 0 {
+                return Err(SandboxError::PtyOperationFailed(format!(
+                    "UpdateProcThreadAttribute(PSEUDOCONSOLE) failed: {}",
+                    std::io::Error::last_os_error()
+                )));
+            }
+
+            Ok(guard)
+        }
+
+        fn as_ptr(&self) -> LPPROC_THREAD_ATTRIBUTE_LIST {
+            self.ptr
+        }
+    }
+
+    impl Drop for ProcThreadAttrList {
+        fn drop(&mut self) {
+            if !self.ptr.is_null() {
+                // SAFETY: `self.ptr` was initialized by `InitializeProcThreadAttributeList` and
+                // `_storage` is still alive during `Drop::drop`.
+                unsafe {
+                    DeleteProcThreadAttributeList(self.ptr);
+                }
+                self.ptr = null_mut();
+            }
+        }
+    }
+
+    struct ScopedHpcon(HPCON);
+
+    impl ScopedHpcon {
+        fn into_raw(mut self) -> HPCON {
+            let h = self.0;
+            self.0 = 0;
+            h
+        }
+    }
+
+    impl Drop for ScopedHpcon {
+        fn drop(&mut self) {
+            if self.0 != 0 {
+                // SAFETY: Closes an un-transferred `HPCON` on early spawn error.
+                unsafe {
+                    ClosePseudoConsole(self.0);
+                }
+                self.0 = 0;
+            }
+        }
+    }
+
+    fn create_non_inheritable_pipe() -> Result<(OwnedWinHandle, OwnedWinHandle), SandboxError> {
+        let sa = SECURITY_ATTRIBUTES {
+            nLength: size_of::<SECURITY_ATTRIBUTES>() as u32,
+            lpSecurityDescriptor: null_mut(),
+            bInheritHandle: 0,
+        };
+        let mut read_raw: HANDLE = 0;
+        let mut write_raw: HANDLE = 0;
+        // SAFETY: Valid output handle pointers and non-inheritable `SECURITY_ATTRIBUTES`.
+        let ok = unsafe { CreatePipe(&mut read_raw, &mut write_raw, &sa, 0) };
+        if ok == 0 {
+            return Err(SandboxError::PtyOperationFailed(format!(
+                "CreatePipe failed: {}",
+                std::io::Error::last_os_error()
+            )));
+        }
+        let read_h = OwnedWinHandle::new(read_raw).ok_or_else(|| {
+            SandboxError::PtyOperationFailed("CreatePipe returned invalid read handle".to_string())
+        })?;
+        let write_h = OwnedWinHandle::new(write_raw).ok_or_else(|| {
+            SandboxError::PtyOperationFailed("CreatePipe returned invalid write handle".to_string())
+        })?;
+        Ok((read_h, write_h))
+    }
+
+    fn to_coord(size: PtySize) -> COORD {
+        let clamped = PtySize::new(size.cols, size.rows);
+        COORD {
+            X: clamped.cols as i16,
+            Y: clamped.rows as i16,
+        }
+    }
+
+    fn encode_wide_path(path: &Path) -> Result<Vec<u16>, SandboxError> {
+        let mut wide: Vec<u16> = path.as_os_str().encode_wide().collect();
+        if wide.contains(&0) {
+            return Err(SandboxError::InvalidSpec(
+                "workdir path contains NUL character".to_string(),
+            ));
+        }
+        wide.push(0);
+        Ok(wide)
+    }
+
+    /// Active Windows ConPTY controller managing `HPCON`, stdin pipe, and output reader shutdown.
+    pub(crate) struct WindowsPtyMaster {
+        hpc: Mutex<Option<HPCON>>,
+        input_write: Mutex<Option<Arc<OwnedWinHandle>>>,
+        output_read: Arc<OwnedWinHandle>,
+        shutdown_requested: Arc<AtomicBool>,
+    }
+
+    // SAFETY: All Win32 handles inside `WindowsPtyMaster` are synchronized via `Mutex` / `Arc`.
+    unsafe impl Send for WindowsPtyMaster {}
+    unsafe impl Sync for WindowsPtyMaster {}
+
+    impl WindowsPtyMaster {
+        /// Writes `bytes` to the ConPTY input pipe with a hard 5s timeout (`CancelIoEx` on timeout).
+        pub(crate) async fn write_all(&self, bytes: Vec<u8>) -> Result<usize, SandboxError> {
+            if bytes.is_empty() {
+                return Ok(0);
+            }
+            let write_handle = self
+                .input_write
+                .lock()
+                .map_err(|_| SandboxError::Internal("ConPTY input mutex poisoned".to_string()))?
+                .clone()
+                .ok_or_else(|| {
+                    SandboxError::StdinClosed("ConPTY input pipe is already closed".to_string())
+                })?;
+
+            let handle_for_cancel = Arc::clone(&write_handle);
+            let io_task =
+                tokio::task::spawn_blocking(move || write_all_win_pipe(&write_handle, &bytes));
+
+            match tokio::time::timeout(PTY_WRITE_TIMEOUT, io_task).await {
+                Ok(Ok(res)) => res,
+                Ok(Err(join_err)) => Err(SandboxError::PtyOperationFailed(format!(
+                    "ConPTY write task failed: {join_err}"
+                ))),
+                Err(_) => {
+                    // SAFETY: `handle_for_cancel` keeps the pipe handle valid while cancelling pending I/O.
+                    unsafe {
+                        let _ = CancelIoEx(handle_for_cancel.raw(), null());
+                    }
+                    Err(SandboxError::PtyOperationFailed(
+                        "timed out waiting for ConPTY input write readiness".to_string(),
+                    ))
+                }
+            }
+        }
+
+        /// Resizes the active ConPTY via `ResizePseudoConsole`.
+        pub(crate) fn resize(&self, _pgid: u32, size: PtySize) -> Result<(), SandboxError> {
+            let guard = self
+                .hpc
+                .lock()
+                .map_err(|_| SandboxError::Internal("ConPTY handle mutex poisoned".to_string()))?;
+            let Some(hpc) = *guard else {
+                return Err(SandboxError::PtyOperationFailed(
+                    "ConPTY handle already closed".to_string(),
+                ));
+            };
+            let coord = to_coord(size);
+            // SAFETY: `hpc` is held open under the `self.hpc` lock.
+            let hr = unsafe { ResizePseudoConsole(hpc, coord) };
+            if hr < 0 {
+                return Err(SandboxError::PtyOperationFailed(format!(
+                    "ResizePseudoConsole failed with HRESULT 0x{:08X}",
+                    hr as u32
+                )));
+            }
+            Ok(())
+        }
+
+        /// Idempotently closes the input write handle and `HPCON`, allowing `conhost.exe` to flush
+        /// final buffered output and deliver `ERROR_BROKEN_PIPE` EOF to the reader thread.
+        pub(crate) fn close_pseudo_console(&self) {
+            if let Ok(mut guard) = self.input_write.lock() {
+                guard.take();
+            }
+            let hpc_opt = self.hpc.lock().ok().and_then(|mut g| g.take());
+            if let Some(hpc) = hpc_opt {
+                // SAFETY: `hpc` was removed from `self.hpc` so `ClosePseudoConsole` runs at most once.
+                unsafe {
+                    ClosePseudoConsole(hpc);
+                }
+            }
+        }
+
+        /// Closes the pseudoconsole FIRST (while the reader thread is still draining `output_read`
+        /// so `ClosePseudoConsole` never deadlocks on a full pipe), then flags reader shutdown and
+        /// cancels any remaining pending `ReadFile`.
+        pub(crate) fn signal_reader_shutdown(&self) {
+            self.close_pseudo_console();
+            self.shutdown_requested.store(true, Ordering::Release);
+            // SAFETY: `self.output_read` is kept alive by `Arc` while cancelling any blocked `ReadFile`.
+            unsafe {
+                let _ = CancelIoEx(self.output_read.raw(), null());
+            }
+        }
+    }
+
+    impl Drop for WindowsPtyMaster {
+        fn drop(&mut self) {
+            self.signal_reader_shutdown();
+        }
+    }
+
+    /// Result of spawning a sandboxed child attached to a real Windows ConPTY + Job Object.
+    pub(crate) struct WindowsConPtySpawn {
+        pub pid: u32,
+        pub process_handle: Arc<OwnedWinHandle>,
+        pub windows_job: Option<WindowsJobHandle>,
+        pub master: Arc<WindowsPtyMaster>,
+        pub reader_handle: tokio::task::JoinHandle<()>,
+    }
+
+    /// Spawns `program` with `args` attached to a fresh Windows ConPTY and Job Object,
+    /// streaming ConPTY output through `VirtualTerminalScreen` and `RingLogBuffer(LogStream::Pty)`.
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn spawn_conpty_process(
+        program: &str,
+        args: &[String],
+        workdir: &Path,
+        env_overrides: &[(String, String)],
+        size: PtySize,
+        logs: Arc<Mutex<RingLogBuffer>>,
+        screen: Arc<Mutex<VirtualTerminalScreen>>,
+    ) -> Result<WindowsConPtySpawn, SandboxError> {
+        let mut cmdline = build_windows_command_line(program, args)?;
+        let base_env: Vec<(String, String)> = std::env::vars().collect();
+        let env_block = build_windows_environment_block(&base_env, env_overrides)?;
+        let workdir_wide = encode_wide_path(workdir)?;
+
+        let (pty_in_read, pty_in_write) = create_non_inheritable_pipe()?;
+        let (pty_out_read, pty_out_write) = create_non_inheritable_pipe()?;
+
+        let mut raw_hpc: HPCON = 0;
+        // SAFETY: Both pipe handles are open; `CreatePseudoConsole` duplicates them into conhost.
+        let hr = unsafe {
+            CreatePseudoConsole(
+                to_coord(size),
+                pty_in_read.raw(),
+                pty_out_write.raw(),
+                0,
+                &mut raw_hpc,
+            )
+        };
+        // Close the ConPTY-side pipe ends immediately regardless of result so parent never holds
+        // `pty_out_write` open (which would block EOF after `ClosePseudoConsole`).
+        drop(pty_in_read);
+        drop(pty_out_write);
+
+        if hr < 0 || raw_hpc == 0 {
+            return Err(SandboxError::PtyOperationFailed(format!(
+                "CreatePseudoConsole failed with HRESULT 0x{:08X}",
+                hr as u32
+            )));
+        }
+        let scoped_hpc = ScopedHpcon(raw_hpc);
+
+        let attr_list = ProcThreadAttrList::new_for_pseudoconsole(scoped_hpc.0)?;
+        let mut si_ex: STARTUPINFOEXW = unsafe { std::mem::zeroed() };
+        si_ex.StartupInfo.cb = size_of::<STARTUPINFOEXW>() as u32;
+        si_ex.lpAttributeList = attr_list.as_ptr();
+
+        let job = WindowsJobHandle::create().map_err(|err| {
+            SandboxError::SpawnFailed(format!(
+                "failed to create Windows Job Object for ConPTY child '{program}': {err}"
+            ))
+        })?;
+
+        let mut pi: PROCESS_INFORMATION = unsafe { std::mem::zeroed() };
+        let creation_flags = EXTENDED_STARTUPINFO_PRESENT
+            | CREATE_NEW_PROCESS_GROUP
+            | CREATE_UNICODE_ENVIRONMENT
+            | CREATE_SUSPENDED;
+
+        // SAFETY: `cmdline` is mutable NUL-terminated UTF-16, `env_block` is double-NUL UTF-16,
+        // `workdir_wide` is NUL-terminated UTF-16, and `si_ex.StartupInfo` begins a valid `STARTUPINFOEXW`.
+        let created = unsafe {
+            CreateProcessW(
+                null(),
+                cmdline.as_mut_ptr(),
+                null(),
+                null(),
+                0,
+                creation_flags,
+                env_block.as_ptr().cast(),
+                workdir_wide.as_ptr(),
+                &si_ex.StartupInfo as *const STARTUPINFOW,
+                &mut pi,
+            )
+        };
+        drop(attr_list);
+
+        if created == 0 {
+            return Err(SandboxError::SpawnFailed(format!(
+                "CreateProcessW(ConPTY) failed for '{program}': {}",
+                std::io::Error::last_os_error()
+            )));
+        }
+
+        let proc_handle = OwnedWinHandle::new(pi.hProcess).ok_or_else(|| {
+            if pi.hThread != 0 && pi.hThread != INVALID_HANDLE_VALUE {
+                unsafe {
+                    let _ = CloseHandle(pi.hThread);
+                }
+            }
+            SandboxError::SpawnFailed("CreateProcessW returned invalid hProcess".to_string())
+        })?;
+        let thread_handle = OwnedWinHandle::new(pi.hThread).ok_or_else(|| {
+            unsafe {
+                let _ = TerminateProcess(proc_handle.raw(), 1);
+            }
+            SandboxError::SpawnFailed("CreateProcessW returned invalid hThread".to_string())
+        })?;
+
+        let pid = pi.dwProcessId;
+        // Fail closed if Job Object assignment fails on the suspended child: terminate immediately
+        // so an un-jailed process is never resumed.
+        if let Err(err) = job.assign_process_handle(proc_handle.raw()) {
+            unsafe {
+                let _ = TerminateProcess(proc_handle.raw(), 1);
+            }
+            return Err(SandboxError::SpawnFailed(format!(
+                "failed to assign ConPTY process {pid} to Windows Job Object: {err}"
+            )));
+        }
+        let windows_job = Some(job);
+
+        // Resume primary thread now that Job Object assignment is complete.
+        // SAFETY: `thread_handle` is the valid suspended primary thread handle from `CreateProcessW`.
+        let resume_rc = unsafe { ResumeThread(thread_handle.raw()) };
+        drop(thread_handle);
+        if resume_rc == u32::MAX {
+            let err = std::io::Error::last_os_error();
+            unsafe {
+                let _ = TerminateProcess(proc_handle.raw(), 1);
+            }
+            return Err(SandboxError::SpawnFailed(format!(
+                "ResumeThread failed for ConPTY child '{program}': {err}"
+            )));
+        }
+
+        let output_read = Arc::new(pty_out_read);
+        let output_for_reader = Arc::clone(&output_read);
+        let shutdown_requested = Arc::new(AtomicBool::new(false));
+        let shutdown_for_reader = Arc::clone(&shutdown_requested);
+
+        let reader_handle = tokio::task::spawn_blocking(move || {
+            pump_conpty_output(output_for_reader, shutdown_for_reader, logs, screen);
+        });
+
+        let master = Arc::new(WindowsPtyMaster {
+            hpc: Mutex::new(Some(scoped_hpc.into_raw())),
+            input_write: Mutex::new(Some(Arc::new(pty_in_write))),
+            output_read,
+            shutdown_requested,
+        });
+
+        Ok(WindowsConPtySpawn {
+            pid,
+            process_handle: Arc::new(proc_handle),
+            windows_job,
+            master,
+            reader_handle,
+        })
+    }
+
+    /// Blocks until the Windows process handle signals exit and returns its exit code.
+    pub(crate) fn wait_win_process_exit(handle: &OwnedWinHandle) -> Option<i32> {
+        // SAFETY: `handle` is a valid process handle kept alive by caller's `Arc`.
+        let wait_rc = unsafe { WaitForSingleObject(handle.raw(), INFINITE) };
+        if wait_rc != WAIT_OBJECT_0 {
+            return None;
+        }
+        let mut code: u32 = 0;
+        // SAFETY: `handle` is valid and exited.
+        let ok = unsafe { GetExitCodeProcess(handle.raw(), &mut code) };
+        (ok != 0).then_some(code as i32)
+    }
+
+    /// Best-effort immediate termination of a Windows process handle.
+    pub(crate) fn terminate_win_process_handle(handle: &OwnedWinHandle) {
+        // SAFETY: `handle` is an open process handle with `PROCESS_TERMINATE`.
+        unsafe {
+            let _ = TerminateProcess(handle.raw(), 1);
+        }
+    }
+
+    fn write_all_win_pipe(handle: &OwnedWinHandle, bytes: &[u8]) -> Result<usize, SandboxError> {
+        let mut offset = 0usize;
+        while offset < bytes.len() {
+            let remaining = &bytes[offset..];
+            let chunk_len = remaining.len().min(u32::MAX as usize) as u32;
+            let mut written: u32 = 0;
+            // SAFETY: `handle` is open and `remaining` is valid for read of `chunk_len` bytes.
+            let ok = unsafe {
+                WriteFile(
+                    handle.raw(),
+                    remaining.as_ptr(),
+                    chunk_len,
+                    &mut written,
+                    null_mut(),
+                )
+            };
+            if ok == 0 {
+                let err = std::io::Error::last_os_error();
+                match err.raw_os_error().map(|c| c as u32) {
+                    Some(ERROR_BROKEN_PIPE | ERROR_NO_DATA) => {
+                        return Err(SandboxError::StdinClosed(format!(
+                            "ConPTY input pipe is closed: {err}"
+                        )));
+                    }
+                    Some(ERROR_OPERATION_ABORTED) => {
+                        return Err(SandboxError::PtyOperationFailed(
+                            "ConPTY input write aborted due to timeout or shutdown".to_string(),
+                        ));
+                    }
+                    _ => {
+                        return Err(SandboxError::PtyOperationFailed(format!(
+                            "WriteFile to ConPTY input pipe failed: {err}"
+                        )));
+                    }
+                }
+            }
+            if written == 0 {
+                return Err(SandboxError::StdinClosed(
+                    "ConPTY input pipe closed during write".to_string(),
+                ));
+            }
+            offset += written as usize;
+        }
+        Ok(offset)
+    }
+
+    fn pump_conpty_output(
+        output_read: Arc<OwnedWinHandle>,
+        shutdown_requested: Arc<AtomicBool>,
+        logs: Arc<Mutex<RingLogBuffer>>,
+        screen: Arc<Mutex<VirtualTerminalScreen>>,
+    ) {
+        let mut buf = vec![0u8; PTY_READ_CHUNK_BYTES];
+        let mut decoder = Utf8LineDecoder::new(PTY_MAX_LINE_BYTES);
+        let mut chunks_since_yield = 0usize;
+
+        while !shutdown_requested.load(Ordering::Acquire) {
+            let mut bytes_read: u32 = 0;
+            // SAFETY: `output_read` is kept alive by `Arc` and `buf` is writable.
+            let ok = unsafe {
+                ReadFile(
+                    output_read.raw(),
+                    buf.as_mut_ptr(),
+                    buf.len() as u32,
+                    &mut bytes_read,
+                    null_mut(),
+                )
+            };
+            if ok == 0 || bytes_read == 0 {
+                break;
+            }
+
+            let chunk = &buf[..bytes_read as usize];
+            let ts = Utc::now().timestamp_millis();
+            if let Ok(mut scr) = screen.lock() {
+                scr.process(chunk, ts);
+            }
+            decoder.push_bytes(chunk, |line| {
+                if let Ok(mut guard) = logs.lock() {
+                    guard.push(LogStream::Pty, line, ts);
+                }
+            });
+
+            chunks_since_yield += 1;
+            if chunks_since_yield >= PTY_MAX_CHUNKS_PER_YIELD {
+                chunks_since_yield = 0;
+                std::thread::yield_now();
+            }
+        }
+
+        let ts = Utc::now().timestamp_millis();
+        decoder.finish(|line| {
+            if let Ok(mut guard) = logs.lock() {
+                guard.push(LogStream::Pty, line, ts);
+            }
+        });
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1156,5 +1889,76 @@ mod tests {
         );
         let snap = vts.snapshot("p-rep".into(), ProcessState::Running, None);
         assert!(snap.lines[0].starts_with("XXXX"));
+    }
+
+    #[test]
+    fn windows_command_line_quoting_and_env_block_handle_spaces_quotes_and_dedup() {
+        assert_eq!(quote_windows_arg("simple.exe"), "simple.exe");
+        assert_eq!(quote_windows_arg(""), "\"\"");
+        assert_eq!(
+            quote_windows_arg(r#"C:\Program Files\App\bin.exe"#),
+            r#""C:\Program Files\App\bin.exe""#
+        );
+        assert_eq!(
+            quote_windows_arg(r#"a\"b c\"#),
+            r#""a\\\"b c\\""#
+        );
+
+        let wide = build_windows_command_line(
+            r#"C:\Program Files\python.exe"#,
+            &["-c".into(), r#"print("hi there")"#.into()],
+        )
+        .unwrap();
+        assert_eq!(wide.last(), Some(&0));
+        let decoded = String::from_utf16(&wide[..wide.len() - 1]).unwrap();
+        assert_eq!(
+            decoded,
+            r#""C:\Program Files\python.exe" -c "print(\"hi there\")""#
+        );
+        assert!(build_windows_command_line("bad\0prog", &[]).is_err());
+        assert!(build_windows_command_line(r#"bad"prog.exe"#, &[]).is_err());
+        assert!(build_windows_command_line("bad\rprog.exe", &[]).is_err());
+        assert!(build_windows_command_line("bad\nprog.exe", &[]).is_err());
+
+        let env_block = build_windows_environment_block(
+            &[
+                ("=C:".into(), r#"C:\Users\dev"#.into()),
+                ("=D:".into(), r#"D:\work"#.into()),
+                ("=::".into(), r#"::\ "#.into()),
+                ("=ExitCode".into(), "00000000".into()),
+                ("Path".into(), r#"C:\Windows"#.into()),
+                ("FOO".into(), "1".into()),
+            ],
+            &[
+                ("PATH".into(), r#"C:\Custom"#.into()),
+                ("TERM".into(), "xterm-256color".into()),
+            ],
+        )
+        .unwrap();
+        assert!(env_block.ends_with(&[0, 0]));
+        let entries: Vec<String> = env_block[..env_block.len() - 1]
+            .split(|&u| u == 0)
+            .filter(|s| !s.is_empty())
+            .map(|s| String::from_utf16(s).unwrap())
+            .collect();
+        assert_eq!(
+            entries,
+            vec![
+                r#"=::=::\ "#,
+                r#"=C:=C:\Users\dev"#,
+                r#"=D:=D:\work"#,
+                "=ExitCode=00000000",
+                "FOO=1",
+                r#"PATH=C:\Custom"#,
+                "TERM=xterm-256color",
+            ]
+        );
+        // Caller overrides MUST still strictly reject any '=' in keys.
+        assert!(
+            build_windows_environment_block(&[], &[("=C:".into(), r#"C:\"#.into())]).is_err()
+        );
+        assert!(
+            build_windows_environment_block(&[], &[("BAD=KEY".into(), "1".into())]).is_err()
+        );
     }
 }

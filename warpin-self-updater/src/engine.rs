@@ -8,15 +8,16 @@ use chrono::Utc;
 use uuid::Uuid;
 
 use crate::bundle::{
-    atomic_move_bundle, best_effort_lsregister, inspect_app_bundle, verify_codesign,
+    BUNDLE_TEMP_SUFFIX, atomic_move_bundle, best_effort_lsregister, bundle_dir_name,
+    inspect_app_bundle_with_hint, verify_bundle_signature,
 };
 use crate::error::SelfUpdateError;
 use crate::fs_utils::{
     MAX_METADATA_FILE_BYTES, StateLockGuard, ensure_dir_secure,
-    ensure_parent_dir_for_validated_child, path_is_strictly_within, paths_are_same_entity,
-    paths_canonically_equal, paths_overlap, read_bounded_tail_utf8, read_file_bounded_nofollow,
-    remove_file_if_exists_nofollow, validate_binary_path, validate_strict_path,
-    write_file_atomic_0600,
+    ensure_parent_dir_for_validated_child, is_symlink_or_reparse_point, path_is_strictly_within,
+    paths_are_same_entity, paths_canonically_equal, paths_overlap, read_bounded_tail_utf8,
+    read_file_bounded_nofollow, remove_file_if_exists_nofollow, rename_path_atomic,
+    validate_binary_path, validate_strict_path, write_file_atomic_0600,
 };
 use crate::process::{
     MAX_VALID_PID, capture_matching_host_started_at_us, cleanup_stray_process_group,
@@ -96,7 +97,7 @@ fn derive_state_dir_from_plan_path(plan_path: &Path) -> Result<(PathBuf, String)
 
     let state_meta = fs::symlink_metadata(&state_dir)
         .map_err(|e| SelfUpdateError::io(format!("stat state_dir '{}'", state_dir.display()), e))?;
-    if !state_meta.is_dir() || state_meta.file_type().is_symlink() {
+    if !state_meta.is_dir() || is_symlink_or_reparse_point(&state_meta) {
         return Err(SelfUpdateError::InvalidPath {
             path: state_dir,
             reason: "state_dir must be a real directory".to_string(),
@@ -225,9 +226,11 @@ pub(crate) fn apply_plan_internal(
     // 3. Load and strictly validate `plan.json` confined to exact expected subpaths inside `state_dir`.
     let plan = load_and_validate_plan_under_state_dir(plan_path, &state_dir, &expected_tx_id)?;
 
-    // 4. Re-verify target bundle and staged candidate SHA-256 + Mach-O + codesign BEFORE mutating anything.
-    let target_info = inspect_app_bundle(&plan.target_app_path, false)?;
-    let staged_info = inspect_app_bundle(&plan.staged_candidate_path, true)?;
+    // 4. Re-verify target bundle and staged candidate SHA-256 + Mach-O/PE32+ + signature BEFORE mutating anything.
+    let target_info =
+        inspect_app_bundle_with_hint(&plan.target_app_path, Some(&plan.app_name), false)?;
+    let staged_info =
+        inspect_app_bundle_with_hint(&plan.staged_candidate_path, Some(&plan.app_name), true)?;
 
     if staged_info.executable_sha256 != plan.expected_candidate_sha256 {
         return Err(SelfUpdateError::Sha256Mismatch {
@@ -237,11 +240,11 @@ pub(crate) fn apply_plan_internal(
         });
     }
     if plan.verify_codesign {
-        verify_codesign(&plan.staged_candidate_path)?;
+        verify_bundle_signature(&plan.staged_candidate_path, &staged_info.executable_path)?;
     }
 
     // 5. Wait up to 10s for verified running `host_pid` (matching target bundle & start timestamp)
-    //    to exit cleanly — never mutating a running `.app` and never signaling unrelated/recycled PIDs!
+    //    to exit cleanly — never mutating a running bundle and never signaling unrelated/recycled PIDs!
     if let Some(host_pid) = plan.host_pid {
         wait_for_host_exit(
             host_pid,
@@ -252,10 +255,10 @@ pub(crate) fn apply_plan_internal(
         )?;
     }
 
-    // 6. Atomically move current `target_app_path` -> `<backup_root>/LastKnownGood/<tx_id>/<app_name>.app`
+    // 6. Atomically move current `target_app_path` -> `<backup_root>/LastKnownGood/<tx_id>/<bundle_dir>`
     //    and atomically write `<backup_root>/last-known-good.json`.
     let lkg_tx_dir = plan.backup_root.join("LastKnownGood").join(&plan.transaction_id);
-    let lkg_app_path = lkg_tx_dir.join(format!("{}.app", plan.app_name));
+    let lkg_app_path = lkg_tx_dir.join(bundle_dir_name(&plan.app_name));
     if fs::symlink_metadata(&lkg_app_path).is_ok() {
         return Err(SelfUpdateError::TransactionAlreadyExists(
             plan.transaction_id.clone(),
@@ -474,7 +477,7 @@ pub(crate) fn apply_plan_internal(
 fn verify_installed_candidate(
     plan: &UpdatePlan,
 ) -> Result<crate::bundle::AppBundleInfo, SelfUpdateError> {
-    let info = inspect_app_bundle(&plan.target_app_path, true)?;
+    let info = inspect_app_bundle_with_hint(&plan.target_app_path, Some(&plan.app_name), true)?;
     if info.executable_sha256 != plan.expected_candidate_sha256 {
         return Err(SelfUpdateError::Sha256Mismatch {
             path: info.executable_path,
@@ -483,15 +486,41 @@ fn verify_installed_candidate(
         });
     }
     if plan.verify_codesign {
-        verify_codesign(&plan.target_app_path)?;
+        verify_bundle_signature(&plan.target_app_path, &info.executable_path)?;
     }
     Ok(info)
 }
 
+fn unlink_rogue_symlink_or_reparse(path: &Path, meta: &fs::Metadata) -> Result<(), SelfUpdateError> {
+    #[cfg(windows)]
+    {
+        // On Windows, directory symlinks and NTFS directory junctions must be removed with `remove_dir`
+        // (which deletes only the junction/link itself, never the target contents).
+        if meta.is_dir() {
+            fs::remove_dir(path).or_else(|_| fs::remove_file(path))
+        } else {
+            fs::remove_file(path).or_else(|_| fs::remove_dir(path))
+        }
+        .map_err(|e| {
+            SelfUpdateError::io(
+                format!("unlink rogue symlink/reparse point '{}'", path.display()),
+                e,
+            )
+        })
+    }
+    #[cfg(not(windows))]
+    {
+        let _ = meta;
+        fs::remove_file(path).map_err(|e| {
+            SelfUpdateError::io(format!("unlink rogue symlink '{}'", path.display()), e)
+        })
+    }
+}
+
 /// Safely clear `target_app_path` before restoring `LastKnownGood`:
 /// - If missing: returns `Ok(None)`.
-/// - If replaced by a rogue symlink: unlinks the symlink directly and returns `Ok(None)`.
-/// - Otherwise: moves it into `<backup_root>/Failed/<tx_id>/<app_name>.app` (using a unique suffix on collision),
+/// - If replaced by a rogue symlink/reparse point: unlinks it directly and returns `Ok(None)`.
+/// - Otherwise: moves it into `<backup_root>/Failed/<tx_id>/<bundle_dir>` (using a unique suffix on collision),
 ///   falling back to a same-volume sibling rename next to `target_app_path` if `Failed/` fails (e.g. EXDEV/ENOSPC).
 fn move_broken_target_aside(
     target_app_path: &Path,
@@ -508,23 +537,18 @@ fn move_broken_target_aside(
             ));
         }
         Ok(meta) => {
-            if meta.file_type().is_symlink() {
+            if is_symlink_or_reparse_point(&meta) {
                 tracing::warn!(
                     path = %target_app_path.display(),
-                    "unlinking rogue symlink at target_app_path during rollback"
+                    "unlinking rogue symlink/reparse point at target_app_path during rollback"
                 );
-                fs::remove_file(target_app_path).map_err(|e| {
-                    SelfUpdateError::io(
-                        format!("unlink rogue symlink '{}'", target_app_path.display()),
-                        e,
-                    )
-                })?;
+                unlink_rogue_symlink_or_reparse(target_app_path, &meta)?;
                 return Ok(None);
             }
         }
     }
 
-    // Attempt 1: move to `<backup_root>/Failed/<tx_id>/<app_name>.app` (with unique suffix if slot exists).
+    // Attempt 1: move to `<backup_root>/Failed/<tx_id>/<bundle_dir>` (with unique suffix if slot exists).
     let base_failed_dir = backup_root.join("Failed").join(tx_id);
     let failed_dir = if fs::symlink_metadata(&base_failed_dir).is_ok() {
         backup_root.join("Failed").join(format!(
@@ -534,7 +558,7 @@ fn move_broken_target_aside(
     } else {
         base_failed_dir
     };
-    let failed_app = failed_dir.join(format!("{app_name}.app"));
+    let failed_app = failed_dir.join(bundle_dir_name(app_name));
 
     match ensure_dir_secure(&failed_dir).and_then(|()| atomic_move_bundle(target_app_path, &failed_app))
     {
@@ -552,11 +576,12 @@ fn move_broken_target_aside(
                     reason: "target_app_path has no parent directory".to_string(),
                 })?;
             let sibling_aside = parent.join(format!(
-                ".warpin-failed-{tx_id}-{}.app",
-                &Uuid::new_v4().simple().to_string()[..8]
+                ".warpin-failed-{tx_id}-{}{}",
+                &Uuid::new_v4().simple().to_string()[..8],
+                BUNDLE_TEMP_SUFFIX
             ));
             ensure_parent_dir_for_validated_child(&sibling_aside)?;
-            fs::rename(target_app_path, &sibling_aside).map_err(|e| {
+            rename_path_atomic(target_app_path, &sibling_aside).map_err(|e| {
                 SelfUpdateError::io(
                     format!(
                         "fallback sibling rename '{}' -> '{}' (after Failed/ error: {primary_err})",
@@ -586,30 +611,32 @@ fn execute_automatic_rollback(
 
     // 1. Pre-verify LastKnownGood bundle + SHA-256 BEFORE touching `target_app_path` so we never
     //    move away the existing bundle if LastKnownGood is missing or corrupted.
-    let pre_lkg_info = match inspect_app_bundle(&lkg_record.backup_app_path, false) {
-        Ok(info) => {
-            if info.executable_sha256 != lkg_record.executable_sha256 {
-                let err = SelfUpdateError::Sha256Mismatch {
-                    path: info.executable_path,
-                    expected: lkg_record.executable_sha256.clone(),
-                    actual: info.executable_sha256,
-                };
+    let pre_lkg_info =
+        match inspect_app_bundle_with_hint(&lkg_record.backup_app_path, Some(&plan.app_name), false)
+        {
+            Ok(info) => {
+                if info.executable_sha256 != lkg_record.executable_sha256 {
+                    let err = SelfUpdateError::Sha256Mismatch {
+                        path: info.executable_path,
+                        expected: lkg_record.executable_sha256.clone(),
+                        actual: info.executable_sha256,
+                    };
+                    write_failed_handoff_best_effort(plan, handoff_created_at, &rollback_reason, &err);
+                    return Err(SelfUpdateError::RollbackFailed {
+                        trigger: rollback_reason,
+                        rollback_error: format!("LastKnownGood pre-verification failed: {err}"),
+                    });
+                }
+                info
+            }
+            Err(err) => {
                 write_failed_handoff_best_effort(plan, handoff_created_at, &rollback_reason, &err);
                 return Err(SelfUpdateError::RollbackFailed {
                     trigger: rollback_reason,
-                    rollback_error: format!("LastKnownGood pre-verification failed: {err}"),
+                    rollback_error: format!("LastKnownGood unavailable before rollback: {err}"),
                 });
             }
-            info
-        }
-        Err(err) => {
-            write_failed_handoff_best_effort(plan, handoff_created_at, &rollback_reason, &err);
-            return Err(SelfUpdateError::RollbackFailed {
-                trigger: rollback_reason,
-                rollback_error: format!("LastKnownGood unavailable before rollback: {err}"),
-            });
-        }
-    };
+        };
     let _ = pre_lkg_info;
 
     // 2. Clear `target_app_path` safely (unlink rogue symlink, move to Failed/, or sibling fallback).
@@ -648,40 +675,42 @@ fn execute_automatic_rollback(
         });
     }
 
-    // 4. Re-verify restored bundle integrity & codesign (if enabled).
-    let restored_info = match inspect_app_bundle(&plan.target_app_path, false) {
-        Ok(info) => {
-            if info.executable_sha256 != lkg_record.executable_sha256 {
-                let err = SelfUpdateError::Sha256Mismatch {
-                    path: info.executable_path,
-                    expected: lkg_record.executable_sha256.clone(),
-                    actual: info.executable_sha256,
-                };
+    // 4. Re-verify restored bundle integrity & signature (if enabled).
+    let restored_info =
+        match inspect_app_bundle_with_hint(&plan.target_app_path, Some(&plan.app_name), false) {
+            Ok(info) => {
+                if info.executable_sha256 != lkg_record.executable_sha256 {
+                    let err = SelfUpdateError::Sha256Mismatch {
+                        path: info.executable_path,
+                        expected: lkg_record.executable_sha256.clone(),
+                        actual: info.executable_sha256,
+                    };
+                    write_failed_handoff_best_effort(plan, handoff_created_at, &rollback_reason, &err);
+                    return Err(SelfUpdateError::RollbackFailed {
+                        trigger: rollback_reason,
+                        rollback_error: err.to_string(),
+                    });
+                }
+                if plan.verify_codesign
+                    && let Err(cs_err) =
+                        verify_bundle_signature(&plan.target_app_path, &info.executable_path)
+                {
+                    tracing::warn!(
+                        path = %plan.target_app_path.display(),
+                        error = %cs_err,
+                        "restored LastKnownGood bundle signature verification warned"
+                    );
+                }
+                info
+            }
+            Err(err) => {
                 write_failed_handoff_best_effort(plan, handoff_created_at, &rollback_reason, &err);
                 return Err(SelfUpdateError::RollbackFailed {
                     trigger: rollback_reason,
-                    rollback_error: err.to_string(),
+                    rollback_error: format!("restored LastKnownGood bundle invalid: {err}"),
                 });
             }
-            if plan.verify_codesign
-                && let Err(cs_err) = verify_codesign(&plan.target_app_path)
-            {
-                tracing::warn!(
-                    path = %plan.target_app_path.display(),
-                    error = %cs_err,
-                    "restored LastKnownGood bundle codesign verification warned"
-                );
-            }
-            info
-        }
-        Err(err) => {
-            write_failed_handoff_best_effort(plan, handoff_created_at, &rollback_reason, &err);
-            return Err(SelfUpdateError::RollbackFailed {
-                trigger: rollback_reason,
-                rollback_error: format!("restored LastKnownGood bundle invalid: {err}"),
-            });
-        }
-    };
+        };
 
     best_effort_lsregister(&plan.target_app_path);
 
@@ -853,7 +882,7 @@ pub fn rollback_to_last_known_good_with_reason(
     }
 
     // Verify LastKnownGood bundle integrity & SHA-256 BEFORE mutating installed app.
-    let lkg_info = inspect_app_bundle(&record.backup_app_path, false)?;
+    let lkg_info = inspect_app_bundle_with_hint(&record.backup_app_path, None, false)?;
     if lkg_info.executable_sha256 != record.executable_sha256 {
         return Err(SelfUpdateError::Sha256Mismatch {
             path: lkg_info.executable_path,
@@ -873,9 +902,13 @@ pub fn rollback_to_last_known_good_with_reason(
     }
 
     let rollback_tx_id = format!("rb-{}", &Uuid::new_v4().simple().to_string()[..12]);
-    let previous_installed_version = inspect_app_bundle(&record.original_target_path, false)
-        .map(|i| i.version)
-        .unwrap_or_else(|_| "unknown".to_string());
+    let previous_installed_version = inspect_app_bundle_with_hint(
+        &record.original_target_path,
+        Some(&lkg_info.bundle_stem),
+        false,
+    )
+    .map(|i| i.version)
+    .unwrap_or_else(|_| "unknown".to_string());
 
     let failed_bundle_path = move_broken_target_aside(
         &record.original_target_path,
@@ -893,7 +926,11 @@ pub fn rollback_to_last_known_good_with_reason(
         return Err(restore_err);
     }
 
-    let restored_info = inspect_app_bundle(&record.original_target_path, false)?;
+    let restored_info = inspect_app_bundle_with_hint(
+        &record.original_target_path,
+        Some(&lkg_info.bundle_stem),
+        false,
+    )?;
     best_effort_lsregister(&record.original_target_path);
 
     let rollback_reason = reason
@@ -1005,7 +1042,7 @@ pub fn read_and_consume_handoff(path: &Path) -> Result<Option<HandoffEnvelope>, 
     validate_strict_path(path, false)?;
     match fs::symlink_metadata(path) {
         Ok(meta) => {
-            if meta.file_type().is_symlink() {
+            if is_symlink_or_reparse_point(&meta) {
                 return Err(SelfUpdateError::SymlinkNotAllowed(path.to_path_buf()));
             }
             if !meta.is_file() {
@@ -1090,7 +1127,7 @@ pub fn inspect_status(state_dir: &Path) -> Result<UpdaterStatusSummary, SelfUpda
 
     let exists = match fs::symlink_metadata(state_dir) {
         Ok(meta) => {
-            if meta.file_type().is_symlink() {
+            if is_symlink_or_reparse_point(&meta) {
                 return Err(SelfUpdateError::SymlinkNotAllowed(state_dir.to_path_buf()));
             }
             if !meta.is_dir() {
@@ -1137,7 +1174,7 @@ pub fn inspect_status(state_dir: &Path) -> Result<UpdaterStatusSummary, SelfUpda
             validate_strict_path(&rec.backup_app_path, true).is_ok()
                 && path_is_strictly_within(&rec.backup_app_path, &backup_root)
                 && fs::symlink_metadata(&rec.backup_app_path)
-                    .map(|m| m.is_dir() && !m.file_type().is_symlink())
+                    .map(|m| m.is_dir() && !is_symlink_or_reparse_point(&m))
                     .unwrap_or(false)
         })
         .unwrap_or(false);
@@ -1264,7 +1301,7 @@ fn load_and_validate_plan_under_state_dir(
     let expected_staged = authoritative_state_dir
         .join("staging")
         .join(&plan.transaction_id)
-        .join(format!("{}.app", plan.app_name));
+        .join(bundle_dir_name(&plan.app_name));
     let expected_boot_log = authoritative_state_dir
         .join("logs")
         .join(format!("{}-boot.log", plan.transaction_id));
@@ -1319,7 +1356,7 @@ fn try_read_valid_boot_ack(
 ) -> Result<Option<BootAck>, SelfUpdateError> {
     match fs::symlink_metadata(boot_ack_path) {
         Ok(meta) => {
-            if meta.file_type().is_symlink() {
+            if is_symlink_or_reparse_point(&meta) {
                 return Err(SelfUpdateError::SymlinkNotAllowed(
                     boot_ack_path.to_path_buf(),
                 ));
@@ -1383,9 +1420,10 @@ fn write_json_atomic_0600<T: serde::Serialize>(
     write_file_atomic_0600(path, &bytes)
 }
 
-#[cfg(test)]
+#[cfg(all(test, target_os = "macos"))]
 mod tests {
     use super::*;
+    use crate::bundle::inspect_app_bundle;
     use crate::preflight::prepare_update;
     use crate::types::PrepareUpdateRequest;
     use std::process::Command;

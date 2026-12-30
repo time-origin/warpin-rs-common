@@ -1,6 +1,6 @@
 //! Thread-safe [`SandboxProcessManager`] with atomic concurrency-slot reservation,
-//! process-group & POSIX PTY lifecycle, `vt100` virtual terminal frame rendering,
-//! process-tree resource sampling & hard circuit breakers, orphan-tree tracking,
+//! process-group, POSIX PTY & Windows ConPTY lifecycle, `vt100` virtual terminal frame rendering,
+//! cross-platform process-tree resource sampling & hard circuit breakers, orphan-tree tracking,
 //! isolated environments, ephemeral port allocation, ring logs, readiness probes,
 //! and safe `Drop` cleanup.
 
@@ -34,16 +34,25 @@ use crate::pty::{
 use crate::ring_log::{LogEntry, LogStream, LogStreamFilter, RingLogBuffer, Utf8LineDecoder};
 use crate::seatbelt::{IsolationMode, SeatbeltProfileSpec, materialize_seatbelt_profile};
 use crate::tree_kill::{
-    configure_isolated_process_group, enumerate_descendant_pids, kill_process_tree_sync,
-    stop_process_tree_live_async,
+    configure_isolated_process_group, kill_process_tree_sync, stop_process_tree_live_async,
 };
+#[cfg(not(windows))]
+use crate::tree_kill::enumerate_descendant_pids;
 
 #[cfg(unix)]
 use crate::pty::unix_pty::{
-    UnixPtyMaster, configure_command_for_pty, create_wakeup_pipe, open_pty_pair,
+    UnixPtyMaster as PlatformPtyMaster, configure_command_for_pty, create_wakeup_pipe,
+    open_pty_pair,
 };
 #[cfg(windows)]
-use crate::tree_kill::WindowsJobHandle;
+use crate::metrics::sample_process_tree_metrics;
+#[cfg(windows)]
+use crate::pty::windows_pty::{
+    OwnedWinHandle, WindowsPtyMaster as PlatformPtyMaster, spawn_conpty_process,
+    terminate_win_process_handle, wait_win_process_exit,
+};
+#[cfg(windows)]
+use crate::tree_kill::{WindowsJobHandle, enumerate_tree_pids_with_job};
 
 pub const DEFAULT_MAX_CONCURRENT_PROCESSES: usize = 4;
 pub const HARD_CAP_MAX_CONCURRENT_PROCESSES: usize = 8;
@@ -312,11 +321,44 @@ struct ProcessRuntimeStatus {
 enum StdinTransport {
     Disabled,
     Pipe(Option<ChildStdin>),
-    #[cfg(unix)]
+    #[cfg(any(unix, windows))]
     Pty {
-        master: Arc<UnixPtyMaster>,
+        master: Arc<PlatformPtyMaster>,
         closed: bool,
     },
+}
+
+enum SpawnedChild {
+    Tokio(Box<tokio::process::Child>),
+    #[cfg(windows)]
+    WinHandle(Arc<OwnedWinHandle>),
+}
+
+impl SpawnedChild {
+    async fn wait_exit_code(self) -> Option<i32> {
+        match self {
+            Self::Tokio(mut child) => child.wait().await.ok().and_then(|st| st.code()),
+            #[cfg(windows)]
+            Self::WinHandle(handle) => {
+                tokio::task::spawn_blocking(move || wait_win_process_exit(&handle))
+                    .await
+                    .ok()
+                    .flatten()
+            }
+        }
+    }
+
+    fn start_kill_best_effort(&mut self) {
+        match self {
+            Self::Tokio(child) => {
+                let _ = child.start_kill();
+            }
+            #[cfg(windows)]
+            Self::WinHandle(handle) => {
+                terminate_win_process_handle(handle);
+            }
+        }
+    }
 }
 
 struct ManagedProcess {
@@ -333,8 +375,8 @@ struct ManagedProcess {
     stdin_open: Arc<AtomicBool>,
     stdin_transport: Arc<AsyncMutex<StdinTransport>>,
     terminal_screen: Option<Arc<Mutex<VirtualTerminalScreen>>>,
-    #[cfg(unix)]
-    pty_master: Arc<Mutex<Option<Arc<UnixPtyMaster>>>>,
+    #[cfg(any(unix, windows))]
+    pty_master: Arc<Mutex<Option<Arc<PlatformPtyMaster>>>>,
     /// Set to `true` immediately after `child.wait().await` reaps the root child PID so no
     /// concurrent stop/monitor/Drop loop ever queries or signals a recycled root PID.
     root_reaped: Arc<AtomicBool>,
@@ -349,7 +391,7 @@ struct ManagedProcess {
     stop_lock: AsyncMutex<()>,
     _sandbox_dir: Mutex<Option<TempDir>>,
     #[cfg(windows)]
-    windows_job: Mutex<Option<WindowsJobHandle>>,
+    windows_job: Arc<Mutex<Option<Arc<WindowsJobHandle>>>>,
 }
 
 impl ManagedProcess {
@@ -531,7 +573,7 @@ impl Drop for SandboxProcessManagerInner {
             for proc_rec in table.processes.values() {
                 proc_rec.lifecycle_cancel.cancel();
                 proc_rec.stdin_open.store(false, Ordering::Release);
-                #[cfg(unix)]
+                #[cfg(any(unix, windows))]
                 if let Ok(mut guard) = proc_rec.pty_master.lock()
                     && let Some(pty) = guard.take()
                 {
@@ -630,10 +672,10 @@ impl SandboxProcessManager {
                 .clamp(1, self.inner.limits.max_lifetime_secs),
         };
 
-        #[cfg(not(unix))]
+        #[cfg(not(any(unix, windows)))]
         if terminal_mode.is_pty() {
             return Err(SandboxError::PtyOperationFailed(
-                "TerminalMode::Pty is only supported on Unix/macOS hosts".to_string(),
+                "TerminalMode::Pty is only supported on Unix/macOS and Windows hosts".to_string(),
             ));
         }
 
@@ -658,121 +700,14 @@ impl SandboxProcessManager {
         })?;
 
         let real_home = std::env::var_os("HOME").map(PathBuf::from);
-        let mut cmd = match spec.isolation_mode {
-            IsolationMode::StandardProcessGroup => {
-                let mut c = Command::new(&spec.program);
-                c.args(&spec.args);
-                c
-            }
-            IsolationMode::StrictSeatbeltMacOs => {
-                let profile_spec = SeatbeltProfileSpec {
-                    workdir: spec.workdir.clone(),
-                    sandbox_temp_dir: sandbox_dir.path().to_path_buf(),
-                    extra_deny_write_paths: spec.extra_deny_write_paths.clone(),
-                };
-                let profile_path =
-                    materialize_seatbelt_profile(&profile_spec, real_home.as_deref())?;
-                let mut c = Command::new(crate::seatbelt::MACOS_SANDBOX_EXEC_BIN);
-                c.arg("-f")
-                    .arg(profile_path)
-                    .arg(&spec.program)
-                    .args(&spec.args);
-                c
-            }
-        };
-
-        cmd.current_dir(&spec.workdir).kill_on_drop(false);
-
-        #[cfg(unix)]
-        let mut pty_prealloc = if let Some(pty_size) = terminal_mode.pty_size() {
-            let pair = open_pty_pair(pty_size)?;
-            // Allocate the reader wakeup pipe BEFORE spawning so post-spawn PTY setup is infallible.
-            let wakeup = create_wakeup_pipe()?;
-            configure_command_for_pty(&mut cmd, &pair.slave_fd)?;
-            Some((pair, wakeup))
-        } else {
-            None
-        };
-
-        if !terminal_mode.is_pty() {
-            let stdin_stdio = if spec.enable_stdin {
-                Stdio::piped()
-            } else {
-                Stdio::null()
-            };
-            cmd.stdin(stdin_stdio)
-                .stdout(Stdio::piped())
-                .stderr(Stdio::piped());
-            configure_isolated_process_group(&mut cmd);
-        }
-
-        // Inject isolated sandbox temporary directories while preserving toolchain env vars.
-        cmd.env("TMPDIR", &sandbox_tmp);
-        cmd.env("TEMP", &sandbox_tmp);
-        cmd.env("TMP", &sandbox_tmp);
-        cmd.env("WARPIN_SANDBOX_DIR", sandbox_dir.path());
-
-        if terminal_mode.is_pty() && !spec.env.contains_key("TERM") {
-            cmd.env("TERM", "xterm-256color");
-        }
-
-        if spec.isolated_home {
-            let iso_home = sandbox_dir.path().join("home");
-            std::fs::create_dir_all(&iso_home).map_err(|err| {
+        let iso_home = if spec.isolated_home {
+            let dir = sandbox_dir.path().join("home");
+            std::fs::create_dir_all(&dir).map_err(|err| {
                 SandboxError::SpawnFailed(format!("failed to create isolated HOME: {err}"))
             })?;
-            if let Some(ref host_home) = real_home {
-                if std::env::var_os("CARGO_HOME").is_none() {
-                    let default_cargo = host_home.join(".cargo");
-                    if default_cargo.exists() {
-                        cmd.env("CARGO_HOME", default_cargo);
-                    }
-                }
-                if std::env::var_os("RUSTUP_HOME").is_none() {
-                    let default_rustup = host_home.join(".rustup");
-                    if default_rustup.exists() {
-                        cmd.env("RUSTUP_HOME", default_rustup);
-                    }
-                }
-            }
-            cmd.env("HOME", &iso_home);
-        }
-
-        if let Some(port) = allocated_port {
-            let port_str = port.to_string();
-            cmd.env("PORT", &port_str);
-            cmd.env("WARPIN_SANDBOX_PORT", &port_str);
-        }
-
-        for (k, v) in &spec.env {
-            cmd.env(k, v);
-        }
-
-        let mut child = cmd.spawn().map_err(|err| {
-            SandboxError::SpawnFailed(format!("failed to spawn '{}': {err}", spec.program))
-        })?;
-        // Drop `cmd` immediately so cloned PTY slave Stdio handles are closed in the parent.
-        drop(cmd);
-
-        let pid = match child.id() {
-            Some(pid) => pid,
-            None => {
-                let _ = child.start_kill();
-                let _ = tokio::time::timeout(Duration::from_millis(500), child.wait()).await;
-                return Err(SandboxError::SpawnFailed(
-                    "spawned child exited before PID could be read".to_string(),
-                ));
-            }
-        };
-        let pgid = pid;
-
-        #[cfg(windows)]
-        let windows_job = match WindowsJobHandle::create_and_assign(pid) {
-            Ok(job) => Some(job),
-            Err(err) => {
-                tracing::warn!(pid, error = %err, "failed to attach process to Windows Job Object");
-                None
-            }
+            Some(dir)
+        } else {
+            None
         };
 
         let process_id = format!("sbx_{}", Uuid::new_v4().simple());
@@ -780,27 +715,325 @@ impl SandboxProcessManager {
         let logs = Arc::new(Mutex::new(RingLogBuffer::new(
             self.inner.limits.ring_buffer_bytes,
         )));
-        let status = Arc::new(Mutex::new(ProcessRuntimeStatus {
-            state: ProcessState::Running,
-            exit_code: None,
-            ended_at_ms: None,
-            termination_reason: None,
-            pending_termination: None,
-            tree_cleaned: false,
-        }));
-        let root_reaped = Arc::new(AtomicBool::new(false));
-        let exit_notify = Arc::new(Notify::new());
-        let io_done_notify = Arc::new(Notify::new());
-        let lifecycle_cancel = CancellationToken::new();
-        let metrics = Arc::new(Mutex::new(ProcessMetricsTracker::default()));
 
         let mut reader_handles: Vec<tokio::task::JoinHandle<()>> = Vec::new();
         let mut terminal_screen: Option<Arc<Mutex<VirtualTerminalScreen>>> = None;
-        #[cfg(unix)]
-        let mut pty_master_opt: Option<Arc<UnixPtyMaster>> = None;
+        #[cfg(any(unix, windows))]
+        let mut pty_master_opt: Option<Arc<PlatformPtyMaster>> = None;
 
-        let (stdin_transport_val, initial_stdin_open) =
+        #[cfg(windows)]
+        let (mut spawned_child, pid, pgid, windows_job_opt, stdin_transport_val, initial_stdin_open) =
             if let Some(pty_size) = terminal_mode.pty_size() {
+                if spec.isolation_mode == IsolationMode::StrictSeatbeltMacOs {
+                    let profile_spec = SeatbeltProfileSpec {
+                        workdir: spec.workdir.clone(),
+                        sandbox_temp_dir: sandbox_dir.path().to_path_buf(),
+                        extra_deny_write_paths: spec.extra_deny_write_paths.clone(),
+                    };
+                    let _ = materialize_seatbelt_profile(&profile_spec, real_home.as_deref())?;
+                }
+
+                let mut env_overrides: Vec<(String, String)> = Vec::new();
+                let tmp_str = sandbox_tmp.to_string_lossy().into_owned();
+                env_overrides.push(("TMPDIR".to_string(), tmp_str.clone()));
+                env_overrides.push(("TEMP".to_string(), tmp_str.clone()));
+                env_overrides.push(("TMP".to_string(), tmp_str));
+                env_overrides.push((
+                    "WARPIN_SANDBOX_DIR".to_string(),
+                    sandbox_dir.path().to_string_lossy().into_owned(),
+                ));
+                if !spec.env.contains_key("TERM") {
+                    env_overrides.push(("TERM".to_string(), "xterm-256color".to_string()));
+                }
+                if let Some(ref iso_home_dir) = iso_home {
+                    if let Some(ref host_home) = real_home {
+                        if std::env::var_os("CARGO_HOME").is_none() {
+                            let default_cargo = host_home.join(".cargo");
+                            if default_cargo.exists() {
+                                env_overrides.push((
+                                    "CARGO_HOME".to_string(),
+                                    default_cargo.to_string_lossy().into_owned(),
+                                ));
+                            }
+                        }
+                        if std::env::var_os("RUSTUP_HOME").is_none() {
+                            let default_rustup = host_home.join(".rustup");
+                            if default_rustup.exists() {
+                                env_overrides.push((
+                                    "RUSTUP_HOME".to_string(),
+                                    default_rustup.to_string_lossy().into_owned(),
+                                ));
+                            }
+                        }
+                    }
+                    env_overrides.push((
+                        "HOME".to_string(),
+                        iso_home_dir.to_string_lossy().into_owned(),
+                    ));
+                }
+                if let Some(port) = allocated_port {
+                    let port_str = port.to_string();
+                    env_overrides.push(("PORT".to_string(), port_str.clone()));
+                    env_overrides.push(("WARPIN_SANDBOX_PORT".to_string(), port_str));
+                }
+                for (k, v) in &spec.env {
+                    env_overrides.push((k.clone(), v.clone()));
+                }
+
+                let screen = Arc::new(Mutex::new(VirtualTerminalScreen::new(
+                    pty_size,
+                    started_at_ms,
+                )));
+                let conpty = spawn_conpty_process(
+                    &spec.program,
+                    &spec.args,
+                    &spec.workdir,
+                    &env_overrides,
+                    pty_size,
+                    Arc::clone(&logs),
+                    Arc::clone(&screen),
+                )?;
+                reader_handles.push(conpty.reader_handle);
+                terminal_screen = Some(screen);
+                pty_master_opt = Some(Arc::clone(&conpty.master));
+                let pid = conpty.pid;
+                (
+                    SpawnedChild::WinHandle(conpty.process_handle),
+                    pid,
+                    pid,
+                    conpty.windows_job.map(Arc::new),
+                    StdinTransport::Pty {
+                        master: conpty.master,
+                        closed: false,
+                    },
+                    true,
+                )
+            } else {
+                let mut cmd = match spec.isolation_mode {
+                    IsolationMode::StandardProcessGroup => {
+                        let mut c = Command::new(&spec.program);
+                        c.args(&spec.args);
+                        c
+                    }
+                    IsolationMode::StrictSeatbeltMacOs => {
+                        let profile_spec = SeatbeltProfileSpec {
+                            workdir: spec.workdir.clone(),
+                            sandbox_temp_dir: sandbox_dir.path().to_path_buf(),
+                            extra_deny_write_paths: spec.extra_deny_write_paths.clone(),
+                        };
+                        let profile_path =
+                            materialize_seatbelt_profile(&profile_spec, real_home.as_deref())?;
+                        let mut c = Command::new(crate::seatbelt::MACOS_SANDBOX_EXEC_BIN);
+                        c.arg("-f")
+                            .arg(profile_path)
+                            .arg(&spec.program)
+                            .args(&spec.args);
+                        c
+                    }
+                };
+
+                cmd.current_dir(&spec.workdir).kill_on_drop(false);
+                let stdin_stdio = if spec.enable_stdin {
+                    Stdio::piped()
+                } else {
+                    Stdio::null()
+                };
+                cmd.stdin(stdin_stdio)
+                    .stdout(Stdio::piped())
+                    .stderr(Stdio::piped());
+                configure_isolated_process_group(&mut cmd);
+
+                cmd.env("TMPDIR", &sandbox_tmp);
+                cmd.env("TEMP", &sandbox_tmp);
+                cmd.env("TMP", &sandbox_tmp);
+                cmd.env("WARPIN_SANDBOX_DIR", sandbox_dir.path());
+                if let Some(ref iso_home_dir) = iso_home {
+                    if let Some(ref host_home) = real_home {
+                        if std::env::var_os("CARGO_HOME").is_none() {
+                            let default_cargo = host_home.join(".cargo");
+                            if default_cargo.exists() {
+                                cmd.env("CARGO_HOME", default_cargo);
+                            }
+                        }
+                        if std::env::var_os("RUSTUP_HOME").is_none() {
+                            let default_rustup = host_home.join(".rustup");
+                            if default_rustup.exists() {
+                                cmd.env("RUSTUP_HOME", default_rustup);
+                            }
+                        }
+                    }
+                    cmd.env("HOME", iso_home_dir);
+                }
+                if let Some(port) = allocated_port {
+                    let port_str = port.to_string();
+                    cmd.env("PORT", &port_str);
+                    cmd.env("WARPIN_SANDBOX_PORT", &port_str);
+                }
+                for (k, v) in &spec.env {
+                    cmd.env(k, v);
+                }
+
+                let mut child = cmd.spawn().map_err(|err| {
+                    SandboxError::SpawnFailed(format!("failed to spawn '{}': {err}", spec.program))
+                })?;
+                drop(cmd);
+
+                let pid = match child.id() {
+                    Some(pid) => pid,
+                    None => {
+                        let _ = child.start_kill();
+                        let _ = tokio::time::timeout(Duration::from_millis(500), child.wait()).await;
+                        return Err(SandboxError::SpawnFailed(
+                            "spawned child exited before PID could be read".to_string(),
+                        ));
+                    }
+                };
+                let windows_job = match WindowsJobHandle::create_and_assign(pid) {
+                    Ok(job) => Some(Arc::new(job)),
+                    Err(err) => {
+                        tracing::warn!(pid, error = %err, "failed to attach process to Windows Job Object");
+                        None
+                    }
+                };
+
+                let stdin = child.stdin.take();
+                let stdout = child.stdout.take();
+                let stderr = child.stderr.take();
+                if let Some(pipe) = stdout {
+                    let logs_clone = Arc::clone(&logs);
+                    reader_handles.push(tokio::spawn(async move {
+                        pump_stream_to_ring(pipe, LogStream::Stdout, logs_clone).await;
+                    }));
+                }
+                if let Some(pipe) = stderr {
+                    let logs_clone = Arc::clone(&logs);
+                    reader_handles.push(tokio::spawn(async move {
+                        pump_stream_to_ring(pipe, LogStream::Stderr, logs_clone).await;
+                    }));
+                }
+                let (transport, open) = if spec.enable_stdin {
+                    let is_open = stdin.is_some();
+                    (StdinTransport::Pipe(stdin), is_open)
+                } else {
+                    (StdinTransport::Disabled, false)
+                };
+                (
+                    SpawnedChild::Tokio(Box::new(child)),
+                    pid,
+                    pid,
+                    windows_job,
+                    transport,
+                    open,
+                )
+            };
+
+        #[cfg(not(windows))]
+        let (mut spawned_child, pid, pgid, stdin_transport_val, initial_stdin_open) = {
+            let mut cmd = match spec.isolation_mode {
+                IsolationMode::StandardProcessGroup => {
+                    let mut c = Command::new(&spec.program);
+                    c.args(&spec.args);
+                    c
+                }
+                IsolationMode::StrictSeatbeltMacOs => {
+                    let profile_spec = SeatbeltProfileSpec {
+                        workdir: spec.workdir.clone(),
+                        sandbox_temp_dir: sandbox_dir.path().to_path_buf(),
+                        extra_deny_write_paths: spec.extra_deny_write_paths.clone(),
+                    };
+                    let profile_path =
+                        materialize_seatbelt_profile(&profile_spec, real_home.as_deref())?;
+                    let mut c = Command::new(crate::seatbelt::MACOS_SANDBOX_EXEC_BIN);
+                    c.arg("-f")
+                        .arg(profile_path)
+                        .arg(&spec.program)
+                        .args(&spec.args);
+                    c
+                }
+            };
+
+            cmd.current_dir(&spec.workdir).kill_on_drop(false);
+
+            #[cfg(unix)]
+            let mut pty_prealloc = if let Some(pty_size) = terminal_mode.pty_size() {
+                let pair = open_pty_pair(pty_size)?;
+                // Allocate the reader wakeup pipe BEFORE spawning so post-spawn PTY setup is infallible.
+                let wakeup = create_wakeup_pipe()?;
+                configure_command_for_pty(&mut cmd, &pair.slave_fd)?;
+                Some((pair, wakeup))
+            } else {
+                None
+            };
+
+            if !terminal_mode.is_pty() {
+                let stdin_stdio = if spec.enable_stdin {
+                    Stdio::piped()
+                } else {
+                    Stdio::null()
+                };
+                cmd.stdin(stdin_stdio)
+                    .stdout(Stdio::piped())
+                    .stderr(Stdio::piped());
+                configure_isolated_process_group(&mut cmd);
+            }
+
+            // Inject isolated sandbox temporary directories while preserving toolchain env vars.
+            cmd.env("TMPDIR", &sandbox_tmp);
+            cmd.env("TEMP", &sandbox_tmp);
+            cmd.env("TMP", &sandbox_tmp);
+            cmd.env("WARPIN_SANDBOX_DIR", sandbox_dir.path());
+
+            if terminal_mode.is_pty() && !spec.env.contains_key("TERM") {
+                cmd.env("TERM", "xterm-256color");
+            }
+
+            if let Some(ref iso_home_dir) = iso_home {
+                if let Some(ref host_home) = real_home {
+                    if std::env::var_os("CARGO_HOME").is_none() {
+                        let default_cargo = host_home.join(".cargo");
+                        if default_cargo.exists() {
+                            cmd.env("CARGO_HOME", default_cargo);
+                        }
+                    }
+                    if std::env::var_os("RUSTUP_HOME").is_none() {
+                        let default_rustup = host_home.join(".rustup");
+                        if default_rustup.exists() {
+                            cmd.env("RUSTUP_HOME", default_rustup);
+                        }
+                    }
+                }
+                cmd.env("HOME", iso_home_dir);
+            }
+
+            if let Some(port) = allocated_port {
+                let port_str = port.to_string();
+                cmd.env("PORT", &port_str);
+                cmd.env("WARPIN_SANDBOX_PORT", &port_str);
+            }
+
+            for (k, v) in &spec.env {
+                cmd.env(k, v);
+            }
+
+            let mut child = cmd.spawn().map_err(|err| {
+                SandboxError::SpawnFailed(format!("failed to spawn '{}': {err}", spec.program))
+            })?;
+            // Drop `cmd` immediately so cloned PTY slave Stdio handles are closed in the parent.
+            drop(cmd);
+
+            let pid = match child.id() {
+                Some(pid) => pid,
+                None => {
+                    let _ = child.start_kill();
+                    let _ = tokio::time::timeout(Duration::from_millis(500), child.wait()).await;
+                    return Err(SandboxError::SpawnFailed(
+                        "spawned child exited before PID could be read".to_string(),
+                    ));
+                }
+            };
+            let pgid = pid;
+
+            let (transport, open) = if let Some(pty_size) = terminal_mode.pty_size() {
                 #[cfg(unix)]
                 {
                     let (pair, wakeup) = pty_prealloc
@@ -813,7 +1046,7 @@ impl SandboxProcessManager {
                         pty_size,
                         started_at_ms,
                     )));
-                    let (master, reader_handle) = UnixPtyMaster::start(
+                    let (master, reader_handle) = PlatformPtyMaster::start(
                         pair.master_fd,
                         wakeup,
                         Arc::clone(&logs),
@@ -833,7 +1066,7 @@ impl SandboxProcessManager {
                 #[cfg(not(unix))]
                 {
                     let _ = pty_size;
-                    unreachable!("non-unix Pty rejected before spawn")
+                    unreachable!("non-unix/non-windows Pty rejected before spawn")
                 }
             } else {
                 let stdin = child.stdin.take();
@@ -861,10 +1094,29 @@ impl SandboxProcessManager {
                 }
             };
 
+            (SpawnedChild::Tokio(Box::new(child)), pid, pgid, transport, open)
+        };
+
+        let status = Arc::new(Mutex::new(ProcessRuntimeStatus {
+            state: ProcessState::Running,
+            exit_code: None,
+            ended_at_ms: None,
+            termination_reason: None,
+            pending_termination: None,
+            tree_cleaned: false,
+        }));
+        let root_reaped = Arc::new(AtomicBool::new(false));
+        let exit_notify = Arc::new(Notify::new());
+        let io_done_notify = Arc::new(Notify::new());
+        let lifecycle_cancel = CancellationToken::new();
+        let metrics = Arc::new(Mutex::new(ProcessMetricsTracker::default()));
+
         let stdin_open = Arc::new(AtomicBool::new(initial_stdin_open));
         let stdin_transport = Arc::new(AsyncMutex::new(stdin_transport_val));
-        #[cfg(unix)]
+        #[cfg(any(unix, windows))]
         let pty_master = Arc::new(Mutex::new(pty_master_opt));
+        #[cfg(windows)]
+        let windows_job = Arc::new(Mutex::new(windows_job_opt));
 
         let managed = Arc::new(ManagedProcess {
             process_id: process_id.clone(),
@@ -880,7 +1132,7 @@ impl SandboxProcessManager {
             stdin_open: Arc::clone(&stdin_open),
             stdin_transport: Arc::clone(&stdin_transport),
             terminal_screen,
-            #[cfg(unix)]
+            #[cfg(any(unix, windows))]
             pty_master: Arc::clone(&pty_master),
             root_reaped: Arc::clone(&root_reaped),
             effective_limits,
@@ -894,17 +1146,27 @@ impl SandboxProcessManager {
             stop_lock: AsyncMutex::new(()),
             _sandbox_dir: Mutex::new(Some(sandbox_dir)),
             #[cfg(windows)]
-            windows_job: Mutex::new(windows_job),
+            windows_job: Arc::clone(&windows_job),
         });
 
         if let Err(err) = slot_guard.commit(process_id.clone(), Arc::clone(&managed)) {
-            #[cfg(unix)]
+            #[cfg(any(unix, windows))]
             release_io_resources(&stdin_transport, &pty_master).await;
-            #[cfg(not(unix))]
+            #[cfg(not(any(unix, windows)))]
             release_io_resources(&stdin_transport).await;
+            #[cfg(windows)]
+            if let Ok(mut job_guard) = windows_job.lock()
+                && let Some(job) = job_guard.take()
+            {
+                job.terminate();
+            }
             kill_process_tree_sync(pid, pgid, false);
-            let _ = child.start_kill();
-            let _ = tokio::time::timeout(Duration::from_millis(500), child.wait()).await;
+            spawned_child.start_kill_best_effort();
+            let _ = tokio::time::timeout(
+                Duration::from_millis(500),
+                spawned_child.wait_exit_code(),
+            )
+            .await;
             return Err(err);
         }
 
@@ -918,18 +1180,28 @@ impl SandboxProcessManager {
             let cancel_reap = lifecycle_cancel.clone();
             let stdin_open_reap = Arc::clone(&stdin_open);
             let stdin_transport_reap = Arc::clone(&stdin_transport);
-            #[cfg(unix)]
+            #[cfg(any(unix, windows))]
             let pty_master_reap = Arc::clone(&pty_master);
+            #[cfg(windows)]
+            let windows_job_reap = Arc::clone(&windows_job);
             tokio::spawn(async move {
-                let wait_res = child.wait().await;
-                // Flip `root_reaped` IMMEDIATELY after `child.wait()` returns so no concurrent
+                let code = spawned_child.wait_exit_code().await;
+                // Flip `root_reaped` IMMEDIATELY after wait returns so no concurrent
                 // stop/monitor/Drop sweep ever queries or signals a recycled root PID.
                 root_reaped_reap.store(true, Ordering::Release);
                 stdin_open_reap.store(false, Ordering::Release);
-                let code = wait_res.ok().and_then(|st| st.code());
 
                 let still_has_pgid_descendants = tokio::task::spawn_blocking(move || {
-                    !enumerate_descendant_pids(pid, pgid, true).is_empty()
+                    #[cfg(windows)]
+                    {
+                        let job_opt = windows_job_reap.lock().ok().and_then(|g| g.clone());
+                        !enumerate_tree_pids_with_job(pid, pgid, true, job_opt.as_deref())
+                            .is_empty()
+                    }
+                    #[cfg(not(windows))]
+                    {
+                        !enumerate_descendant_pids(pid, pgid, true).is_empty()
+                    }
                 })
                 .await
                 .unwrap_or(false);
@@ -968,6 +1240,15 @@ impl SandboxProcessManager {
                 }
                 if became_tree_cleaned {
                     cancel_reap.cancel();
+                    // On Windows ConPTY, close the pseudoconsole handle first while the reader
+                    // thread is still draining so conhost flushes final output and delivers EOF.
+                    #[cfg(windows)]
+                    if let Some(pty) = pty_master_reap.lock().ok().and_then(|g| g.clone()) {
+                        let _ = tokio::task::spawn_blocking(move || {
+                            pty.close_pseudo_console();
+                        })
+                        .await;
+                    }
                 }
                 exit_notify_reap.notify_waiters();
 
@@ -981,12 +1262,12 @@ impl SandboxProcessManager {
                     }
                 }
 
-                // Release PTY master (`/dev/ptmx`) and Pipe stdin FDs immediately once the tree is
-                // fully cleaned so finished records do not pin OS descriptors until eviction.
+                // Release PTY master (`/dev/ptmx` or ConPTY) and Pipe stdin handles immediately
+                // once the tree is fully cleaned so finished records do not pin OS descriptors.
                 if became_tree_cleaned {
-                    #[cfg(unix)]
+                    #[cfg(any(unix, windows))]
                     release_io_resources(&stdin_transport_reap, &pty_master_reap).await;
-                    #[cfg(not(unix))]
+                    #[cfg(not(any(unix, windows)))]
                     release_io_resources(&stdin_transport_reap).await;
 
                     for h in remaining_readers {
@@ -1027,18 +1308,35 @@ impl SandboxProcessManager {
                     let pgid = proc_rec.pgid;
                     let root_reaped_flag = Arc::clone(&proc_rec.root_reaped);
                     let metrics_arc = Arc::clone(&proc_rec.metrics);
+                    #[cfg(windows)]
+                    let job_opt = proc_rec.windows_job.lock().ok().and_then(|g| g.clone());
                     let sample_res = tokio::task::spawn_blocking(
                         move || -> Result<Option<ProcessResourceUsage>, ()> {
                             let is_reaped = root_reaped_flag.load(Ordering::Acquire);
-                            let pids = enumerate_descendant_pids(pid, pgid, is_reaped);
-                            if pids.is_empty() && is_reaped {
-                                return Ok(None);
+                            #[cfg(windows)]
+                            {
+                                let mut tracker = metrics_arc.lock().map_err(|_| ())?;
+                                Ok(sample_process_tree_metrics(
+                                    &mut tracker,
+                                    pid,
+                                    pgid,
+                                    is_reaped,
+                                    job_opt.as_deref(),
+                                    now_ms(),
+                                ))
                             }
-                            let usage = metrics_arc
-                                .lock()
-                                .map(|mut tracker| tracker.sample_pids(&pids, now_ms()))
-                                .map_err(|_| ())?;
-                            Ok(Some(usage))
+                            #[cfg(not(windows))]
+                            {
+                                let pids = enumerate_descendant_pids(pid, pgid, is_reaped);
+                                if pids.is_empty() && is_reaped {
+                                    return Ok(None);
+                                }
+                                let usage = metrics_arc
+                                    .lock()
+                                    .map(|mut tracker| tracker.sample_pids(&pids, now_ms()))
+                                    .map_err(|_| ())?;
+                                Ok(Some(usage))
+                            }
                         },
                     )
                     .await;
@@ -1050,10 +1348,10 @@ impl SandboxProcessManager {
                                 guard.tree_cleaned = true;
                             }
                             proc_rec.lifecycle_cancel.cancel();
-                            #[cfg(unix)]
+                            #[cfg(any(unix, windows))]
                             release_io_resources(&proc_rec.stdin_transport, &proc_rec.pty_master)
                                 .await;
-                            #[cfg(not(unix))]
+                            #[cfg(not(any(unix, windows)))]
                             release_io_resources(&proc_rec.stdin_transport).await;
                             break;
                         }
@@ -1213,7 +1511,7 @@ impl SandboxProcessManager {
                     closed_stdin: close_stdin,
                 })
             }
-            #[cfg(unix)]
+            #[cfg(any(unix, windows))]
             StdinTransport::Pty { master, closed } => {
                 if *closed {
                     return Err(SandboxError::StdinClosed(format!(
@@ -1278,7 +1576,7 @@ impl SandboxProcessManager {
 
         let clamped = PtySize::new(cols, rows);
 
-        #[cfg(unix)]
+        #[cfg(any(unix, windows))]
         {
             let pty = proc_rec
                 .pty_master
@@ -1379,13 +1677,35 @@ impl SandboxProcessManager {
             let pgid = proc_rec.pgid;
             let root_reaped_flag = Arc::clone(&proc_rec.root_reaped);
             let metrics_arc = Arc::clone(&proc_rec.metrics);
+            #[cfg(windows)]
+            let job_opt = proc_rec.windows_job.lock().ok().and_then(|g| g.clone());
             tokio::task::spawn_blocking(move || {
                 let is_reaped = root_reaped_flag.load(Ordering::Acquire);
-                let pids = enumerate_descendant_pids(pid, pgid, is_reaped);
-                metrics_arc
-                    .lock()
-                    .map(|mut tracker| tracker.sample_pids(&pids, now_ms()))
-                    .unwrap_or_else(|_| ProcessResourceUsage::empty(now_ms()))
+                #[cfg(windows)]
+                {
+                    metrics_arc
+                        .lock()
+                        .ok()
+                        .and_then(|mut tracker| {
+                            sample_process_tree_metrics(
+                                &mut tracker,
+                                pid,
+                                pgid,
+                                is_reaped,
+                                job_opt.as_deref(),
+                                now_ms(),
+                            )
+                        })
+                        .unwrap_or_else(|| ProcessResourceUsage::empty(now_ms()))
+                }
+                #[cfg(not(windows))]
+                {
+                    let pids = enumerate_descendant_pids(pid, pgid, is_reaped);
+                    metrics_arc
+                        .lock()
+                        .map(|mut tracker| tracker.sample_pids(&pids, now_ms()))
+                        .unwrap_or_else(|_| ProcessResourceUsage::empty(now_ms()))
+                }
             })
             .await
             .map_err(|err| SandboxError::Internal(format!("metrics sampling task failed: {err}")))?
@@ -1599,9 +1919,9 @@ impl SandboxProcessManager {
         proc_rec.exit_notify.notify_waiters();
 
         if kill_res.remaining_pids.is_empty() {
-            #[cfg(unix)]
+            #[cfg(any(unix, windows))]
             release_io_resources(&proc_rec.stdin_transport, &proc_rec.pty_master).await;
-            #[cfg(not(unix))]
+            #[cfg(not(any(unix, windows)))]
             release_io_resources(&proc_rec.stdin_transport).await;
             if let Ok(mut dir_guard) = proc_rec._sandbox_dir.lock() {
                 dir_guard.take();
@@ -1719,11 +2039,25 @@ impl SandboxProcessManager {
         if st.tree_cleaned {
             return Ok(Vec::new());
         }
-        Ok(enumerate_descendant_pids(
-            proc_rec.pid,
-            proc_rec.pgid,
-            proc_rec.root_reaped.load(Ordering::Acquire),
-        ))
+        let root_reaped = proc_rec.root_reaped.load(Ordering::Acquire);
+        #[cfg(windows)]
+        {
+            let job_opt = proc_rec.windows_job.lock().ok().and_then(|g| g.clone());
+            Ok(enumerate_tree_pids_with_job(
+                proc_rec.pid,
+                proc_rec.pgid,
+                root_reaped,
+                job_opt.as_deref(),
+            ))
+        }
+        #[cfg(not(windows))]
+        {
+            Ok(enumerate_descendant_pids(
+                proc_rec.pid,
+                proc_rec.pgid,
+                root_reaped,
+            ))
+        }
     }
 
     fn lookup(&self, process_id: &str) -> Result<Arc<ManagedProcess>, SandboxError> {
@@ -1845,21 +2179,28 @@ fn evict_oldest_finished_locked(map: &mut HashMap<String, Arc<ManagedProcess>>) 
     }
 }
 
-#[cfg(unix)]
+#[cfg(any(unix, windows))]
 async fn release_io_resources(
     stdin_transport: &Arc<AsyncMutex<StdinTransport>>,
-    pty_master: &Arc<Mutex<Option<Arc<UnixPtyMaster>>>>,
+    pty_master: &Arc<Mutex<Option<Arc<PlatformPtyMaster>>>>,
 ) {
-    if let Ok(mut guard) = pty_master.lock()
-        && let Some(pty) = guard.take()
-    {
-        pty.signal_reader_shutdown();
+    let pty_opt = pty_master.lock().ok().and_then(|mut g| g.take());
+    if let Some(pty) = pty_opt {
+        #[cfg(windows)]
+        {
+            // `ClosePseudoConsole` can briefly block waiting for conhost flush; never block Tokio workers.
+            let _ = tokio::task::spawn_blocking(move || pty.signal_reader_shutdown()).await;
+        }
+        #[cfg(unix)]
+        {
+            pty.signal_reader_shutdown();
+        }
     }
     let mut sink = stdin_transport.lock().await;
     *sink = StdinTransport::Disabled;
 }
 
-#[cfg(not(unix))]
+#[cfg(not(any(unix, windows)))]
 async fn release_io_resources(stdin_transport: &Arc<AsyncMutex<StdinTransport>>) {
     let mut sink = stdin_transport.lock().await;
     *sink = StdinTransport::Disabled;

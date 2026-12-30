@@ -10,7 +10,7 @@ pub enum SelfUpdateError {
     #[error("protected OS path is forbidden: '{0}'")]
     ProtectedPath(PathBuf),
 
-    #[error("symlink is not allowed at '{0}'")]
+    #[error("symlink or reparse point is not allowed at '{0}'")]
     SymlinkNotAllowed(PathBuf),
 
     #[error("path does not exist: '{0}'")]
@@ -28,10 +28,10 @@ pub enum SelfUpdateError {
     #[error("invalid schema: expected '{expected}', found '{actual}'")]
     InvalidSchema { expected: String, actual: String },
 
-    #[error("invalid .app bundle '{path}': {reason}")]
+    #[error("invalid app bundle '{path}': {reason}")]
     InvalidBundle { path: PathBuf, reason: String },
 
-    #[error("unsupported or mismatched Mach-O architecture at '{path}': expected {expected}, found {found}")]
+    #[error("unsupported or mismatched binary architecture at '{path}': expected {expected}, found {found}")]
     ArchitectureMismatch {
         path: PathBuf,
         expected: String,

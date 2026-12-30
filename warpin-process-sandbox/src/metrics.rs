@@ -1,4 +1,5 @@
-//! Low-overhead process-tree resource sampling (`proc_pidinfo` on macOS, `/proc` on Linux)
+//! Low-overhead process-tree resource sampling (`proc_pidinfo` on macOS, `/proc` on Linux,
+//! Win32 `K32GetProcessMemoryInfo` + `GetProcessTimes` + Job Object accounting on Windows)
 //! and hard resource circuit-breaker evaluation.
 
 use std::collections::{HashMap, HashSet};
@@ -113,7 +114,21 @@ impl ProcessMetricsTracker {
     }
 
     /// Samples all live `pids` using OS-native APIs and updates running totals & peak RSS.
+    #[cfg(not(windows))]
     pub fn sample_pids(&mut self, pids: &[u32], sampled_at_ms: i64) -> ProcessResourceUsage {
+        self.sample_pids_with_job_floor(pids, None, None, sampled_at_ms)
+    }
+
+    /// Samples all live `pids` using OS-native APIs, optionally folding in a monotonic cumulative
+    /// CPU nanosecond floor and active process count reported by an OS job/cgroup controller
+    /// (such as Windows `JobObjectBasicAccountingInformation`).
+    pub fn sample_pids_with_job_floor(
+        &mut self,
+        pids: &[u32],
+        job_cpu_floor_ns: Option<u64>,
+        job_active_processes: Option<usize>,
+        sampled_at_ms: i64,
+    ) -> ProcessResourceUsage {
         let now = Instant::now();
         let mut live_stats = Vec::with_capacity(pids.len());
         for &pid in pids {
@@ -121,14 +136,28 @@ impl ProcessMetricsTracker {
                 live_stats.push((pid, st));
             }
         }
-        self.record_sample(pids.len(), &live_stats, now, sampled_at_ms)
+        let effective_count = job_active_processes.map_or(pids.len(), |n| pids.len().max(n));
+        self.record_sample_with_floor(effective_count, &live_stats, job_cpu_floor_ns, now, sampled_at_ms)
     }
 
     /// Internal deterministic update helper (separated for unit testing).
+    #[cfg(test)]
     pub(crate) fn record_sample(
         &mut self,
         process_count: usize,
         live_stats: &[(u32, PidRawStats)],
+        now: Instant,
+        sampled_at_ms: i64,
+    ) -> ProcessResourceUsage {
+        self.record_sample_with_floor(process_count, live_stats, None, now, sampled_at_ms)
+    }
+
+    /// Internal deterministic update helper supporting an optional OS job accounting CPU floor.
+    pub(crate) fn record_sample_with_floor(
+        &mut self,
+        process_count: usize,
+        live_stats: &[(u32, PidRawStats)],
+        job_cpu_floor_ns: Option<u64>,
         now: Instant,
         sampled_at_ms: i64,
     ) -> ProcessResourceUsage {
@@ -149,7 +178,15 @@ impl ProcessMetricsTracker {
         // Remove exited PIDs so future OS PID reuse starts from zero.
         self.last_cpu_ns_by_pid
             .retain(|pid, _| live_set.contains(pid));
-        self.accumulated_cpu_ns = self.accumulated_cpu_ns.saturating_add(delta_cpu_ns);
+        let prev_accumulated = self.accumulated_cpu_ns;
+        let mut next_accumulated = prev_accumulated.saturating_add(delta_cpu_ns);
+        if let Some(floor_ns) = job_cpu_floor_ns
+            && floor_ns > next_accumulated
+        {
+            next_accumulated = floor_ns;
+            delta_cpu_ns = next_accumulated.saturating_sub(prev_accumulated);
+        }
+        self.accumulated_cpu_ns = next_accumulated;
         self.peak_rss_bytes = self.peak_rss_bytes.max(rss_bytes);
 
         let cpu_percent = if let Some(prev_instant) = self.last_sample_instant {
@@ -326,7 +363,145 @@ pub(crate) fn sample_pid_stats(pid: u32) -> Option<PidRawStats> {
     Some(PidRawStats { rss_bytes, cpu_ns })
 }
 
-#[cfg(not(any(target_os = "macos", target_os = "linux")))]
+/// Combines Win32 `FILETIME` `(dwLowDateTime, dwHighDateTime)` into 100-nanosecond ticks.
+#[cfg(any(windows, test))]
+pub(crate) const fn filetime_to_100ns(low: u32, high: u32) -> u64 {
+    ((high as u64) << 32) | (low as u64)
+}
+
+/// Converts 100-nanosecond ticks into nanoseconds using overflow-safe `u128` clamping.
+#[cfg(any(windows, test))]
+pub(crate) const fn hundred_ns_to_ns(ticks_100ns: u64) -> u64 {
+    let ns = (ticks_100ns as u128) * 100u128;
+    if ns > u64::MAX as u128 {
+        u64::MAX
+    } else {
+        ns as u64
+    }
+}
+
+#[cfg(windows)]
+pub(crate) fn sample_pid_stats(pid: u32) -> Option<PidRawStats> {
+    use std::mem::size_of;
+
+    use windows_sys::Win32::Foundation::{
+        CloseHandle, ERROR_ACCESS_DENIED, ERROR_INVALID_PARAMETER, FILETIME, HANDLE,
+        INVALID_HANDLE_VALUE,
+    };
+    use windows_sys::Win32::System::ProcessStatus::{
+        K32GetProcessMemoryInfo, PROCESS_MEMORY_COUNTERS,
+    };
+    use windows_sys::Win32::System::Threading::{
+        GetProcessTimes, OpenProcess, PROCESS_QUERY_LIMITED_INFORMATION,
+    };
+
+    struct OwnedProcessHandle(HANDLE);
+
+    impl Drop for OwnedProcessHandle {
+        fn drop(&mut self) {
+            if self.0 != 0 && self.0 != INVALID_HANDLE_VALUE {
+                // SAFETY: `self.0` is an exclusively owned valid handle opened by `OpenProcess`.
+                unsafe {
+                    let _ = CloseHandle(self.0);
+                }
+                self.0 = 0;
+            }
+        }
+    }
+
+    if pid == 0 || i32::try_from(pid).is_err() {
+        return None;
+    }
+
+    // SAFETY: Read-only process query with minimum privilege (`PROCESS_QUERY_LIMITED_INFORMATION`).
+    let raw = unsafe { OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, 0, pid) };
+    if raw == 0 || raw == INVALID_HANDLE_VALUE {
+        let code = std::io::Error::last_os_error().raw_os_error();
+        if matches!(
+            code,
+            Some(c) if c == ERROR_ACCESS_DENIED as i32 || c == ERROR_INVALID_PARAMETER as i32
+        ) {
+            return None;
+        }
+        return None;
+    }
+    let handle = OwnedProcessHandle(raw);
+
+    let mut counters: PROCESS_MEMORY_COUNTERS = unsafe { std::mem::zeroed() };
+    counters.cb = size_of::<PROCESS_MEMORY_COUNTERS>() as u32;
+    // SAFETY: `handle.0` is valid and `counters` is sized with `cb == size_of::<PROCESS_MEMORY_COUNTERS>()`.
+    let mem_ok = unsafe { K32GetProcessMemoryInfo(handle.0, &mut counters, counters.cb) };
+    if mem_ok == 0 {
+        return None;
+    }
+
+    let mut creation = FILETIME {
+        dwLowDateTime: 0,
+        dwHighDateTime: 0,
+    };
+    let mut exit = FILETIME {
+        dwLowDateTime: 0,
+        dwHighDateTime: 0,
+    };
+    let mut kernel = FILETIME {
+        dwLowDateTime: 0,
+        dwHighDateTime: 0,
+    };
+    let mut user = FILETIME {
+        dwLowDateTime: 0,
+        dwHighDateTime: 0,
+    };
+    // SAFETY: `handle.0` is valid and all four `FILETIME` outputs are valid stack locals.
+    let times_ok = unsafe {
+        GetProcessTimes(
+            handle.0,
+            &mut creation,
+            &mut exit,
+            &mut kernel,
+            &mut user,
+        )
+    };
+    if times_ok == 0 {
+        return None;
+    }
+
+    let kernel_100ns = filetime_to_100ns(kernel.dwLowDateTime, kernel.dwHighDateTime);
+    let user_100ns = filetime_to_100ns(user.dwLowDateTime, user.dwHighDateTime);
+    let cpu_ns = hundred_ns_to_ns(kernel_100ns.saturating_add(user_100ns));
+
+    Some(PidRawStats {
+        rss_bytes: counters.WorkingSetSize as u64,
+        cpu_ns,
+    })
+}
+
+/// Samples aggregated working-set memory and cumulative CPU time across a Windows process tree
+/// (merging Job Object process list + ToolHelp32 descendants + `JobObjectBasicAccountingInformation`).
+#[cfg(windows)]
+pub(crate) fn sample_process_tree_metrics(
+    tracker: &mut ProcessMetricsTracker,
+    root_pid: u32,
+    pgid: u32,
+    root_reaped: bool,
+    job: Option<&crate::tree_kill::WindowsJobHandle>,
+    sampled_at_ms: i64,
+) -> Option<ProcessResourceUsage> {
+    let pids = crate::tree_kill::enumerate_tree_pids_with_job(root_pid, pgid, root_reaped, job);
+    let accounting = job.and_then(|j| j.query_basic_accounting());
+    let active_in_job = accounting.map_or(0, |a| a.active_processes);
+    if pids.is_empty() && active_in_job == 0 && root_reaped {
+        return None;
+    }
+    let usage = tracker.sample_pids_with_job_floor(
+        &pids,
+        accounting.map(|a| a.total_cpu_ns),
+        accounting.map(|a| a.active_processes),
+        sampled_at_ms,
+    );
+    Some(usage)
+}
+
+#[cfg(not(any(target_os = "macos", target_os = "linux", windows)))]
 pub(crate) fn sample_pid_stats(_pid: u32) -> Option<PidRawStats> {
     None
 }
@@ -424,7 +599,7 @@ mod tests {
         assert_eq!(reason.kind, TerminationKind::TreeProcessLimitExceeded);
     }
 
-    #[cfg(any(target_os = "macos", target_os = "linux"))]
+    #[cfg(any(target_os = "macos", target_os = "linux", windows))]
     #[test]
     fn os_native_sampler_reads_current_process_fast() {
         let started = Instant::now();
@@ -438,5 +613,56 @@ mod tests {
             elapsed < Duration::from_millis(20),
             "native single-PID sample took unexpectedly long: {elapsed:?}"
         );
+    }
+
+    #[test]
+    fn windows_filetime_and_job_floor_accounting_are_overflow_safe_and_trip_breakers() {
+        assert_eq!(filetime_to_100ns(0x0000_000A, 0), 10);
+        assert_eq!(filetime_to_100ns(0x0000_0001, 0x0000_0002), (2u64 << 32) | 1);
+        assert_eq!(hundred_ns_to_ns(10_000_000), 1_000_000_000);
+        assert_eq!(hundred_ns_to_ns(u64::MAX), u64::MAX);
+
+        let mut tracker = ProcessMetricsTracker::default();
+        let t0 = Instant::now();
+        let u1 = tracker.record_sample_with_floor(
+            2,
+            &[(
+                500,
+                PidRawStats {
+                    rss_bytes: 16 * 1024 * 1024,
+                    cpu_ns: 200_000_000,
+                },
+            )],
+            Some(1_500_000_000), // Job Object reports 1.5s including exited short-lived children
+            t0,
+            1_000,
+        );
+        assert_eq!(u1.cpu_time_ms, 1_500);
+        assert_eq!(u1.process_count, 2);
+
+        let u2 = tracker.record_sample_with_floor(
+            5,
+            &[(
+                500,
+                PidRawStats {
+                    rss_bytes: 64 * 1024 * 1024,
+                    cpu_ns: 300_000_000,
+                },
+            )],
+            Some(2_500_000_000),
+            t0 + Duration::from_millis(250),
+            1_250,
+        );
+        assert_eq!(u2.cpu_time_ms, 2_500);
+        assert!(u2.cpu_percent > 350.0);
+
+        let limits = EffectiveResourceLimits {
+            max_memory_mb: 128,
+            max_cpu_time_secs: 2,
+            max_tree_processes: 10,
+            max_lifetime_secs: 60,
+        };
+        let reason = evaluate_resource_limits(&u2, limits).expect("CPU breaker must trip");
+        assert_eq!(reason.kind, TerminationKind::CpuTimeLimitExceeded);
     }
 }

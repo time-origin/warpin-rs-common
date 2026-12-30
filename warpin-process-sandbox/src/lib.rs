@@ -1,7 +1,7 @@
-//! Isolated process-group & POSIX PTY sandbox runner with `vt100` virtual terminal frames,
-//! 2 MiB UTF-8-safe ring logs, loopback-guarded readiness probes, optional macOS Seatbelt
-//! write guardrails, process-tree resource monitoring & hard circuit breakers, descendant PID
-//! enumeration, and sub-2s process-tree cleanup.
+//! Isolated process-group, POSIX PTY & Windows ConPTY sandbox runner with `vt100` virtual
+//! terminal frames, 2 MiB UTF-8-safe ring logs, loopback-guarded readiness probes, optional
+//! macOS Seatbelt write guardrails, cross-platform process-tree resource monitoring & hard
+//! circuit breakers, descendant PID enumeration, and sub-2s process-tree cleanup.
 
 pub mod error;
 pub mod manager;

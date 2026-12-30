@@ -18,8 +18,8 @@ USAGE:
   warpin-updater status --state-dir <dir> [--json]
 
 PREPARE OPTIONS:
-  --candidate <path>              Path to newly built candidate .app bundle
-  --target <path>                 Path to installed target .app bundle
+  --candidate <path>              Path to newly built candidate app bundle (.app on macOS, app dir on Windows)
+  --target <path>                 Path to installed target app bundle (.app on macOS, app dir on Windows)
   --state-dir <dir>               Updater state directory
   --tx-id <id>                    Optional explicit transaction ID
   --app-name <name>               Optional app stem override
@@ -27,7 +27,7 @@ PREPARE OPTIONS:
   --target-version <ver>          Optional target version override
   --boot-ack-timeout-secs <secs>  Watchdog timeout (clamped 5..=60, default 20)
   --host-pid <pid>                Running host PID to wait for before swap
-  --no-verify-codesign            Skip codesign --verify --strict --deep (dev/test only)
+  --no-verify-codesign            Skip code signature verification (codesign / Authenticode; dev/test only)
   --session-id <id>               Optional conversation session_id for handoff
   --project-id <id>               Optional project_id for handoff
   --turn-id <id>                  Optional turn_id for handoff

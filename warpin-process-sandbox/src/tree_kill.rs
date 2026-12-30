@@ -470,27 +470,73 @@ mod unix_impl {
 #[cfg(windows)]
 mod windows_impl {
     use std::collections::{BTreeSet, HashMap, VecDeque};
-    use std::mem::size_of;
+    use std::mem::{offset_of, size_of};
     use std::ptr::null;
     use std::sync::Arc;
     use std::time::{Duration, Instant};
 
     use tokio::sync::Notify;
-    use windows_sys::Win32::Foundation::{CloseHandle, HANDLE, INVALID_HANDLE_VALUE};
+    use windows_sys::Win32::Foundation::{
+        CloseHandle, ERROR_ACCESS_DENIED, ERROR_MORE_DATA, HANDLE, INVALID_HANDLE_VALUE,
+        STILL_ACTIVE,
+    };
     use windows_sys::Win32::System::Diagnostics::ToolHelp::{
         CreateToolhelp32Snapshot, PROCESSENTRY32W, Process32FirstW, Process32NextW,
         TH32CS_SNAPPROCESS,
     };
     use windows_sys::Win32::System::JobObjects::{
         AssignProcessToJobObject, CreateJobObjectW, JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE,
-        JOBOBJECT_EXTENDED_LIMIT_INFORMATION, JobObjectExtendedLimitInformation,
+        JOBOBJECT_BASIC_ACCOUNTING_INFORMATION, JOBOBJECT_BASIC_PROCESS_ID_LIST,
+        JOBOBJECT_EXTENDED_LIMIT_INFORMATION, JobObjectBasicAccountingInformation,
+        JobObjectBasicProcessIdList, JobObjectExtendedLimitInformation, QueryInformationJobObject,
         SetInformationJobObject, TerminateJobObject,
     };
     use windows_sys::Win32::System::Threading::{
-        OpenProcess, PROCESS_SET_QUOTA, PROCESS_TERMINATE, TerminateProcess,
+        CREATE_NEW_PROCESS_GROUP, GetExitCodeProcess, OpenProcess,
+        PROCESS_QUERY_LIMITED_INFORMATION, PROCESS_SET_QUOTA, PROCESS_TERMINATE, TerminateProcess,
     };
 
     use super::TreeKillResult;
+    use crate::metrics::hundred_ns_to_ns;
+
+    const MAX_JOB_PROCESS_IDS: usize = 16_384;
+
+    /// Point-in-time accounting data queried from a Windows Job Object.
+    #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+    pub struct WindowsJobAccounting {
+        /// Cumulative user + kernel CPU time (nanoseconds) across all processes ever in the job.
+        pub total_cpu_ns: u64,
+        /// Number of currently active processes assigned to the job.
+        pub active_processes: usize,
+    }
+
+    struct ScopedWinHandle(HANDLE);
+
+    impl ScopedWinHandle {
+        fn new(handle: HANDLE) -> Option<Self> {
+            if handle == 0 || handle == INVALID_HANDLE_VALUE {
+                None
+            } else {
+                Some(Self(handle))
+            }
+        }
+
+        fn raw(&self) -> HANDLE {
+            self.0
+        }
+    }
+
+    impl Drop for ScopedWinHandle {
+        fn drop(&mut self) {
+            if self.0 != 0 && self.0 != INVALID_HANDLE_VALUE {
+                // SAFETY: `self.0` is an exclusively owned valid Win32 handle.
+                unsafe {
+                    let _ = CloseHandle(self.0);
+                }
+                self.0 = 0;
+            }
+        }
+    }
 
     /// Owned Windows Job Object configured with `JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE`.
     pub struct WindowsJobHandle {
@@ -502,7 +548,8 @@ mod windows_impl {
     unsafe impl Sync for WindowsJobHandle {}
 
     impl WindowsJobHandle {
-        pub fn create_and_assign(pid: u32) -> Result<Self, String> {
+        /// Creates a new anonymous Windows Job Object with `JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE`.
+        pub fn create() -> Result<Self, String> {
             // SAFETY: Standard Win32 Job Object creation with null security attributes & anonymous name.
             let job = unsafe { CreateJobObjectW(null(), null()) };
             if job == 0 {
@@ -511,48 +558,163 @@ mod windows_impl {
                     std::io::Error::last_os_error()
                 ));
             }
+            let guard = Self { handle: job };
 
             let mut info: JOBOBJECT_EXTENDED_LIMIT_INFORMATION = unsafe { std::mem::zeroed() };
             info.BasicLimitInformation.LimitFlags = JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE;
 
             let ok = unsafe {
                 SetInformationJobObject(
-                    job,
+                    guard.handle,
                     JobObjectExtendedLimitInformation,
                     (&info as *const JOBOBJECT_EXTENDED_LIMIT_INFORMATION).cast(),
                     size_of::<JOBOBJECT_EXTENDED_LIMIT_INFORMATION>() as u32,
                 )
             };
             if ok == 0 {
-                let err = std::io::Error::last_os_error();
-                unsafe {
-                    CloseHandle(job);
-                }
-                return Err(format!("SetInformationJobObject failed: {err}"));
+                return Err(format!(
+                    "SetInformationJobObject failed: {}",
+                    std::io::Error::last_os_error()
+                ));
             }
 
-            let proc_handle = unsafe { OpenProcess(PROCESS_SET_QUOTA | PROCESS_TERMINATE, 0, pid) };
-            if proc_handle == 0 {
-                let err = std::io::Error::last_os_error();
-                unsafe {
-                    CloseHandle(job);
-                }
-                return Err(format!("OpenProcess({pid}) failed: {err}"));
-            }
+            Ok(guard)
+        }
 
-            let assigned = unsafe { AssignProcessToJobObject(job, proc_handle) };
-            unsafe {
-                CloseHandle(proc_handle);
+        /// Assigns an existing process `HANDLE` (with `PROCESS_SET_QUOTA | PROCESS_TERMINATE`)
+        /// to this Job Object.
+        pub fn assign_process_handle(&self, process_handle: HANDLE) -> Result<(), String> {
+            if self.handle == 0 || process_handle == 0 || process_handle == INVALID_HANDLE_VALUE {
+                return Err("invalid job or process handle".to_string());
             }
+            // SAFETY: Both `self.handle` and `process_handle` are valid kernel handles.
+            let assigned = unsafe { AssignProcessToJobObject(self.handle, process_handle) };
             if assigned == 0 {
-                let err = std::io::Error::last_os_error();
-                unsafe {
-                    CloseHandle(job);
-                }
-                return Err(format!("AssignProcessToJobObject failed: {err}"));
+                return Err(format!(
+                    "AssignProcessToJobObject failed: {}",
+                    std::io::Error::last_os_error()
+                ));
             }
+            Ok(())
+        }
 
-            Ok(Self { handle: job })
+        pub fn create_and_assign(pid: u32) -> Result<Self, String> {
+            if pid == 0 || i32::try_from(pid).is_err() {
+                return Err(format!("invalid PID {pid}"));
+            }
+            let job = Self::create()?;
+            // SAFETY: Opening target child PID with minimum rights required for job assignment.
+            let proc_handle = ScopedWinHandle::new(unsafe {
+                OpenProcess(PROCESS_SET_QUOTA | PROCESS_TERMINATE, 0, pid)
+            })
+            .ok_or_else(|| {
+                format!(
+                    "OpenProcess({pid}) failed: {}",
+                    std::io::Error::last_os_error()
+                )
+            })?;
+            job.assign_process_handle(proc_handle.raw())?;
+            Ok(job)
+        }
+
+        /// Queries cumulative CPU time and active process count from `JobObjectBasicAccountingInformation`.
+        pub fn query_basic_accounting(&self) -> Option<WindowsJobAccounting> {
+            if self.handle == 0 {
+                return None;
+            }
+            let mut info: JOBOBJECT_BASIC_ACCOUNTING_INFORMATION = unsafe { std::mem::zeroed() };
+            let mut ret_len: u32 = 0;
+            // SAFETY: `info` is validly sized for `JobObjectBasicAccountingInformation`.
+            let ok = unsafe {
+                QueryInformationJobObject(
+                    self.handle,
+                    JobObjectBasicAccountingInformation,
+                    (&mut info as *mut JOBOBJECT_BASIC_ACCOUNTING_INFORMATION).cast(),
+                    size_of::<JOBOBJECT_BASIC_ACCOUNTING_INFORMATION>() as u32,
+                    &mut ret_len,
+                )
+            };
+            if ok == 0 {
+                return None;
+            }
+            let user_100ns = info.TotalUserTime.max(0) as u64;
+            let kernel_100ns = info.TotalKernelTime.max(0) as u64;
+            Some(WindowsJobAccounting {
+                total_cpu_ns: hundred_ns_to_ns(user_100ns.saturating_add(kernel_100ns)),
+                active_processes: info.ActiveProcesses as usize,
+            })
+        }
+
+        /// Enumerates all active PIDs currently assigned to this Job Object via
+        /// `JobObjectBasicProcessIdList` (captures orphaned grandchildren whose intermediate
+        /// parent exited).
+        pub fn process_ids(&self) -> Vec<u32> {
+            if self.handle == 0 {
+                return Vec::new();
+            }
+            let header_offset = offset_of!(JOBOBJECT_BASIC_PROCESS_ID_LIST, ProcessIdList);
+            let mut cap_pids: usize = 64;
+
+            loop {
+                let total_bytes = header_offset.saturating_add(cap_pids.saturating_mul(size_of::<usize>()));
+                let words = total_bytes.div_ceil(size_of::<usize>());
+                let mut buf = vec![0usize; words];
+                let byte_len = (buf.len() * size_of::<usize>())
+                    .min(u32::MAX as usize) as u32;
+                let mut ret_len: u32 = 0;
+
+                // SAFETY: `buf` is pointer-aligned (`usize`) and holds `byte_len` writable bytes
+                // matching `JOBOBJECT_BASIC_PROCESS_ID_LIST` with trailing `ProcessIdList`.
+                let ok = unsafe {
+                    QueryInformationJobObject(
+                        self.handle,
+                        JobObjectBasicProcessIdList,
+                        buf.as_mut_ptr().cast(),
+                        byte_len,
+                        &mut ret_len,
+                    )
+                };
+                if ok == 0 {
+                    let err = std::io::Error::last_os_error().raw_os_error();
+                    if err == Some(ERROR_MORE_DATA as i32) && cap_pids < MAX_JOB_PROCESS_IDS {
+                        cap_pids = (cap_pids * 2).min(MAX_JOB_PROCESS_IDS);
+                        continue;
+                    }
+                    return Vec::new();
+                }
+
+                // SAFETY: `buf` is aligned for `JOBOBJECT_BASIC_PROCESS_ID_LIST` and `ok != 0`.
+                let header = unsafe { &*(buf.as_ptr().cast::<JOBOBJECT_BASIC_PROCESS_ID_LIST>()) };
+                let assigned = header.NumberOfAssignedProcesses as usize;
+                let listed = header.NumberOfProcessIdsInList as usize;
+                if let Some(next_cap) =
+                    super::next_job_pid_list_capacity(assigned, listed, cap_pids, MAX_JOB_PROCESS_IDS)
+                {
+                    cap_pids = next_cap;
+                    continue;
+                }
+
+                let max_slots = (buf.len() * size_of::<usize>())
+                    .saturating_sub(header_offset)
+                    / size_of::<usize>();
+                let count = listed.min(max_slots);
+                let list_ptr =
+                    // SAFETY: `header_offset` is within `buf` and aligned to `usize`.
+                    unsafe { (buf.as_ptr().cast::<u8>()).add(header_offset).cast::<usize>() };
+
+                let mut out = Vec::with_capacity(count);
+                for idx in 0..count {
+                    // SAFETY: `idx < count <= max_slots`, strictly within `buf`.
+                    let raw_pid = unsafe { *list_ptr.add(idx) };
+                    if let Ok(pid) = u32::try_from(raw_pid)
+                        && pid > 0
+                        && i32::try_from(pid).is_ok()
+                    {
+                        out.push(pid);
+                    }
+                }
+                return out;
+            }
         }
 
         pub fn terminate(&self) {
@@ -578,24 +740,39 @@ mod windows_impl {
         }
     }
 
-    pub fn configure_isolated_process_group(_cmd: &mut tokio::process::Command) {}
+    /// Configures a `tokio::process::Command` to spawn in its own Windows process group.
+    pub fn configure_isolated_process_group(cmd: &mut tokio::process::Command) {
+        cmd.creation_flags(CREATE_NEW_PROCESS_GROUP);
+    }
 
     pub fn is_pid_alive(pid: u32) -> bool {
-        if pid == 0 {
+        if pid == 0 || i32::try_from(pid).is_err() {
             return false;
         }
-        enumerate_descendant_pids(pid, pid, false).contains(&pid)
+        // SAFETY: Read-only existence query with minimum rights (`PROCESS_QUERY_LIMITED_INFORMATION`).
+        let handle = unsafe { OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, 0, pid) };
+        if let Some(guard) = ScopedWinHandle::new(handle) {
+            let mut exit_code: u32 = 0;
+            // SAFETY: `guard.raw()` is a valid open process handle.
+            let ok = unsafe { GetExitCodeProcess(guard.raw(), &mut exit_code) };
+            return ok != 0 && exit_code == STILL_ACTIVE as u32;
+        }
+        if std::io::Error::last_os_error().raw_os_error() == Some(ERROR_ACCESS_DENIED as i32) {
+            return enumerate_descendant_pids(pid, pid, false).contains(&pid);
+        }
+        false
     }
 
     pub fn enumerate_descendant_pids(root_pid: u32, _pgid: u32, root_reaped: bool) -> Vec<u32> {
-        if root_pid == 0 || root_reaped {
+        if root_pid == 0 || root_reaped || i32::try_from(root_pid).is_err() {
             return Vec::new();
         }
         // SAFETY: Standard Win32 ToolHelp process snapshot.
-        let snapshot = unsafe { CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0) };
-        if snapshot == INVALID_HANDLE_VALUE || snapshot == 0 {
+        let Some(snapshot) =
+            ScopedWinHandle::new(unsafe { CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0) })
+        else {
             return Vec::new();
-        }
+        };
 
         let mut children_by_ppid: HashMap<u32, Vec<u32>> = HashMap::new();
         let mut alive: BTreeSet<u32> = BTreeSet::new();
@@ -603,22 +780,20 @@ mod windows_impl {
         let mut entry: PROCESSENTRY32W = unsafe { std::mem::zeroed() };
         entry.dwSize = size_of::<PROCESSENTRY32W>() as u32;
 
-        if unsafe { Process32FirstW(snapshot, &mut entry) } != 0 {
+        if unsafe { Process32FirstW(snapshot.raw(), &mut entry) } != 0 {
             loop {
                 let pid = entry.th32ProcessID;
                 let ppid = entry.th32ParentProcessID;
-                if pid > 0 {
+                if pid > 0 && i32::try_from(pid).is_ok() {
                     alive.insert(pid);
                     children_by_ppid.entry(ppid).or_default().push(pid);
                 }
-                if unsafe { Process32NextW(snapshot, &mut entry) } == 0 {
+                if unsafe { Process32NextW(snapshot.raw(), &mut entry) } == 0 {
                     break;
                 }
             }
         }
-        unsafe {
-            CloseHandle(snapshot);
-        }
+        drop(snapshot);
 
         let mut visited = BTreeSet::new();
         let mut queue = VecDeque::new();
@@ -638,16 +813,37 @@ mod windows_impl {
         visited.into_iter().collect()
     }
 
+    /// Merges live PIDs from a Windows Job Object (when present) and ToolHelp32 descendant traversal.
+    pub(crate) fn enumerate_tree_pids_with_job(
+        root_pid: u32,
+        pgid: u32,
+        root_reaped: bool,
+        job: Option<&WindowsJobHandle>,
+    ) -> Vec<u32> {
+        let mut merged: BTreeSet<u32> = BTreeSet::new();
+        if let Some(job_handle) = job {
+            for pid in job_handle.process_ids() {
+                if (!root_reaped || pid != root_pid) && is_pid_alive(pid) {
+                    merged.insert(pid);
+                }
+            }
+        }
+        for pid in enumerate_descendant_pids(root_pid, pgid, root_reaped) {
+            merged.insert(pid);
+        }
+        merged.into_iter().collect()
+    }
+
     fn terminate_pids(pids: &[u32]) {
         for &pid in pids {
-            if pid == 0 {
+            if pid == 0 || i32::try_from(pid).is_err() {
                 continue;
             }
-            unsafe {
-                let h = OpenProcess(PROCESS_TERMINATE, 0, pid);
-                if h != 0 {
-                    let _ = TerminateProcess(h, 1);
-                    let _ = CloseHandle(h);
+            // SAFETY: Validated positive PID discovered inside our sandbox tree.
+            if let Some(h) = ScopedWinHandle::new(unsafe { OpenProcess(PROCESS_TERMINATE, 0, pid) })
+            {
+                unsafe {
+                    let _ = TerminateProcess(h.raw(), 1);
                 }
             }
         }
@@ -664,8 +860,10 @@ mod windows_impl {
         use std::sync::atomic::Ordering;
         let started = Instant::now();
         let is_reaped = || root_reaped.load(Ordering::Acquire);
-        let pids = enumerate_descendant_pids(root_pid, pgid, is_reaped());
-        if pids.is_empty() {
+        let mut seen_pids: BTreeSet<u32> = enumerate_descendant_pids(root_pid, pgid, is_reaped())
+            .into_iter()
+            .collect();
+        if seen_pids.is_empty() {
             return TreeKillResult {
                 killed_pids_count: 0,
                 forced_sigkill: false,
@@ -674,9 +872,13 @@ mod windows_impl {
             };
         }
         let _ = (grace_ms, force);
-        terminate_pids(&pids);
+        let snapshot: Vec<u32> = seen_pids.iter().copied().collect();
+        terminate_pids(&snapshot);
         let deadline = Instant::now() + Duration::from_millis(400);
         let mut remaining = enumerate_descendant_pids(root_pid, pgid, is_reaped());
+        for &pid in &remaining {
+            seen_pids.insert(pid);
+        }
         while !remaining.is_empty() && Instant::now() < deadline {
             terminate_pids(&remaining);
             tokio::select! {
@@ -684,9 +886,12 @@ mod windows_impl {
                 _ = tokio::time::sleep(Duration::from_millis(25)) => {}
             }
             remaining = enumerate_descendant_pids(root_pid, pgid, is_reaped());
+            for &pid in &remaining {
+                seen_pids.insert(pid);
+            }
         }
         TreeKillResult {
-            killed_pids_count: pids.len(),
+            killed_pids_count: seen_pids.len(),
             forced_sigkill: true,
             duration_ms: started.elapsed().as_millis() as u64,
             remaining_pids: remaining,
@@ -727,12 +932,32 @@ pub use unix_impl::{
 pub(crate) use unix_impl::{stop_process_tree_live_async, to_killable_pid_t, to_positive_pid_t};
 
 #[cfg(windows)]
-pub(crate) use windows_impl::stop_process_tree_live_async;
+pub(crate) use windows_impl::{enumerate_tree_pids_with_job, stop_process_tree_live_async};
 #[cfg(windows)]
 pub use windows_impl::{
-    WindowsJobHandle, configure_isolated_process_group, enumerate_descendant_pids, is_pid_alive,
-    kill_process_tree_sync, stop_process_tree_async,
+    WindowsJobAccounting, WindowsJobHandle, configure_isolated_process_group,
+    enumerate_descendant_pids, is_pid_alive, kill_process_tree_sync, stop_process_tree_async,
 };
+
+/// Computes the next strictly larger PID-list capacity ONLY when `JobObjectBasicProcessIdList`
+/// actually truncated (`assigned > listed && listed >= cap_pids`). Returns `None` during normal
+/// teardown when `assigned > listed` while `listed < cap_pids`, preventing shrink/busy loops.
+#[cfg(any(windows, test))]
+pub(crate) fn next_job_pid_list_capacity(
+    assigned: usize,
+    listed: usize,
+    cap_pids: usize,
+    max_cap: usize,
+) -> Option<usize> {
+    if assigned > listed && listed >= cap_pids && cap_pids < max_cap {
+        let grown = assigned
+            .max(cap_pids.saturating_mul(2))
+            .min(max_cap);
+        (grown > cap_pids).then_some(grown)
+    } else {
+        None
+    }
+}
 
 #[cfg(test)]
 mod tests {
@@ -743,5 +968,22 @@ mod tests {
         assert!(!is_pid_alive(0));
         assert!(!is_pid_alive(u32::MAX));
         assert!(!is_pid_alive(i32::MAX as u32 + 1));
+    }
+
+    #[test]
+    fn job_pid_list_capacity_never_shrinks_or_loops_during_teardown() {
+        // Teardown case: assigned=1, listed=0, cap=64 -> buffer was NOT truncated, must stop immediately.
+        assert_eq!(next_job_pid_list_capacity(1, 0, 64, 16_384), None);
+        // Normal full read: assigned=5, listed=5, cap=64 -> done.
+        assert_eq!(next_job_pid_list_capacity(5, 5, 64, 16_384), None);
+        // Actual truncation: assigned=100, listed=64, cap=64 -> grows monotonically to 128.
+        assert_eq!(next_job_pid_list_capacity(100, 64, 64, 16_384), Some(128));
+        // Large burst: assigned=500, listed=64, cap=64 -> grows directly to 500.
+        assert_eq!(next_job_pid_list_capacity(500, 64, 64, 16_384), Some(500));
+        // At hard cap -> never loops.
+        assert_eq!(
+            next_job_pid_list_capacity(20_000, 16_384, 16_384, 16_384),
+            None
+        );
     }
 }

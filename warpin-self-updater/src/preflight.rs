@@ -4,11 +4,14 @@ use std::path::Path;
 use chrono::Utc;
 use uuid::Uuid;
 
-use crate::bundle::{inspect_app_bundle, stage_copy_bundle, verify_codesign};
+use crate::bundle::{
+    bundle_dir_name, inspect_app_bundle_with_hint, stage_copy_bundle, verify_bundle_signature,
+};
 use crate::error::SelfUpdateError;
 use crate::fs_utils::{
-    MAX_METADATA_FILE_BYTES, StateLockGuard, ensure_dir_secure, paths_are_same_entity,
-    paths_overlap, read_file_bounded_nofollow, validate_strict_path, write_file_atomic_0600,
+    MAX_METADATA_FILE_BYTES, StateLockGuard, ensure_dir_secure, is_symlink_or_reparse_point,
+    paths_are_same_entity, paths_overlap, read_file_bounded_nofollow, validate_strict_path,
+    write_file_atomic_0600,
 };
 use crate::process::{capture_matching_host_started_at_us, validate_pid};
 use crate::types::{
@@ -63,12 +66,16 @@ pub fn prepare_update(req: PrepareUpdateRequest) -> Result<PrepareUpdateOutcome,
         .host_pid
         .and_then(|pid| capture_matching_host_started_at_us(pid, &req.target_app_path));
 
-    // 2. Inspect target & candidate .app bundles (candidate must pass Mach-O host-arch & optional codesign).
-    let target_info = inspect_app_bundle(&req.target_app_path, false)?;
-    let candidate_info = inspect_app_bundle(&req.candidate_app_path, true)?;
+    // 2. Inspect target & candidate app bundles (candidate must pass host-arch Mach-O/PE32+ & optional signature).
+    let target_info = inspect_app_bundle_with_hint(&req.target_app_path, req.app_name.as_deref(), false)?;
+    let candidate_hint = req
+        .app_name
+        .as_deref()
+        .or(Some(target_info.bundle_stem.as_str()));
+    let candidate_info = inspect_app_bundle_with_hint(&req.candidate_app_path, candidate_hint, true)?;
 
     if req.verify_codesign {
-        verify_codesign(&req.candidate_app_path)?;
+        verify_bundle_signature(&req.candidate_app_path, &candidate_info.executable_path)?;
     }
 
     let app_name = req
@@ -90,7 +97,7 @@ pub fn prepare_update(req: PrepareUpdateRequest) -> Result<PrepareUpdateOutcome,
 
     let staging_root = req.state_dir.join("staging");
     let tx_stage_dir = staging_root.join(&transaction_id);
-    let staged_candidate_path = tx_stage_dir.join(format!("{app_name}.app"));
+    let staged_candidate_path = tx_stage_dir.join(bundle_dir_name(&app_name));
     let plans_dir = req.state_dir.join("plans");
     let plan_path = plans_dir.join(format!("{transaction_id}.json"));
     let backup_root = req.state_dir.join("backups");
@@ -111,11 +118,12 @@ pub fn prepare_update(req: PrepareUpdateRequest) -> Result<PrepareUpdateOutcome,
     ensure_dir_secure(&backup_root)?;
     ensure_dir_secure(&logs_dir)?;
 
-    // 4. Stage candidate cleanly and re-verify SHA-256 + Mach-O + codesign post-staging (anti-TOCTOU).
+    // 4. Stage candidate cleanly and re-verify SHA-256 + Mach-O/PE32+ + signature post-staging (anti-TOCTOU).
     let stage_result = (|| -> Result<(), SelfUpdateError> {
         stage_copy_bundle(&req.candidate_app_path, &staged_candidate_path)?;
 
-        let staged_info = inspect_app_bundle(&staged_candidate_path, true)?;
+        let staged_info =
+            inspect_app_bundle_with_hint(&staged_candidate_path, Some(&app_name), true)?;
         if staged_info.executable_sha256 != candidate_info.executable_sha256 {
             return Err(SelfUpdateError::Sha256Mismatch {
                 path: staged_info.executable_path,
@@ -124,7 +132,7 @@ pub fn prepare_update(req: PrepareUpdateRequest) -> Result<PrepareUpdateOutcome,
             });
         }
         if req.verify_codesign {
-            verify_codesign(&staged_candidate_path)?;
+            verify_bundle_signature(&staged_candidate_path, &staged_info.executable_path)?;
         }
         Ok(())
     })();
@@ -193,6 +201,6 @@ pub(crate) fn check_last_known_good_ready(backup_root: &Path) -> bool {
         return false;
     }
     fs::symlink_metadata(&record.backup_app_path)
-        .map(|m| m.is_dir() && !m.file_type().is_symlink())
+        .map(|m| m.is_dir() && !is_symlink_or_reparse_point(&m))
         .unwrap_or(false)
 }

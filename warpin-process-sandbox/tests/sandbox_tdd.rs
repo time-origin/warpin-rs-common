@@ -1,15 +1,22 @@
+#[cfg(unix)]
 use std::collections::BTreeMap;
+#[cfg(unix)]
 use std::time::{Duration, Instant};
 
+#[cfg(unix)]
 use axum::{Router, routing::get};
+#[cfg(unix)]
 use tokio::net::TcpListener;
+#[cfg(unix)]
 use tokio_util::sync::CancellationToken;
+use warpin_process_sandbox::TerminalMode;
+#[cfg(unix)]
 use warpin_process_sandbox::{
     ERR_CONCURRENCY_LIMIT_EXCEEDED, ERR_NON_LOOPBACK_PROBE_FORBIDDEN, ERR_PROBE_PROCESS_EXITED,
     ERR_PROCESS_NOT_FOUND, ERR_STDIN_CLOSED, ERR_STDIN_DISABLED, ERR_STDIN_PAYLOAD_TOO_LARGE,
     ERR_UNSUPPORTED_FOR_PIPE, IsolationMode, LogStream, LogStreamFilter, MAX_STDIN_WRITE_BYTES,
     ProcessState, PtySize, ReadyProbeSpec, SandboxLimits, SandboxProcessManager, SandboxSpawnSpec,
-    TerminalMode, TerminationKind, is_pid_alive,
+    TerminationKind, is_pid_alive,
 };
 
 #[cfg(unix)]

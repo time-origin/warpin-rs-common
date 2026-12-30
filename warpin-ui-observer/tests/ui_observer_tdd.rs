@@ -190,6 +190,73 @@ mod macos_tests {
     }
 }
 
+#[cfg(target_os = "windows")]
+mod windows_tests {
+    use warpin_ui_observer::{
+        AxTreeSpec, ERR_SANDBOX_WINDOW_NOT_FOUND, ERR_UI_ACTION_FAILED, NativeActionSpec,
+        NativeUiAction, NativeUiObserver, ResolutionTier, WindowCaptureSpec,
+    };
+
+    #[test]
+    fn windows_strict_pid_tree_rejects_empty_and_non_matching_pids() {
+        let observer = NativeUiObserver::new();
+
+        let err_empty = observer
+            .capture_window(&WindowCaptureSpec {
+                allowed_pids: vec![],
+                window_title_contains: None,
+                resolution: ResolutionTier::Medium,
+            })
+            .unwrap_err();
+        assert_eq!(err_empty.code(), ERR_SANDBOX_WINDOW_NOT_FOUND);
+
+        let err_bogus = observer
+            .capture_window(&WindowCaptureSpec {
+                allowed_pids: vec![u32::MAX - 7],
+                window_title_contains: None,
+                resolution: ResolutionTier::Medium,
+            })
+            .unwrap_err();
+        assert_eq!(err_bogus.code(), ERR_SANDBOX_WINDOW_NOT_FOUND);
+
+        let ax_err = observer
+            .read_ax_tree(&AxTreeSpec {
+                allowed_pids: vec![u32::MAX - 7],
+                target_pid: Some(1),
+                max_depth: 4,
+                max_nodes: 50,
+            })
+            .unwrap_err();
+        assert_eq!(ax_err.code(), ERR_SANDBOX_WINDOW_NOT_FOUND);
+
+        let act_err = observer
+            .perform_native_action(&NativeActionSpec {
+                allowed_pids: vec![12345],
+                target_pid: 99999,
+                action: NativeUiAction::Press {
+                    ax_path: "0/0".into(),
+                },
+                capture_after: false,
+                resolution: ResolutionTier::Low,
+            })
+            .unwrap_err();
+        assert_eq!(act_err.code(), ERR_SANDBOX_WINDOW_NOT_FOUND);
+
+        let bad_path = observer
+            .perform_native_action(&NativeActionSpec {
+                allowed_pids: vec![std::process::id()],
+                target_pid: std::process::id(),
+                action: NativeUiAction::Press {
+                    ax_path: "abc/def".into(),
+                },
+                capture_after: false,
+                resolution: ResolutionTier::Low,
+            })
+            .unwrap_err();
+        assert_eq!(bad_path.code(), ERR_UI_ACTION_FAILED);
+    }
+}
+
 #[tokio::test]
 async fn cdp_probe_and_action_reject_non_loopback_urls_before_browser_launch() {
     let observer = WebCdpObserver::new();

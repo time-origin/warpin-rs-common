@@ -1,206 +1,23 @@
 //! PID-bound macOS native window capture (`CGWindowListCopyWindowInfo` + `ScreenCaptureKit`)
 //! and Accessibility (`AXUIElement`) observation with strict `warpin-os-permissions` gating.
 
-use std::collections::HashSet;
 use std::ffi::{CStr, CString};
 use std::os::raw::c_char;
 
-use serde::{Deserialize, Serialize};
 use warpin_os_permissions::{
     OsPermissionKind, OsPermissionManager, PermissionContext, PermissionStatus,
 };
 
 use crate::error::UiObserverError;
-use crate::web_cdp::{Rect, ResolutionTier, compress_and_bound_png};
-
-pub const DEFAULT_AX_MAX_DEPTH: u32 = 6;
-pub const HARD_CAP_AX_MAX_DEPTH: u32 = 12;
-pub const DEFAULT_AX_MAX_NODES: u32 = 150;
-pub const HARD_CAP_AX_MAX_NODES: u32 = 500;
-pub const REDACTED_VALUE: &str = "[REDACTED]";
-
-/// Metadata for a visible on-screen window belonging to an allowed sandbox PID tree.
-#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
-#[serde(rename_all = "camelCase")]
-pub struct NativeWindowInfo {
-    pub window_id: u32,
-    pub owner_pid: u32,
-    pub owner_name: String,
-    pub title: String,
-    pub layer: i32,
-    pub bounds: Rect,
-}
-
-/// Request specification for single-window native screenshot capture.
-#[derive(Clone, Debug, Serialize, Deserialize)]
-pub struct WindowCaptureSpec {
-    pub allowed_pids: Vec<u32>,
-    #[serde(default)]
-    pub window_title_contains: Option<String>,
-    #[serde(default)]
-    pub resolution: ResolutionTier,
-}
-
-/// Captured single-window PNG payload and geometry metadata.
-#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
-pub struct WindowCaptureResult {
-    pub window_id: u32,
-    pub owner_pid: u32,
-    pub title: String,
-    pub bounds: Rect,
-    pub image_width: u32,
-    pub image_height: u32,
-    pub png_bytes: Vec<u8>,
-}
-
-/// Single node in a bounded macOS Accessibility (`AXUIElement`) tree.
-#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
-#[serde(rename_all = "camelCase")]
-pub struct AxNode {
-    pub ax_path: String,
-    pub role: String,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub subrole: Option<String>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub title: Option<String>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub label: Option<String>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub value: Option<String>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub enabled: Option<bool>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub focused: Option<bool>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub frame: Option<Rect>,
-    #[serde(default)]
-    pub actions: Vec<String>,
-}
-
-/// Request specification for reading an application's Accessibility tree.
-#[derive(Clone, Debug, Serialize, Deserialize)]
-pub struct AxTreeSpec {
-    pub allowed_pids: Vec<u32>,
-    #[serde(default)]
-    pub target_pid: Option<u32>,
-    #[serde(default = "default_ax_max_depth")]
-    pub max_depth: u32,
-    #[serde(default = "default_ax_max_nodes")]
-    pub max_nodes: u32,
-}
-
-fn default_ax_max_depth() -> u32 {
-    DEFAULT_AX_MAX_DEPTH
-}
-
-fn default_ax_max_nodes() -> u32 {
-    DEFAULT_AX_MAX_NODES
-}
-
-/// Result returned by [`NativeUiObserver::read_ax_tree`].
-#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
-#[serde(rename_all = "camelCase")]
-pub struct AxTreeResult {
-    pub target_pid: u32,
-    pub window_title: String,
-    pub nodes: Vec<AxNode>,
-    pub truncated: bool,
-}
-
-/// Controlled native Accessibility action performed on an allowed sandbox application.
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(tag = "kind", rename_all = "snake_case")]
-pub enum NativeUiAction {
-    Press { ax_path: String },
-    SetValue { ax_path: String, value: String },
-}
-
-/// Request specification for [`NativeUiObserver::perform_native_action`].
-#[derive(Clone, Debug, Serialize, Deserialize)]
-pub struct NativeActionSpec {
-    pub allowed_pids: Vec<u32>,
-    pub target_pid: u32,
-    pub action: NativeUiAction,
-    #[serde(default)]
-    pub capture_after: bool,
-    #[serde(default)]
-    pub resolution: ResolutionTier,
-}
-
-/// Outcome of a controlled native Accessibility action.
-#[derive(Clone, Debug, Serialize, Deserialize)]
-pub struct NativeActionResult {
-    pub ok: bool,
-    pub target_pid: u32,
-    pub detail: String,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub capture: Option<WindowCaptureResult>,
-}
-
-/// Enforces mandatory redaction of password values on `AXSecureTextField` nodes.
-pub fn redact_sensitive_ax_node(mut node: AxNode) -> AxNode {
-    if node.role == "AXSecureTextField"
-        || node.subrole.as_deref() == Some("AXSecureTextField")
-    {
-        node.value = Some(REDACTED_VALUE.to_string());
-    }
-    node
-}
-
-/// Validates that an Accessibility path is strictly non-empty slash-separated non-negative
-/// integer indices (e.g. `"0"` or `"0/2/1"`).
-pub fn validate_ax_path(ax_path: &str) -> Result<(), UiObserverError> {
-    if ax_path.is_empty()
-        || !ax_path
-            .split('/')
-            .all(|seg| !seg.is_empty() && seg.bytes().all(|b| b.is_ascii_digit()))
-    {
-        return Err(UiObserverError::UiActionFailed(format!(
-            "invalid ax_path '{ax_path}'; expected slash-separated non-negative indices"
-        )));
-    }
-    Ok(())
-}
-
-/// Returns `true` when `pid` is strictly positive and safely convertible to POSIX `pid_t` (`i32`).
-pub fn is_valid_pid(pid: u32) -> bool {
-    pid > 0 && i32::try_from(pid).is_ok()
-}
-
-/// Filters enumerated windows strictly to valid positive `owner_pid ∈ allowed_pids`, `layer == 0`,
-/// positive bounds, and optional case-insensitive title substring.
-pub fn filter_allowed_windows(
-    windows: Vec<NativeWindowInfo>,
-    allowed_pids: &[u32],
-    title_contains: Option<&str>,
-) -> Vec<NativeWindowInfo> {
-    let allowed: HashSet<u32> = allowed_pids
-        .iter()
-        .copied()
-        .filter(|&pid| is_valid_pid(pid))
-        .collect();
-    if allowed.is_empty() {
-        return Vec::new();
-    }
-    let needle = title_contains
-        .map(str::trim)
-        .filter(|s| !s.is_empty())
-        .map(str::to_ascii_lowercase);
-
-    windows
-        .into_iter()
-        .filter(|w| {
-            is_valid_pid(w.owner_pid)
-                && allowed.contains(&w.owner_pid)
-                && w.layer == 0
-                && w.bounds.width > 0.0
-                && w.bounds.height > 0.0
-                && needle
-                    .as_ref()
-                    .is_none_or(|n| w.title.to_ascii_lowercase().contains(n))
-        })
-        .collect()
-}
+pub use crate::native::{
+    AxNode, AxTreeResult, AxTreeSpec, DEFAULT_AX_MAX_DEPTH, DEFAULT_AX_MAX_NODES,
+    HARD_CAP_AX_MAX_DEPTH, HARD_CAP_AX_MAX_NODES, MAX_AX_STRING_CHARS, MAX_CAPTURE_DIMENSION,
+    MAX_CAPTURE_PIXELS, MAX_NATIVE_TEXT_BYTES, NativeActionResult, NativeActionSpec,
+    NativeUiAction, NativeWindowInfo, REDACTED_VALUE, WindowCaptureResult, WindowCaptureSpec,
+    compute_sha256_hex, filter_allowed_windows, is_valid_pid, parse_ax_path_indices,
+    redact_sensitive_ax_node, validate_ax_path,
+};
+use crate::web_cdp::compress_and_bound_png;
 
 #[cfg(target_os = "macos")]
 unsafe extern "C" {
@@ -367,6 +184,7 @@ impl NativeUiObserver {
         unsafe { warpin_macos_free_bytes(raw_ptr) };
 
         let (png_bytes, final_w, final_h) = compress_and_bound_png(&raw_png, spec.resolution)?;
+        let png_sha256 = compute_sha256_hex(&png_bytes);
 
         Ok(WindowCaptureResult {
             window_id: target.window_id,
@@ -376,6 +194,7 @@ impl NativeUiObserver {
             image_width: final_w,
             image_height: final_h,
             png_bytes,
+            png_sha256,
         })
     }
 
@@ -460,6 +279,11 @@ impl NativeUiObserver {
             NativeUiAction::SetValue { ax_path, value } => {
                 (ax_path.as_str(), "set_value", Some(value.as_str()))
             }
+            NativeUiAction::Click { .. } | NativeUiAction::PressKey { .. } => {
+                return Err(UiObserverError::UiActionFailed(
+                    "macOS native actions use scoped AXUIElement Press/SetValue with ax_path; window-relative Click/PressKey are Windows HWND actions".to_string(),
+                ));
+            }
         };
         validate_ax_path(ax_path)?;
 
@@ -530,6 +354,7 @@ fn enumerate_macos_windows() -> Result<Vec<NativeWindowInfo>, UiObserverError> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::web_cdp::Rect;
 
     #[test]
     fn secure_text_field_redaction_always_masks_password_values() {

@@ -1,13 +1,13 @@
 [package]
 name = "warpin-process-sandbox"
-version = "0.2.0"
+version = "0.3.0"
 edition.workspace = true
 license.workspace = true
 authors.workspace = true
 repository.workspace = true
-description = "Isolated process-group & POSIX PTY sandbox runner with vt100 virtual terminal frames, 2 MiB UTF-8-safe ring logs, loopback-guarded readiness probes, macOS Seatbelt write guardrails, process-tree resource circuit breakers, and sub-2s cleanup"
+description = "Isolated process-group, POSIX PTY & Windows ConPTY sandbox runner with vt100 virtual terminal frames, 2 MiB UTF-8-safe ring logs, loopback-guarded readiness probes, macOS Seatbelt write guardrails, cross-platform process-tree resource circuit breakers, and sub-2s cleanup"
 readme = "README.md"
-keywords = ["sandbox", "process", "pty", "seatbelt", "harness"]
+keywords = ["sandbox", "process", "pty", "conpty", "harness"]
 categories = ["os", "development-tools", "asynchronous"]
 include = ["src/**", "tests/**", "Cargo.toml", "LICENSE", "README.md"]
 
@@ -42,8 +42,13 @@ libc = "0.2"
 windows-sys = { version = "0.52", features = [
     "Win32_Foundation",
     "Win32_Security",
+    "Win32_Storage_FileSystem",
+    "Win32_System_Console",
     "Win32_System_Diagnostics_ToolHelp",
+    "Win32_System_IO",
     "Win32_System_JobObjects",
+    "Win32_System_Pipes",
+    "Win32_System_ProcessStatus",
     "Win32_System_Threading",
 ] }
 

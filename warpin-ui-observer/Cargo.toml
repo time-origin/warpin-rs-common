@@ -1,14 +1,14 @@
 [package]
 name = "warpin-ui-observer"
-version = "0.1.0"
+version = "0.2.0"
 edition.workspace = true
 license.workspace = true
 authors.workspace = true
 repository.workspace = true
-description = "Pure Rust loopback-guarded CDP headless web observer and PID-bound macOS native window capture and Accessibility (AXUIElement) observer for the Warpin Harness SDK"
+description = "Pure Rust loopback-guarded CDP headless web observer and PID-bound macOS/Windows native window capture, Accessibility/control tree, and scoped UI action observer for the Warpin Harness SDK"
 readme = "README.md"
-keywords = ["cdp", "browser", "screenshot", "accessibility", "macos"]
-categories = ["gui", "web-programming", "os::macos-apis"]
+keywords = ["cdp", "browser", "screenshot", "accessibility", "windows"]
+categories = ["gui", "web-programming", "os::macos-apis", "os::windows-apis"]
 include = [
     "src/**",
     "objc/**",
@@ -26,9 +26,11 @@ cc = "1.2"
 base64.workspace = true
 chrono.workspace = true
 futures.workspace = true
+hex.workspace = true
 image = { version = "0.25", default-features = false, features = ["png"] }
 serde.workspace = true
 serde_json.workspace = true
+sha2.workspace = true
 tempfile.workspace = true
 thiserror.workspace = true
 tokio = { workspace = true, features = [
@@ -49,6 +51,18 @@ warpin-os-permissions = { version = "0.1.0", path = "../warpin-os-permissions" }
 
 [target.'cfg(unix)'.dependencies]
 libc = "0.2"
+
+[target.'cfg(windows)'.dependencies]
+windows-sys = { version = "0.52", features = [
+    "Win32_Foundation",
+    "Win32_Graphics_Dwm",
+    "Win32_Graphics_Gdi",
+    "Win32_Storage_Xps",
+    "Win32_System_Threading",
+    "Win32_UI_Controls",
+    "Win32_UI_Input_KeyboardAndMouse",
+    "Win32_UI_WindowsAndMessaging",
+] }
 
 [dev-dependencies]
 axum.workspace = true
