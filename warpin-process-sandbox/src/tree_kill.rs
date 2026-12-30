@@ -334,20 +334,22 @@ mod unix_impl {
         }
     }
 
-    /// Stops the process group and all discovered descendants: `SIGTERM -pgid` -> grace -> `SIGKILL -pgid`.
-    ///
-    /// When `root_reaped` is `true` and no live members exist in `pgid`, returns immediately
-    /// without sending any signals (preventing hazards against recycled PIDs).
-    pub async fn stop_process_tree_async(
+    /// Stops the process group and all discovered descendants, re-reading `root_reaped` on every
+    /// polling iteration so a root child reaped mid-grace is never queried or signalled again
+    /// (preventing recycled-PID hazards).
+    pub(crate) async fn stop_process_tree_live_async(
         root_pid: u32,
         pgid: u32,
         grace_ms: u64,
         force: bool,
-        root_reaped: bool,
+        root_reaped: Arc<std::sync::atomic::AtomicBool>,
         exit_notify: Arc<Notify>,
     ) -> TreeKillResult {
+        use std::sync::atomic::Ordering;
+
         let started = Instant::now();
-        let mut seen_pids: BTreeSet<u32> = enumerate_descendant_pids(root_pid, pgid, root_reaped)
+        let is_reaped = || root_reaped.load(Ordering::Acquire);
+        let mut seen_pids: BTreeSet<u32> = enumerate_descendant_pids(root_pid, pgid, is_reaped())
             .into_iter()
             .collect();
 
@@ -368,7 +370,7 @@ mod unix_impl {
 
             let deadline = Instant::now() + Duration::from_millis(grace_ms.clamp(50, 1600));
             loop {
-                let remaining = enumerate_descendant_pids(root_pid, pgid, root_reaped);
+                let remaining = enumerate_descendant_pids(root_pid, pgid, is_reaped());
                 for &pid in &remaining {
                     seen_pids.insert(pid);
                 }
@@ -393,7 +395,7 @@ mod unix_impl {
         }
 
         // Escalate (or immediate force) to SIGKILL across remaining live targets.
-        let mut remaining = enumerate_descendant_pids(root_pid, pgid, root_reaped);
+        let mut remaining = enumerate_descendant_pids(root_pid, pgid, is_reaped());
         for &pid in &remaining {
             seen_pids.insert(pid);
         }
@@ -403,7 +405,7 @@ mod unix_impl {
 
             let kill_deadline = Instant::now() + Duration::from_millis(350);
             loop {
-                remaining = enumerate_descendant_pids(root_pid, pgid, root_reaped);
+                remaining = enumerate_descendant_pids(root_pid, pgid, is_reaped());
                 for &pid in &remaining {
                     seen_pids.insert(pid);
                 }
@@ -414,7 +416,7 @@ mod unix_impl {
                 if now >= kill_deadline {
                     send_signal_to_tree(pgid, &remaining, libc::SIGKILL, true);
                     tokio::time::sleep(Duration::from_millis(20)).await;
-                    remaining = enumerate_descendant_pids(root_pid, pgid, root_reaped);
+                    remaining = enumerate_descendant_pids(root_pid, pgid, is_reaped());
                     break;
                 }
                 let step = (kill_deadline - now).min(Duration::from_millis(20));
@@ -431,6 +433,29 @@ mod unix_impl {
             duration_ms: started.elapsed().as_millis() as u64,
             remaining_pids: remaining,
         }
+    }
+
+    /// Stops the process group and all discovered descendants: `SIGTERM -pgid` -> grace -> `SIGKILL -pgid`.
+    ///
+    /// When `root_reaped` is `true` and no live members exist in `pgid`, returns immediately
+    /// without sending any signals (preventing hazards against recycled PIDs).
+    pub async fn stop_process_tree_async(
+        root_pid: u32,
+        pgid: u32,
+        grace_ms: u64,
+        force: bool,
+        root_reaped: bool,
+        exit_notify: Arc<Notify>,
+    ) -> TreeKillResult {
+        stop_process_tree_live_async(
+            root_pid,
+            pgid,
+            grace_ms,
+            force,
+            Arc::new(std::sync::atomic::AtomicBool::new(root_reaped)),
+            exit_notify,
+        )
+        .await
     }
 
     /// Synchronous best-effort `SIGKILL` sweep used inside `Drop` when no async context exists.
@@ -628,16 +653,18 @@ mod windows_impl {
         }
     }
 
-    pub async fn stop_process_tree_async(
+    pub(crate) async fn stop_process_tree_live_async(
         root_pid: u32,
         pgid: u32,
-        _grace_ms: u64,
-        _force: bool,
-        root_reaped: bool,
+        grace_ms: u64,
+        force: bool,
+        root_reaped: Arc<std::sync::atomic::AtomicBool>,
         exit_notify: Arc<Notify>,
     ) -> TreeKillResult {
+        use std::sync::atomic::Ordering;
         let started = Instant::now();
-        let pids = enumerate_descendant_pids(root_pid, pgid, root_reaped);
+        let is_reaped = || root_reaped.load(Ordering::Acquire);
+        let pids = enumerate_descendant_pids(root_pid, pgid, is_reaped());
         if pids.is_empty() {
             return TreeKillResult {
                 killed_pids_count: 0,
@@ -646,16 +673,17 @@ mod windows_impl {
                 remaining_pids: Vec::new(),
             };
         }
+        let _ = (grace_ms, force);
         terminate_pids(&pids);
         let deadline = Instant::now() + Duration::from_millis(400);
-        let mut remaining = enumerate_descendant_pids(root_pid, pgid, root_reaped);
+        let mut remaining = enumerate_descendant_pids(root_pid, pgid, is_reaped());
         while !remaining.is_empty() && Instant::now() < deadline {
             terminate_pids(&remaining);
             tokio::select! {
                 _ = exit_notify.notified() => {}
                 _ = tokio::time::sleep(Duration::from_millis(25)) => {}
             }
-            remaining = enumerate_descendant_pids(root_pid, pgid, root_reaped);
+            remaining = enumerate_descendant_pids(root_pid, pgid, is_reaped());
         }
         TreeKillResult {
             killed_pids_count: pids.len(),
@@ -663,6 +691,25 @@ mod windows_impl {
             duration_ms: started.elapsed().as_millis() as u64,
             remaining_pids: remaining,
         }
+    }
+
+    pub async fn stop_process_tree_async(
+        root_pid: u32,
+        pgid: u32,
+        grace_ms: u64,
+        force: bool,
+        root_reaped: bool,
+        exit_notify: Arc<Notify>,
+    ) -> TreeKillResult {
+        stop_process_tree_live_async(
+            root_pid,
+            pgid,
+            grace_ms,
+            force,
+            Arc::new(std::sync::atomic::AtomicBool::new(root_reaped)),
+            exit_notify,
+        )
+        .await
     }
 
     pub fn kill_process_tree_sync(root_pid: u32, pgid: u32, root_reaped: bool) {
@@ -677,8 +724,10 @@ pub use unix_impl::{
     kill_process_tree_sync, stop_process_tree_async,
 };
 #[cfg(unix)]
-pub(crate) use unix_impl::{to_killable_pid_t, to_positive_pid_t};
+pub(crate) use unix_impl::{stop_process_tree_live_async, to_killable_pid_t, to_positive_pid_t};
 
+#[cfg(windows)]
+pub(crate) use windows_impl::stop_process_tree_live_async;
 #[cfg(windows)]
 pub use windows_impl::{
     WindowsJobHandle, configure_isolated_process_group, enumerate_descendant_pids, is_pid_alive,

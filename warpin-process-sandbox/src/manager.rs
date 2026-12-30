@@ -35,11 +35,13 @@ use crate::ring_log::{LogEntry, LogStream, LogStreamFilter, RingLogBuffer, Utf8L
 use crate::seatbelt::{IsolationMode, SeatbeltProfileSpec, materialize_seatbelt_profile};
 use crate::tree_kill::{
     configure_isolated_process_group, enumerate_descendant_pids, kill_process_tree_sync,
-    stop_process_tree_async,
+    stop_process_tree_live_async,
 };
 
 #[cfg(unix)]
-use crate::pty::unix_pty::{UnixPtyMaster, configure_command_for_pty, open_pty_pair};
+use crate::pty::unix_pty::{
+    UnixPtyMaster, configure_command_for_pty, create_wakeup_pipe, open_pty_pair,
+};
 #[cfg(windows)]
 use crate::tree_kill::WindowsJobHandle;
 
@@ -229,7 +231,9 @@ pub struct ProcessHandleInfo {
     pub started_at_ms: i64,
     pub state: ProcessState,
     pub isolation_mode: IsolationMode,
+    #[serde(default)]
     pub terminal_mode: TerminalMode,
+    #[serde(default)]
     pub stdin_open: bool,
 }
 
@@ -253,7 +257,9 @@ pub struct ProcessSummary {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub exit_code: Option<i32>,
     pub isolation_mode: IsolationMode,
+    #[serde(default)]
     pub terminal_mode: TerminalMode,
+    #[serde(default)]
     pub stdin_open: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub termination_reason: Option<TerminationReason>,
@@ -298,8 +304,6 @@ struct ProcessRuntimeStatus {
     /// `ResourceLimitExceeded` / `TimedOut` / `Stopped` with `Exited`, while keeping `state`
     /// as `Running` until the entire process tree is actually terminated.
     pending_termination: Option<(ProcessState, Option<TerminationReason>)>,
-    /// `true` once the direct child process has been waited/reaped via `child.wait()`.
-    root_reaped: bool,
     /// `true` once both the root child and all process-group descendants are confirmed dead.
     /// Prevents double-signalling recycled PIDs while ensuring orphaned grandchildren are cleaned.
     tree_cleaned: bool,
@@ -327,10 +331,13 @@ struct ManagedProcess {
     isolation_mode: IsolationMode,
     terminal_mode: Mutex<TerminalMode>,
     stdin_open: Arc<AtomicBool>,
-    stdin_transport: AsyncMutex<StdinTransport>,
+    stdin_transport: Arc<AsyncMutex<StdinTransport>>,
     terminal_screen: Option<Arc<Mutex<VirtualTerminalScreen>>>,
     #[cfg(unix)]
-    pty_master: Option<Arc<UnixPtyMaster>>,
+    pty_master: Arc<Mutex<Option<Arc<UnixPtyMaster>>>>,
+    /// Set to `true` immediately after `child.wait().await` reaps the root child PID so no
+    /// concurrent stop/monitor/Drop loop ever queries or signals a recycled root PID.
+    root_reaped: Arc<AtomicBool>,
     effective_limits: EffectiveResourceLimits,
     metrics: Arc<Mutex<ProcessMetricsTracker>>,
     started_at_ms: i64,
@@ -356,7 +363,6 @@ impl ManagedProcess {
                 ended_at_ms: Some(now_ms()),
                 termination_reason: None,
                 pending_termination: None,
-                root_reaped: true,
                 tree_cleaned: true,
             })
     }
@@ -526,12 +532,18 @@ impl Drop for SandboxProcessManagerInner {
                 proc_rec.lifecycle_cancel.cancel();
                 proc_rec.stdin_open.store(false, Ordering::Release);
                 #[cfg(unix)]
-                if let Some(ref pty) = proc_rec.pty_master {
+                if let Ok(mut guard) = proc_rec.pty_master.lock()
+                    && let Some(pty) = guard.take()
+                {
                     pty.signal_reader_shutdown();
                 }
-                let (needs_cleanup, root_reaped) = match proc_rec.status.lock() {
-                    Ok(st) => (!st.tree_cleaned, st.root_reaped),
-                    Err(_) => (false, true),
+                if let Ok(mut sink) = proc_rec.stdin_transport.try_lock() {
+                    *sink = StdinTransport::Disabled;
+                }
+                let root_reaped = proc_rec.root_reaped.load(Ordering::Acquire);
+                let needs_cleanup = match proc_rec.status.lock() {
+                    Ok(st) => !st.tree_cleaned,
+                    Err(_) => false,
                 };
                 if needs_cleanup {
                     #[cfg(windows)]
@@ -672,10 +684,12 @@ impl SandboxProcessManager {
         cmd.current_dir(&spec.workdir).kill_on_drop(false);
 
         #[cfg(unix)]
-        let mut pty_pair = if let Some(pty_size) = terminal_mode.pty_size() {
+        let mut pty_prealloc = if let Some(pty_size) = terminal_mode.pty_size() {
             let pair = open_pty_pair(pty_size)?;
+            // Allocate the reader wakeup pipe BEFORE spawning so post-spawn PTY setup is infallible.
+            let wakeup = create_wakeup_pipe()?;
             configure_command_for_pty(&mut cmd, &pair.slave_fd)?;
-            Some(pair)
+            Some((pair, wakeup))
         } else {
             None
         };
@@ -740,9 +754,16 @@ impl SandboxProcessManager {
         // Drop `cmd` immediately so cloned PTY slave Stdio handles are closed in the parent.
         drop(cmd);
 
-        let pid = child.id().ok_or_else(|| {
-            SandboxError::SpawnFailed("spawned child exited before PID could be read".to_string())
-        })?;
+        let pid = match child.id() {
+            Some(pid) => pid,
+            None => {
+                let _ = child.start_kill();
+                let _ = tokio::time::timeout(Duration::from_millis(500), child.wait()).await;
+                return Err(SandboxError::SpawnFailed(
+                    "spawned child exited before PID could be read".to_string(),
+                ));
+            }
+        };
         let pgid = pid;
 
         #[cfg(windows)]
@@ -765,9 +786,9 @@ impl SandboxProcessManager {
             ended_at_ms: None,
             termination_reason: None,
             pending_termination: None,
-            root_reaped: false,
             tree_cleaned: false,
         }));
+        let root_reaped = Arc::new(AtomicBool::new(false));
         let exit_notify = Arc::new(Notify::new());
         let io_done_notify = Arc::new(Notify::new());
         let lifecycle_cancel = CancellationToken::new();
@@ -776,67 +797,74 @@ impl SandboxProcessManager {
         let mut reader_handles: Vec<tokio::task::JoinHandle<()>> = Vec::new();
         let mut terminal_screen: Option<Arc<Mutex<VirtualTerminalScreen>>> = None;
         #[cfg(unix)]
-        let mut pty_master: Option<Arc<UnixPtyMaster>> = None;
+        let mut pty_master_opt: Option<Arc<UnixPtyMaster>> = None;
 
-        let (stdin_transport, initial_stdin_open) = if let Some(pty_size) = terminal_mode.pty_size()
-        {
-            #[cfg(unix)]
-            {
-                let pair = pty_pair
-                    .take()
-                    .expect("pty_pair must be allocated in Pty mode");
-                // Close parent's reference to slave_fd immediately so child exit delivers EOF/HUP.
-                drop(pair.slave_fd);
+        let (stdin_transport_val, initial_stdin_open) =
+            if let Some(pty_size) = terminal_mode.pty_size() {
+                #[cfg(unix)]
+                {
+                    let (pair, wakeup) = pty_prealloc
+                        .take()
+                        .expect("pty_prealloc must be allocated in Pty mode");
+                    // Close parent's reference to slave_fd immediately so child exit delivers EOF/HUP.
+                    drop(pair.slave_fd);
 
-                let screen = Arc::new(Mutex::new(VirtualTerminalScreen::new(
-                    pty_size,
-                    started_at_ms,
-                )));
-                let (master, reader_handle) =
-                    UnixPtyMaster::start(pair.master_fd, Arc::clone(&logs), Arc::clone(&screen))?;
-                reader_handles.push(reader_handle);
-                terminal_screen = Some(screen);
-                pty_master = Some(Arc::clone(&master));
-                (
-                    StdinTransport::Pty {
-                        master,
-                        closed: false,
-                    },
-                    true,
-                )
-            }
-            #[cfg(not(unix))]
-            {
-                let _ = pty_size;
-                unreachable!("non-unix Pty rejected before spawn")
-            }
-        } else {
-            let stdin = child.stdin.take();
-            let stdout = child.stdout.take();
-            let stderr = child.stderr.take();
-
-            if let Some(pipe) = stdout {
-                let logs_clone = Arc::clone(&logs);
-                reader_handles.push(tokio::spawn(async move {
-                    pump_stream_to_ring(pipe, LogStream::Stdout, logs_clone).await;
-                }));
-            }
-            if let Some(pipe) = stderr {
-                let logs_clone = Arc::clone(&logs);
-                reader_handles.push(tokio::spawn(async move {
-                    pump_stream_to_ring(pipe, LogStream::Stderr, logs_clone).await;
-                }));
-            }
-
-            if spec.enable_stdin {
-                let open = stdin.is_some();
-                (StdinTransport::Pipe(stdin), open)
+                    let screen = Arc::new(Mutex::new(VirtualTerminalScreen::new(
+                        pty_size,
+                        started_at_ms,
+                    )));
+                    let (master, reader_handle) = UnixPtyMaster::start(
+                        pair.master_fd,
+                        wakeup,
+                        Arc::clone(&logs),
+                        Arc::clone(&screen),
+                    );
+                    reader_handles.push(reader_handle);
+                    terminal_screen = Some(screen);
+                    pty_master_opt = Some(Arc::clone(&master));
+                    (
+                        StdinTransport::Pty {
+                            master,
+                            closed: false,
+                        },
+                        true,
+                    )
+                }
+                #[cfg(not(unix))]
+                {
+                    let _ = pty_size;
+                    unreachable!("non-unix Pty rejected before spawn")
+                }
             } else {
-                (StdinTransport::Disabled, false)
-            }
-        };
+                let stdin = child.stdin.take();
+                let stdout = child.stdout.take();
+                let stderr = child.stderr.take();
+
+                if let Some(pipe) = stdout {
+                    let logs_clone = Arc::clone(&logs);
+                    reader_handles.push(tokio::spawn(async move {
+                        pump_stream_to_ring(pipe, LogStream::Stdout, logs_clone).await;
+                    }));
+                }
+                if let Some(pipe) = stderr {
+                    let logs_clone = Arc::clone(&logs);
+                    reader_handles.push(tokio::spawn(async move {
+                        pump_stream_to_ring(pipe, LogStream::Stderr, logs_clone).await;
+                    }));
+                }
+
+                if spec.enable_stdin {
+                    let open = stdin.is_some();
+                    (StdinTransport::Pipe(stdin), open)
+                } else {
+                    (StdinTransport::Disabled, false)
+                }
+            };
 
         let stdin_open = Arc::new(AtomicBool::new(initial_stdin_open));
+        let stdin_transport = Arc::new(AsyncMutex::new(stdin_transport_val));
+        #[cfg(unix)]
+        let pty_master = Arc::new(Mutex::new(pty_master_opt));
 
         let managed = Arc::new(ManagedProcess {
             process_id: process_id.clone(),
@@ -850,10 +878,11 @@ impl SandboxProcessManager {
             isolation_mode: spec.isolation_mode,
             terminal_mode: Mutex::new(terminal_mode),
             stdin_open: Arc::clone(&stdin_open),
-            stdin_transport: AsyncMutex::new(stdin_transport),
+            stdin_transport: Arc::clone(&stdin_transport),
             terminal_screen,
             #[cfg(unix)]
-            pty_master,
+            pty_master: Arc::clone(&pty_master),
+            root_reaped: Arc::clone(&root_reaped),
             effective_limits,
             metrics,
             started_at_ms,
@@ -868,33 +897,52 @@ impl SandboxProcessManager {
             windows_job: Mutex::new(windows_job),
         });
 
-        slot_guard.commit(process_id.clone(), Arc::clone(&managed))?;
+        if let Err(err) = slot_guard.commit(process_id.clone(), Arc::clone(&managed)) {
+            #[cfg(unix)]
+            release_io_resources(&stdin_transport, &pty_master).await;
+            #[cfg(not(unix))]
+            release_io_resources(&stdin_transport).await;
+            kill_process_tree_sync(pid, pgid, false);
+            let _ = child.start_kill();
+            let _ = tokio::time::timeout(Duration::from_millis(500), child.wait()).await;
+            return Err(err);
+        }
 
         // Spawn reaper task so exited children never become zombies; keep `tree_cleaned = false`
         // if background grandchildren survive parent exit so stop/stop_session/Drop/watchdog reap them.
         {
             let status_reap = Arc::clone(&status);
+            let root_reaped_reap = Arc::clone(&root_reaped);
             let exit_notify_reap = Arc::clone(&exit_notify);
             let io_done_reap = Arc::clone(&io_done_notify);
             let cancel_reap = lifecycle_cancel.clone();
             let stdin_open_reap = Arc::clone(&stdin_open);
+            let stdin_transport_reap = Arc::clone(&stdin_transport);
+            #[cfg(unix)]
+            let pty_master_reap = Arc::clone(&pty_master);
             tokio::spawn(async move {
                 let wait_res = child.wait().await;
+                // Flip `root_reaped` IMMEDIATELY after `child.wait()` returns so no concurrent
+                // stop/monitor/Drop sweep ever queries or signals a recycled root PID.
+                root_reaped_reap.store(true, Ordering::Release);
+                stdin_open_reap.store(false, Ordering::Release);
                 let code = wait_res.ok().and_then(|st| st.code());
 
-                let still_has_pgid_descendants =
-                    !enumerate_descendant_pids(pid, pgid, true).is_empty();
+                let still_has_pgid_descendants = tokio::task::spawn_blocking(move || {
+                    !enumerate_descendant_pids(pid, pgid, true).is_empty()
+                })
+                .await
+                .unwrap_or(false);
 
-                stdin_open_reap.store(false, Ordering::Release);
-
+                let mut became_tree_cleaned = false;
                 if let Ok(mut guard) = status_reap.lock() {
-                    guard.root_reaped = true;
                     if guard.exit_code.is_none() {
                         guard.exit_code = code;
                     }
+                    let has_pending_stop = guard.pending_termination.is_some();
                     // If `stop_internal` is actively terminating this tree, let `stop_internal`
                     // atomically commit the final state, reason, and `tree_cleaned` after full cleanup.
-                    if guard.pending_termination.is_none() {
+                    if !has_pending_stop {
                         if guard.state.is_active() {
                             guard.state = ProcessState::Exited;
                             if guard.termination_reason.is_none() {
@@ -914,24 +962,37 @@ impl SandboxProcessManager {
                         }
                         if !still_has_pgid_descendants {
                             guard.tree_cleaned = true;
+                            became_tree_cleaned = true;
                         }
                     }
                 }
-                let has_pending_stop = status_reap
-                    .lock()
-                    .map(|g| g.pending_termination.is_some())
-                    .unwrap_or(false);
-                if !still_has_pgid_descendants && !has_pending_stop {
+                if became_tree_cleaned {
                     cancel_reap.cancel();
                 }
                 exit_notify_reap.notify_waiters();
 
-                let drain = async {
-                    for h in reader_handles {
-                        let _ = h.await;
+                // Wait for stdout/stderr/PTY reader tasks to finish draining final output.
+                let mut remaining_readers = Vec::new();
+                let drain_deadline = tokio::time::Instant::now() + Duration::from_millis(300);
+                for mut h in reader_handles {
+                    let rem = drain_deadline.saturating_duration_since(tokio::time::Instant::now());
+                    if rem.is_zero() || tokio::time::timeout(rem, &mut h).await.is_err() {
+                        remaining_readers.push(h);
                     }
-                };
-                let _ = tokio::time::timeout(Duration::from_millis(300), drain).await;
+                }
+
+                // Release PTY master (`/dev/ptmx`) and Pipe stdin FDs immediately once the tree is
+                // fully cleaned so finished records do not pin OS descriptors until eviction.
+                if became_tree_cleaned {
+                    #[cfg(unix)]
+                    release_io_resources(&stdin_transport_reap, &pty_master_reap).await;
+                    #[cfg(not(unix))]
+                    release_io_resources(&stdin_transport_reap).await;
+
+                    for h in remaining_readers {
+                        let _ = tokio::time::timeout(Duration::from_millis(100), h).await;
+                    }
+                }
                 io_done_reap.notify_waiters();
             });
         }
@@ -964,12 +1025,13 @@ impl SandboxProcessManager {
 
                     let pid = proc_rec.pid;
                     let pgid = proc_rec.pgid;
-                    let root_reaped = st.root_reaped;
+                    let root_reaped_flag = Arc::clone(&proc_rec.root_reaped);
                     let metrics_arc = Arc::clone(&proc_rec.metrics);
                     let sample_res = tokio::task::spawn_blocking(
                         move || -> Result<Option<ProcessResourceUsage>, ()> {
-                            let pids = enumerate_descendant_pids(pid, pgid, root_reaped);
-                            if pids.is_empty() && root_reaped {
+                            let is_reaped = root_reaped_flag.load(Ordering::Acquire);
+                            let pids = enumerate_descendant_pids(pid, pgid, is_reaped);
+                            if pids.is_empty() && is_reaped {
                                 return Ok(None);
                             }
                             let usage = metrics_arc
@@ -988,6 +1050,11 @@ impl SandboxProcessManager {
                                 guard.tree_cleaned = true;
                             }
                             proc_rec.lifecycle_cancel.cancel();
+                            #[cfg(unix)]
+                            release_io_resources(&proc_rec.stdin_transport, &proc_rec.pty_master)
+                                .await;
+                            #[cfg(not(unix))]
+                            release_io_resources(&proc_rec.stdin_transport).await;
                             break;
                         }
                         _ => break,
@@ -1213,17 +1280,33 @@ impl SandboxProcessManager {
 
         #[cfg(unix)]
         {
-            let pty = proc_rec.pty_master.as_ref().ok_or_else(|| {
-                SandboxError::PtyOperationFailed("PTY master handle missing".to_string())
-            })?;
-            pty.resize(proc_rec.pgid, clamped)?;
+            let pty = proc_rec
+                .pty_master
+                .lock()
+                .map_err(|_| SandboxError::Internal("PTY master mutex poisoned".to_string()))?
+                .clone()
+                .ok_or_else(|| {
+                    SandboxError::PtyOperationFailed("PTY master handle already closed".to_string())
+                })?;
+            let pgid = proc_rec.pgid;
+            tokio::task::spawn_blocking(move || pty.resize(pgid, clamped))
+                .await
+                .map_err(|err| {
+                    SandboxError::PtyOperationFailed(format!("PTY resize task failed: {err}"))
+                })??;
         }
 
         if let Some(ref screen_arc) = proc_rec.terminal_screen {
-            let mut screen = screen_arc.lock().map_err(|_| {
-                SandboxError::Internal("virtual terminal screen mutex poisoned".to_string())
-            })?;
-            screen.resize(clamped, now_ms());
+            let screen_arc = Arc::clone(screen_arc);
+            tokio::task::spawn_blocking(move || {
+                let mut screen = screen_arc.lock().map_err(|_| {
+                    SandboxError::Internal("virtual terminal screen mutex poisoned".to_string())
+                })?;
+                screen.resize(clamped, now_ms());
+                Ok::<(), SandboxError>(())
+            })
+            .await
+            .map_err(|err| SandboxError::Internal(format!("screen resize task failed: {err}")))??;
         }
 
         if let Ok(mut mode_guard) = proc_rec.terminal_mode.lock() {
@@ -1247,14 +1330,22 @@ impl SandboxProcessManager {
         let status = proc_rec.snapshot_status();
 
         if let Some(ref screen_arc) = proc_rec.terminal_screen {
-            let screen = screen_arc.lock().map_err(|_| {
-                SandboxError::Internal("virtual terminal screen mutex poisoned".to_string())
+            let screen_arc = Arc::clone(screen_arc);
+            let pid_str = proc_rec.process_id.clone();
+            let state = status.state;
+            let exit_code = status.exit_code;
+            return tokio::task::spawn_blocking(move || {
+                let screen = screen_arc.lock().map_err(|_| {
+                    SandboxError::Internal("virtual terminal screen mutex poisoned".to_string())
+                })?;
+                Ok::<TerminalScreenSnapshot, SandboxError>(
+                    screen.snapshot(pid_str, state, exit_code),
+                )
+            })
+            .await
+            .map_err(|err| {
+                SandboxError::Internal(format!("terminal screen snapshot task failed: {err}"))
             })?;
-            return Ok(screen.snapshot(
-                proc_rec.process_id.clone(),
-                status.state,
-                status.exit_code,
-            ));
         }
 
         let tail_entries = proc_rec
@@ -1286,10 +1377,11 @@ impl SandboxProcessManager {
         let usage = if !status.tree_cleaned {
             let pid = proc_rec.pid;
             let pgid = proc_rec.pgid;
-            let root_reaped = status.root_reaped;
+            let root_reaped_flag = Arc::clone(&proc_rec.root_reaped);
             let metrics_arc = Arc::clone(&proc_rec.metrics);
             tokio::task::spawn_blocking(move || {
-                let pids = enumerate_descendant_pids(pid, pgid, root_reaped);
+                let is_reaped = root_reaped_flag.load(Ordering::Acquire);
+                let pids = enumerate_descendant_pids(pid, pgid, is_reaped);
                 metrics_arc
                     .lock()
                     .map(|mut tracker| tracker.sample_pids(&pids, now_ms()))
@@ -1386,7 +1478,6 @@ impl SandboxProcessManager {
                         ended_at_ms: None,
                         termination_reason: None,
                         pending_termination: None,
-                        root_reaped: true,
                         tree_cleaned: true,
                     });
                 ProcessExitSnapshot {
@@ -1429,29 +1520,31 @@ impl SandboxProcessManager {
         reason: Option<TerminationReason>,
     ) -> Result<ProcessStopOutcome, SandboxError> {
         let _guard = proc_rec.stop_lock.lock().await;
-        let initial = proc_rec.snapshot_status();
-        if initial.tree_cleaned {
-            return Ok(ProcessStopOutcome {
-                process_id: proc_rec.process_id.clone(),
-                stopped: true,
-                exit_code: initial.exit_code,
-                killed_pids_count: 0,
-                forced_sigkill: false,
-                duration_ms: 0,
-            });
+
+        // Atomically check `tree_cleaned` and register `pending_termination` in ONE lock so a
+        // concurrent clean exit cannot be mis-signalled or overwritten from `Exited`.
+        {
+            let mut st = proc_rec
+                .status
+                .lock()
+                .map_err(|_| SandboxError::Internal("status mutex poisoned".to_string()))?;
+            if st.tree_cleaned {
+                return Ok(ProcessStopOutcome {
+                    process_id: proc_rec.process_id.clone(),
+                    stopped: true,
+                    exit_code: st.exit_code,
+                    killed_pids_count: 0,
+                    forced_sigkill: false,
+                    duration_ms: 0,
+                });
+            }
+            if st.state.is_active() {
+                st.pending_termination = Some((terminal_state, reason.clone()));
+            }
         }
 
         proc_rec.lifecycle_cancel.cancel();
         proc_rec.stdin_open.store(false, Ordering::Release);
-
-        // Mark pending termination BEFORE sending signals so the reaper task does not race and
-        // overwrite `ResourceLimitExceeded` / `TimedOut` / `Stopped`, while keeping the observable
-        // state `Running` until `stop_process_tree_async` has actually finished killing all PIDs.
-        if let Ok(mut st) = proc_rec.status.lock()
-            && st.state.is_active()
-        {
-            st.pending_termination = Some((terminal_state, reason.clone()));
-        }
 
         #[cfg(windows)]
         if let Ok(mut job_guard) = proc_rec.windows_job.lock()
@@ -1460,17 +1553,17 @@ impl SandboxProcessManager {
             job.terminate();
         }
 
-        let kill_res = stop_process_tree_async(
+        let kill_res = stop_process_tree_live_async(
             proc_rec.pid,
             proc_rec.pgid,
             self.inner.limits.stop_grace_ms,
             force,
-            initial.root_reaped,
+            Arc::clone(&proc_rec.root_reaped),
             Arc::clone(&proc_rec.exit_notify),
         )
         .await;
 
-        if !proc_rec.snapshot_status().root_reaped {
+        if !proc_rec.root_reaped.load(Ordering::Acquire) {
             let _ =
                 tokio::time::timeout(Duration::from_millis(80), proc_rec.exit_notify.notified())
                     .await;
@@ -1507,9 +1600,9 @@ impl SandboxProcessManager {
 
         if kill_res.remaining_pids.is_empty() {
             #[cfg(unix)]
-            if let Some(ref pty) = proc_rec.pty_master {
-                pty.signal_reader_shutdown();
-            }
+            release_io_resources(&proc_rec.stdin_transport, &proc_rec.pty_master).await;
+            #[cfg(not(unix))]
+            release_io_resources(&proc_rec.stdin_transport).await;
             if let Ok(mut dir_guard) = proc_rec._sandbox_dir.lock() {
                 dir_guard.take();
             }
@@ -1629,7 +1722,7 @@ impl SandboxProcessManager {
         Ok(enumerate_descendant_pids(
             proc_rec.pid,
             proc_rec.pgid,
-            st.root_reaped,
+            proc_rec.root_reaped.load(Ordering::Acquire),
         ))
     }
 
@@ -1750,6 +1843,26 @@ fn evict_oldest_finished_locked(map: &mut HashMap<String, Arc<ManagedProcess>>) 
     for (id, _) in finished.into_iter().take(to_remove) {
         map.remove(&id);
     }
+}
+
+#[cfg(unix)]
+async fn release_io_resources(
+    stdin_transport: &Arc<AsyncMutex<StdinTransport>>,
+    pty_master: &Arc<Mutex<Option<Arc<UnixPtyMaster>>>>,
+) {
+    if let Ok(mut guard) = pty_master.lock()
+        && let Some(pty) = guard.take()
+    {
+        pty.signal_reader_shutdown();
+    }
+    let mut sink = stdin_transport.lock().await;
+    *sink = StdinTransport::Disabled;
+}
+
+#[cfg(not(unix))]
+async fn release_io_resources(stdin_transport: &Arc<AsyncMutex<StdinTransport>>) {
+    let mut sink = stdin_transport.lock().await;
+    *sink = StdinTransport::Disabled;
 }
 
 fn now_ms() -> i64 {

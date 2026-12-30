@@ -33,7 +33,7 @@ tokio-util.workspace = true
 tracing.workspace = true
 url.workspace = true
 uuid.workspace = true
-vt100 = "0.18"
+vt100 = { version = "0.18", default-features = false }
 
 [target.'cfg(unix)'.dependencies]
 libc = "0.2"

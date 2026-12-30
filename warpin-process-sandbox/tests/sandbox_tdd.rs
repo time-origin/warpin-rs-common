@@ -1731,3 +1731,176 @@ async fn pipe_cat_stdin_and_v010_serde_backward_compatibility() {
     assert!(exit.tail_logs.contains("第一行"));
     assert!(exit.tail_logs.contains("第二行🚀"));
 }
+
+#[cfg(unix)]
+fn count_open_fds() -> Option<usize> {
+    #[cfg(target_os = "macos")]
+    let dir = "/dev/fd";
+    #[cfg(target_os = "linux")]
+    let dir = "/proc/self/fd";
+    #[cfg(not(any(target_os = "macos", target_os = "linux")))]
+    let dir = "/dev/fd";
+
+    std::fs::read_dir(dir).ok().map(|rd| rd.count())
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn pty_huge_osc_and_csi_rep_stream_is_bounded_and_harmless() {
+    let tmp = tempfile::tempdir().unwrap();
+    let mgr = SandboxProcessManager::default();
+
+    // Stream a 128 KiB OSC title payload + CSI REP 65535 bursts, then render a clean marker.
+    let script = r#"
+import sys
+sys.stdout.write("\x1b]0;" + ("A" * (128 * 1024)) + "\x07")
+sys.stdout.write("Z\x1b[65535b\r\n")
+sys.stdout.write("\x1b[2J\x1b[1;1HSAFE_AFTER_FLOOD\r\n")
+sys.stdout.flush()
+"#;
+
+    let handle = mgr
+        .start(SandboxSpawnSpec {
+            session_key: "sess-osc-dos".into(),
+            workdir: tmp.path().to_path_buf(),
+            program: python3_program(),
+            args: vec!["-u".into(), "-c".into(), script.into()],
+            terminal_mode: TerminalMode::pty_default(),
+            ..SandboxSpawnSpec::default()
+        })
+        .await
+        .unwrap();
+
+    let exit = mgr
+        .wait_ready(
+            &handle.process_id,
+            ReadyProbeSpec::ExitZero,
+            5_000,
+            CancellationToken::new(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(exit.exit_code, Some(0));
+
+    let screen = mgr
+        .read_terminal_screen("sess-osc-dos", &handle.process_id)
+        .await
+        .unwrap();
+    assert!(
+        screen.plain_text.contains("SAFE_AFTER_FLOOD"),
+        "expected clean recovery after 128 KiB OSC + CSI REP flood, got: {:?}",
+        screen.plain_text
+    );
+    assert!(
+        !screen.plain_text.contains("AAAA"),
+        "oversized OSC payload should not leak onto screen: {:?}",
+        screen.plain_text
+    );
+}
+
+#[test]
+fn v010_process_handle_info_and_summary_json_deserialize_without_v020_fields() {
+    use warpin_process_sandbox::{ProcessHandleInfo, ProcessSummary};
+
+    let handle_json = r#"{
+        "process_id": "sbx_legacy1",
+        "session_key": "sess-1",
+        "pid": 1234,
+        "pgid": 1234,
+        "started_at_ms": 1700000000000,
+        "state": "running",
+        "isolation_mode": "standard_process_group"
+    }"#;
+    let handle: ProcessHandleInfo = serde_json::from_str(handle_json).unwrap();
+    assert_eq!(handle.terminal_mode, TerminalMode::Pipe);
+    assert!(!handle.stdin_open);
+
+    let summary_json = r#"{
+        "process_id": "sbx_legacy1",
+        "session_key": "sess-1",
+        "program": "/bin/echo",
+        "args": ["ok"],
+        "workdir": "/tmp",
+        "pid": 1234,
+        "pgid": 1234,
+        "started_at_ms": 1700000000000,
+        "uptime_ms": 50,
+        "state": "exited",
+        "exit_code": 0,
+        "isolation_mode": "standard_process_group"
+    }"#;
+    let summary: ProcessSummary = serde_json::from_str(summary_json).unwrap();
+    assert_eq!(summary.terminal_mode, TerminalMode::Pipe);
+    assert!(!summary.stdin_open);
+    assert_eq!(summary.termination_reason, None);
+    assert_eq!(summary.resource_usage, None);
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn pty_master_and_wakeup_fds_are_released_after_process_exit() {
+    let tmp = tempfile::tempdir().unwrap();
+    let mgr = SandboxProcessManager::default();
+
+    // Warm up one PTY process so any one-time runtime FDs are already allocated.
+    let warmup = mgr
+        .start(SandboxSpawnSpec {
+            session_key: "sess-fd-leak".into(),
+            workdir: tmp.path().to_path_buf(),
+            program: "/bin/echo".into(),
+            args: vec!["warmup".into()],
+            terminal_mode: TerminalMode::pty_default(),
+            ..SandboxSpawnSpec::default()
+        })
+        .await
+        .unwrap();
+    mgr.wait_ready(
+        &warmup.process_id,
+        ReadyProbeSpec::ExitZero,
+        5_000,
+        CancellationToken::new(),
+    )
+    .await
+    .unwrap();
+    tokio::time::sleep(Duration::from_millis(120)).await;
+
+    let before_fds = count_open_fds().expect("open fd count should be readable");
+
+    // Run 12 sequential PTY processes (all retained in the 64-record history table!).
+    // If PTY master + wakeup pipe FDs (3 FDs per process = 36 FDs) leaked on finished records,
+    // open FDs would grow by >= 36.
+    for i in 0..12 {
+        let h = mgr
+            .start(SandboxSpawnSpec {
+                session_key: "sess-fd-leak".into(),
+                workdir: tmp.path().to_path_buf(),
+                program: "/bin/echo".into(),
+                args: vec![format!("pty-fd-check-{i}")],
+                terminal_mode: TerminalMode::pty_default(),
+                ..SandboxSpawnSpec::default()
+            })
+            .await
+            .unwrap();
+        let exit = mgr
+            .wait_ready(
+                &h.process_id,
+                ReadyProbeSpec::ExitZero,
+                5_000,
+                CancellationToken::new(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(exit.exit_code, Some(0));
+    }
+
+    // Allow the last reaper's reader join + IO resource release to settle.
+    tokio::time::sleep(Duration::from_millis(200)).await;
+
+    let after_fds = count_open_fds().expect("open fd count should be readable");
+    // All 13 records remain in manager history (not evicted), yet FDs must not accumulate.
+    assert_eq!(mgr.list(Some("sess-fd-leak")).len(), 13);
+    assert!(
+        after_fds <= before_fds + 6,
+        "PTY FDs appear retained on finished records: before={before_fds}, after={after_fds}"
+    );
+}

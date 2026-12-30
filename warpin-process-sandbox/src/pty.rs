@@ -19,6 +19,11 @@ pub const MAX_PTY_ROWS: u16 = 120;
 pub const MAX_STDIN_WRITE_BYTES: usize = 64 * 1024;
 
 const DEFAULT_VT100_SCROLLBACK_ROWS: usize = 100;
+/// Maximum payload bytes allowed in a single OSC/DCS/SOS/PM/APC string sequence before aborting
+/// via ECMA-48 CAN (`0x18`) as defense-in-depth against Cargo feature unification enabling `vte/std`.
+pub(crate) const MAX_VT_STRING_SEQ_BYTES: usize = 4 * 1024;
+const MAX_CSI_PARAM_BYTES: usize = 64;
+const MAX_CSI_REP_COUNT: u32 = MAX_PTY_COLS as u32;
 pub(crate) const PIPE_SCREEN_TAIL_LINES: usize = 48;
 pub(crate) const PIPE_SCREEN_TAIL_BYTES: usize = 16 * 1024;
 
@@ -149,9 +154,211 @@ pub struct TerminalScreenSnapshot {
     pub updated_at_ms: i64,
 }
 
+/// Streaming byte-level sanitizer guarding `vt100::Parser` against oversized OSC/DCS/SOS/PM/APC
+/// payloads (hard cap 4 KiB) and CSI `REP` (`\x1b[<N>b`) amplification (clamped to `MAX_PTY_COLS`).
+///
+/// Mirrors `vte-0.15`'s 7-bit ESC state machine so UTF-8 multibyte bytes (`0x80..=0xFF` in ground
+/// state) pass through untouched without corrupting CJK or emoji sequences.
+#[derive(Debug, Default)]
+struct TerminalInputSanitizer {
+    state: SanitizerState,
+}
+
+#[derive(Debug, Default)]
+enum SanitizerState {
+    #[default]
+    Ground,
+    Escape,
+    StringSeq {
+        is_osc: bool,
+        bytes_seen: usize,
+        aborted: bool,
+    },
+    /// Saw `0x1B` while discarding an aborted string sequence; swallow `\` (ST) or start a new ESC.
+    StringAbortedEsc,
+    Csi {
+        buf: Vec<u8>,
+        overflowed: bool,
+    },
+}
+
+impl TerminalInputSanitizer {
+    fn sanitize(&mut self, input: &[u8], out: &mut Vec<u8>) {
+        out.clear();
+        out.reserve(input.len());
+
+        for &b in input {
+            self.step(b, out);
+        }
+    }
+
+    fn step(&mut self, b: u8, out: &mut Vec<u8>) {
+        match &mut self.state {
+            SanitizerState::Ground => {
+                if b == 0x1B {
+                    self.state = SanitizerState::Escape;
+                } else {
+                    out.push(b);
+                }
+            }
+            SanitizerState::Escape => match b {
+                b']' => {
+                    out.push(0x1B);
+                    out.push(b']');
+                    self.state = SanitizerState::StringSeq {
+                        is_osc: true,
+                        bytes_seen: 0,
+                        aborted: false,
+                    };
+                }
+                b'P' | b'X' | b'^' | b'_' => {
+                    out.push(0x1B);
+                    out.push(b);
+                    self.state = SanitizerState::StringSeq {
+                        is_osc: false,
+                        bytes_seen: 0,
+                        aborted: false,
+                    };
+                }
+                b'[' => {
+                    self.state = SanitizerState::Csi {
+                        buf: Vec::with_capacity(16),
+                        overflowed: false,
+                    };
+                }
+                0x1B => {
+                    // Stay in Escape; drop redundant leading ESC.
+                }
+                0x18 | 0x1A => {
+                    out.push(b);
+                    self.state = SanitizerState::Ground;
+                }
+                _ => {
+                    out.push(0x1B);
+                    out.push(b);
+                    self.state = SanitizerState::Ground;
+                }
+            },
+            SanitizerState::StringSeq {
+                is_osc,
+                bytes_seen,
+                aborted,
+            } => {
+                let is_osc_val = *is_osc;
+                let was_aborted = *aborted;
+                match b {
+                    0x18 | 0x1A => {
+                        if !was_aborted {
+                            out.push(b);
+                        }
+                        self.state = SanitizerState::Ground;
+                    }
+                    0x07 if is_osc_val => {
+                        if !was_aborted {
+                            out.push(0x07);
+                        }
+                        self.state = SanitizerState::Ground;
+                    }
+                    0x9C if !is_osc_val => {
+                        if !was_aborted {
+                            out.push(0x9C);
+                        }
+                        self.state = SanitizerState::Ground;
+                    }
+                    0x1B => {
+                        if !was_aborted {
+                            self.state = SanitizerState::Escape;
+                        } else {
+                            self.state = SanitizerState::StringAbortedEsc;
+                        }
+                    }
+                    _ => {
+                        if was_aborted {
+                            // Drop remainder of oversized sequence.
+                        } else if *bytes_seen < MAX_VT_STRING_SEQ_BYTES {
+                            *bytes_seen += 1;
+                            out.push(b);
+                        } else {
+                            *aborted = true;
+                            // Abort in-progress OSC/DCS/APC cleanly in vte::Parser.
+                            out.push(0x18);
+                        }
+                    }
+                }
+            }
+            SanitizerState::StringAbortedEsc => {
+                if b == b'\\' {
+                    // Consumed ST (`ESC \`) terminating the aborted sequence.
+                    self.state = SanitizerState::Ground;
+                } else {
+                    self.state = SanitizerState::Escape;
+                    self.step(b, out);
+                }
+            }
+            SanitizerState::Csi { buf, overflowed } => match b {
+                0x18 | 0x1A => {
+                    out.push(b);
+                    self.state = SanitizerState::Ground;
+                }
+                0x1B => {
+                    self.state = SanitizerState::Escape;
+                }
+                0x00..=0x17 | 0x19 | 0x1C..=0x1F => {
+                    out.push(b);
+                }
+                0x20..=0x3F => {
+                    if !*overflowed && buf.len() < MAX_CSI_PARAM_BYTES {
+                        buf.push(b);
+                    } else {
+                        *overflowed = true;
+                    }
+                }
+                0x40..=0x7E => {
+                    let was_overflowed = *overflowed;
+                    let params = std::mem::take(buf);
+                    self.state = SanitizerState::Ground;
+                    if !was_overflowed {
+                        emit_sanitized_csi(&params, b, out);
+                    }
+                }
+                _ => {
+                    // DEL (0x7F) and bytes >= 0x80 ignored inside CSI per vte.
+                }
+            },
+        }
+    }
+}
+
+fn emit_sanitized_csi(params: &[u8], final_byte: u8, out: &mut Vec<u8>) {
+    if final_byte == b'b' {
+        // CSI REP (`\x1b[<N>b`): clamp count to MAX_CSI_REP_COUNT to prevent CPU amplification.
+        let raw_num = params
+            .split(|&c| c == b';' || c == b':')
+            .next()
+            .unwrap_or(&[]);
+        if !raw_num.is_empty() && raw_num.iter().all(u8::is_ascii_digit) {
+            let parsed = std::str::from_utf8(raw_num)
+                .ok()
+                .and_then(|s| s.parse::<u32>().ok())
+                .unwrap_or(u32::MAX);
+            if parsed > MAX_CSI_REP_COUNT {
+                out.extend_from_slice(b"\x1b[");
+                out.extend_from_slice(MAX_CSI_REP_COUNT.to_string().as_bytes());
+                out.push(b'b');
+                return;
+            }
+        }
+    }
+    out.extend_from_slice(b"\x1b[");
+    out.extend_from_slice(params);
+    out.push(final_byte);
+}
+
 /// Pure-Rust `vt100` virtual terminal screen state attached to a PTY process.
 pub(crate) struct VirtualTerminalScreen {
     parser: vt100::Parser,
+    sanitizer: TerminalInputSanitizer,
+    scratch: Vec<u8>,
     updated_at_ms: i64,
 }
 
@@ -162,13 +369,22 @@ impl VirtualTerminalScreen {
         let cols_nz = NonZeroU16::new(clamped.cols).expect("MIN_PTY_COLS >= 20 is non-zero");
         Self {
             parser: vt100::Parser::new(rows_nz, cols_nz, DEFAULT_VT100_SCROLLBACK_ROWS),
+            sanitizer: TerminalInputSanitizer::default(),
+            scratch: Vec::new(),
             updated_at_ms: started_at_ms,
         }
     }
 
     pub fn process(&mut self, bytes: &[u8], ts_ms: i64) {
         if !bytes.is_empty() {
-            self.parser.process(bytes);
+            self.sanitizer.sanitize(bytes, &mut self.scratch);
+            if !self.scratch.is_empty() {
+                self.parser.process(&self.scratch);
+            }
+            // Release oversized scratch capacity if a burst occurred.
+            if self.scratch.capacity() > 32 * 1024 {
+                self.scratch = Vec::new();
+            }
             self.updated_at_ms = ts_ms;
         }
     }
@@ -337,12 +553,18 @@ pub(crate) mod unix_pty {
     use crate::tree_kill::to_killable_pid_t;
 
     const PTY_READ_CHUNK_BYTES: usize = 8 * 1024;
+    const PTY_MAX_CHUNKS_PER_DRAIN: usize = 8;
     const PTY_MAX_LINE_BYTES: usize = 16 * 1024;
     const PTY_WRITE_TIMEOUT: Duration = Duration::from_secs(5);
 
     pub(crate) struct UnixPtyPair {
         pub master_fd: OwnedFd,
         pub slave_fd: OwnedFd,
+    }
+
+    pub(crate) struct UnixPtyWakeupPipe {
+        pub read_fd: OwnedFd,
+        pub write_fd: OwnedFd,
     }
 
     pub(crate) struct UnixPtyMaster {
@@ -391,6 +613,10 @@ pub(crate) mod unix_pty {
     pub(crate) fn open_pty_pair(size: PtySize) -> Result<UnixPtyPair, SandboxError> {
         let mut master_raw: libc::c_int = -1;
         let mut slave_raw: libc::c_int = -1;
+
+        #[cfg(any(target_os = "linux", target_os = "android"))]
+        let ws = make_winsize(size);
+        #[cfg(not(any(target_os = "linux", target_os = "android")))]
         let mut ws = make_winsize(size);
 
         #[cfg(any(target_os = "linux", target_os = "android"))]
@@ -505,7 +731,7 @@ pub(crate) mod unix_pty {
         Ok(())
     }
 
-    fn create_wakeup_pipe() -> Result<(OwnedFd, OwnedFd), SandboxError> {
+    pub(crate) fn create_wakeup_pipe() -> Result<UnixPtyWakeupPipe, SandboxError> {
         let mut fds = [-1 as libc::c_int; 2];
         // SAFETY: `fds` is a valid 2-element `c_int` array.
         if unsafe { libc::pipe(fds.as_mut_ptr()) } != 0 {
@@ -539,20 +765,23 @@ pub(crate) mod unix_pty {
             ))
         })?;
 
-        Ok((read_fd, write_fd))
+        Ok(UnixPtyWakeupPipe { read_fd, write_fd })
     }
 
     impl UnixPtyMaster {
-        /// Creates a `UnixPtyMaster` and spawns its event-driven `poll()` reader task feeding
-        /// both the `RingLogBuffer` (`LogStream::Pty`) and the `vt100` `VirtualTerminalScreen`.
+        /// Creates a `UnixPtyMaster` using a pre-allocated wakeup pipe and spawns its
+        /// event-driven `poll()` reader task feeding both `RingLogBuffer` (`LogStream::Pty`)
+        /// and the `vt100` `VirtualTerminalScreen`. Infallible so post-spawn setup cannot fail.
         pub(crate) fn start(
             master_fd: OwnedFd,
+            wakeup_pipe: UnixPtyWakeupPipe,
             logs: Arc<Mutex<RingLogBuffer>>,
             screen: Arc<Mutex<VirtualTerminalScreen>>,
-        ) -> Result<(Arc<Self>, tokio::task::JoinHandle<()>), SandboxError> {
-            let (wakeup_read, wakeup_write) = create_wakeup_pipe()?;
+        ) -> (Arc<Self>, tokio::task::JoinHandle<()>) {
             let master_arc = Arc::new(master_fd);
             let master_for_reader = Arc::clone(&master_arc);
+            let wakeup_read = wakeup_pipe.read_fd;
+            let wakeup_write = wakeup_pipe.write_fd;
 
             let reader_handle = tokio::task::spawn_blocking(move || {
                 pump_pty_master(master_for_reader, wakeup_read, logs, screen);
@@ -563,7 +792,7 @@ pub(crate) mod unix_pty {
                 wakeup_write: Mutex::new(Some(wakeup_write)),
             });
 
-            Ok((handle, reader_handle))
+            (handle, reader_handle)
         }
 
         /// Writes `bytes` to the PTY master with bounded non-blocking `poll(POLLOUT)` waiting.
@@ -687,11 +916,14 @@ pub(crate) mod unix_pty {
         decoder: &mut Utf8LineDecoder,
         logs: &Arc<Mutex<RingLogBuffer>>,
         screen: &Arc<Mutex<VirtualTerminalScreen>>,
+        max_chunks: usize,
     ) -> DrainStatus {
-        loop {
+        let mut chunks_read = 0usize;
+        while chunks_read < max_chunks {
             // SAFETY: `master_raw` is open (`Arc<OwnedFd>` alive) and `buf` is writable.
             let n = unsafe { libc::read(master_raw, buf.as_mut_ptr().cast(), buf.len()) };
             if n > 0 {
+                chunks_read += 1;
                 let chunk = &buf[..n as usize];
                 let ts = Utc::now().timestamp_millis();
                 if let Ok(mut scr) = screen.lock() {
@@ -714,10 +946,12 @@ pub(crate) mod unix_pty {
                 _ => return DrainStatus::Eof,
             }
         }
+        DrainStatus::BudgetReached
     }
 
     enum DrainStatus {
         WouldBlock,
+        BudgetReached,
         Eof,
     }
 
@@ -756,9 +990,24 @@ pub(crate) mod unix_pty {
             }
 
             let master_revents = pfds[0].revents;
+            if master_revents & libc::POLLNVAL != 0 {
+                break;
+            }
             if master_revents & (libc::POLLIN | libc::POLLHUP | libc::POLLERR) != 0 {
-                match drain_master_nonblock(master_raw, &mut buf, &mut decoder, &logs, &screen) {
+                match drain_master_nonblock(
+                    master_raw,
+                    &mut buf,
+                    &mut decoder,
+                    &logs,
+                    &screen,
+                    PTY_MAX_CHUNKS_PER_DRAIN,
+                ) {
                     DrainStatus::Eof => break,
+                    DrainStatus::BudgetReached => {
+                        // Yield briefly under continuous flood so `read_terminal_screen` / `resize_pty`
+                        // can acquire `screen.lock()` without starvation.
+                        std::thread::yield_now();
+                    }
                     DrainStatus::WouldBlock => {
                         if master_revents & (libc::POLLHUP | libc::POLLERR | libc::POLLNVAL) != 0 {
                             break;
@@ -768,7 +1017,14 @@ pub(crate) mod unix_pty {
             }
 
             if pfds[1].revents != 0 {
-                let _ = drain_master_nonblock(master_raw, &mut buf, &mut decoder, &logs, &screen);
+                let _ = drain_master_nonblock(
+                    master_raw,
+                    &mut buf,
+                    &mut decoder,
+                    &logs,
+                    &screen,
+                    PTY_MAX_CHUNKS_PER_DRAIN,
+                );
                 break;
             }
         }
@@ -849,5 +1105,56 @@ mod tests {
         let snap3 = vts.snapshot("p1".into(), ProcessState::Running, None);
         assert_eq!(snap3.cols, 100);
         assert_eq!(snap3.rows, 30);
+    }
+
+    #[test]
+    fn oversized_osc_stream_is_bounded_and_preserves_subsequent_utf8_rendering() {
+        let mut vts = VirtualTerminalScreen::new(PtySize::new(80, 24), 1_000);
+        // Feed a 128 KiB unterminated-then-ST-terminated OSC title payload split across chunks.
+        vts.process(b"\x1b]0;", 1_001);
+        let junk = vec![b'A'; 4096];
+        for i in 0..32 {
+            vts.process(&junk, 1_002 + i);
+        }
+        // Terminate with ST (`ESC \`) followed immediately by valid UTF-8 CJK + emoji text.
+        vts.process("\x1b\\OK_AFTER_OSC 你好🚀".as_bytes(), 1_100);
+
+        let snap = vts.snapshot("p-osc".into(), ProcessState::Running, None);
+        assert!(
+            snap.plain_text.contains("OK_AFTER_OSC 你好🚀"),
+            "screen did not recover after oversized OSC: {:?}",
+            snap.plain_text
+        );
+        assert!(
+            !snap.plain_text.contains("AAAA"),
+            "oversized OSC payload leaked onto screen: {:?}",
+            snap.plain_text
+        );
+
+        // Also test BEL-terminated huge OSC delivered 1 byte at a time after a huge chunk.
+        let mut vts2 = VirtualTerminalScreen::new(PtySize::new(80, 24), 2_000);
+        let mut huge_bel = b"\x1b]0;".to_vec();
+        huge_bel.extend(std::iter::repeat_n(b'B', 80 * 1024));
+        huge_bel.push(0x07);
+        huge_bel.extend_from_slice(b"BEL_RECOVERED");
+        vts2.process(&huge_bel, 2_001);
+        let snap2 = vts2.snapshot("p-osc2".into(), ProcessState::Running, None);
+        assert_eq!(snap2.plain_text, "BEL_RECOVERED");
+    }
+
+    #[test]
+    fn csi_rep_amplification_is_clamped_and_fast() {
+        let mut vts = VirtualTerminalScreen::new(PtySize::new(80, 24), 1_000);
+        let started = std::time::Instant::now();
+        // Repeat CSI REP 65535 many times — must stay clamped & complete in a few ms.
+        let payload = b"X\x1b[65535b".repeat(50);
+        vts.process(&payload, 1_010);
+        let elapsed = started.elapsed();
+        assert!(
+            elapsed < std::time::Duration::from_millis(100),
+            "CSI REP processing took too long ({elapsed:?}), clamping failed"
+        );
+        let snap = vts.snapshot("p-rep".into(), ProcessState::Running, None);
+        assert!(snap.lines[0].starts_with("XXXX"));
     }
 }
