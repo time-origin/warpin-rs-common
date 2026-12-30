@@ -14,6 +14,11 @@ pub const ERR_NON_LOOPBACK_PROBE_FORBIDDEN: &str = "ERR_NON_LOOPBACK_PROBE_FORBI
 pub const ERR_INVALID_REGEX: &str = "ERR_INVALID_REGEX";
 pub const ERR_SEATBELT_FAILED: &str = "ERR_SEATBELT_FAILED";
 pub const ERR_STOP_FAILED: &str = "ERR_STOP_FAILED";
+pub const ERR_STDIN_DISABLED: &str = "ERR_STDIN_DISABLED";
+pub const ERR_STDIN_CLOSED: &str = "ERR_STDIN_CLOSED";
+pub const ERR_STDIN_PAYLOAD_TOO_LARGE: &str = "ERR_STDIN_PAYLOAD_TOO_LARGE";
+pub const ERR_UNSUPPORTED_FOR_PIPE: &str = "ERR_UNSUPPORTED_FOR_PIPE";
+pub const ERR_PTY_OPERATION_FAILED: &str = "ERR_PTY_OPERATION_FAILED";
 pub const ERR_INTERNAL: &str = "ERR_INTERNAL";
 
 /// Structured error returned by [`crate::SandboxProcessManager`] and probe helpers.
@@ -58,6 +63,21 @@ pub enum SandboxError {
     #[error("{ERR_STOP_FAILED}: {0}")]
     StopFailed(String),
 
+    #[error("{ERR_STDIN_DISABLED}: {0}")]
+    StdinDisabled(String),
+
+    #[error("{ERR_STDIN_CLOSED}: {0}")]
+    StdinClosed(String),
+
+    #[error("{ERR_STDIN_PAYLOAD_TOO_LARGE}: {0}")]
+    StdinPayloadTooLarge(String),
+
+    #[error("{ERR_UNSUPPORTED_FOR_PIPE}: {0}")]
+    UnsupportedForPipe(String),
+
+    #[error("{ERR_PTY_OPERATION_FAILED}: {0}")]
+    PtyOperationFailed(String),
+
     #[error("{ERR_INTERNAL}: {0}")]
     Internal(String),
 }
@@ -78,6 +98,11 @@ impl SandboxError {
             Self::InvalidRegex(_) => ERR_INVALID_REGEX,
             Self::SeatbeltFailed(_) => ERR_SEATBELT_FAILED,
             Self::StopFailed(_) => ERR_STOP_FAILED,
+            Self::StdinDisabled(_) => ERR_STDIN_DISABLED,
+            Self::StdinClosed(_) => ERR_STDIN_CLOSED,
+            Self::StdinPayloadTooLarge(_) => ERR_STDIN_PAYLOAD_TOO_LARGE,
+            Self::UnsupportedForPipe(_) => ERR_UNSUPPORTED_FOR_PIPE,
+            Self::PtyOperationFailed(_) => ERR_PTY_OPERATION_FAILED,
             Self::Internal(_) => ERR_INTERNAL,
         }
     }

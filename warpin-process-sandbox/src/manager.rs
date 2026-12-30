@@ -1,25 +1,36 @@
 //! Thread-safe [`SandboxProcessManager`] with atomic concurrency-slot reservation,
-//! process-group lifecycle, orphan-tree tracking, isolated environments, ephemeral port
-//! allocation, ring logs, readiness probes, and safe `Drop` cleanup.
+//! process-group & POSIX PTY lifecycle, `vt100` virtual terminal frame rendering,
+//! process-tree resource sampling & hard circuit breakers, orphan-tree tracking,
+//! isolated environments, ephemeral port allocation, ring logs, readiness probes,
+//! and safe `Drop` cleanup.
 
 use std::collections::{BTreeMap, HashMap};
 use std::net::TcpListener;
 use std::path::PathBuf;
 use std::process::Stdio;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, Weak};
 use std::time::Duration;
 
 use chrono::Utc;
 use serde::{Deserialize, Serialize};
 use tempfile::TempDir;
-use tokio::io::{AsyncRead, AsyncReadExt};
-use tokio::process::Command;
+use tokio::io::{AsyncRead, AsyncReadExt, AsyncWriteExt};
+use tokio::process::{ChildStdin, Command};
 use tokio::sync::{Mutex as AsyncMutex, Notify};
 use tokio_util::sync::CancellationToken;
 use uuid::Uuid;
 
 use crate::error::SandboxError;
+use crate::metrics::{
+    EffectiveResourceLimits, ProcessMetricsSnapshot, ProcessMetricsTracker, ProcessResourceUsage,
+    RESOURCE_SAMPLE_INTERVAL_MS, TerminationKind, TerminationReason, evaluate_resource_limits,
+};
 use crate::probe::{ProcessExitSnapshot, ReadyProbeOutcome, ReadyProbeSpec, run_ready_probe};
+use crate::pty::{
+    MAX_STDIN_WRITE_BYTES, PIPE_SCREEN_TAIL_BYTES, PIPE_SCREEN_TAIL_LINES, PtySize, TerminalMode,
+    TerminalScreenSnapshot, VirtualTerminalScreen, WriteStdinOutcome, build_pipe_screen_snapshot,
+};
 use crate::ring_log::{LogEntry, LogStream, LogStreamFilter, RingLogBuffer, Utf8LineDecoder};
 use crate::seatbelt::{IsolationMode, SeatbeltProfileSpec, materialize_seatbelt_profile};
 use crate::tree_kill::{
@@ -27,6 +38,8 @@ use crate::tree_kill::{
     stop_process_tree_async,
 };
 
+#[cfg(unix)]
+use crate::pty::unix_pty::{UnixPtyMaster, configure_command_for_pty, open_pty_pair};
 #[cfg(windows)]
 use crate::tree_kill::WindowsJobHandle;
 
@@ -40,10 +53,29 @@ pub const DEFAULT_STOP_GRACE_MS: u64 = 1200;
 pub const HARD_CAP_STOP_GRACE_MS: u64 = 1600;
 pub const DEFAULT_MAX_LOG_READ_BYTES: usize = 32 * 1024;
 pub const HARD_CAP_MAX_LOG_READ_BYTES: usize = 128 * 1024;
+pub const DEFAULT_MAX_MEMORY_MB: u64 = 2048;
+pub const HARD_CAP_MAX_MEMORY_MB: u64 = 8192;
+pub const DEFAULT_MAX_CPU_TIME_SECS: u64 = 900;
+pub const HARD_CAP_MAX_CPU_TIME_SECS: u64 = 3600;
+pub const DEFAULT_MAX_TREE_PROCESSES: usize = 32;
+pub const HARD_CAP_MAX_TREE_PROCESSES: usize = 128;
 
 const MAX_RETAINED_FINISHED_RECORDS: usize = 64;
 const READER_CHUNK_BYTES: usize = 8 * 1024;
 const MAX_LINE_BYTES: usize = 16 * 1024;
+const PIPE_STDIN_WRITE_TIMEOUT: Duration = Duration::from_secs(5);
+
+const fn default_max_memory_mb() -> u64 {
+    DEFAULT_MAX_MEMORY_MB
+}
+
+const fn default_max_cpu_time_secs() -> u64 {
+    DEFAULT_MAX_CPU_TIME_SECS
+}
+
+const fn default_max_tree_processes() -> usize {
+    DEFAULT_MAX_TREE_PROCESSES
+}
 
 /// Configurable resource limits enforced by [`SandboxProcessManager`] (always clamped to hard caps).
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -54,14 +86,23 @@ pub struct SandboxLimits {
     /// `max_concurrent_processes`, hard cap 8).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub max_global_concurrent_processes: Option<usize>,
-    /// Per-process stdout+stderr ring buffer byte capacity (default 2 MiB).
+    /// Per-process stdout+stderr/PTY ring buffer byte capacity (default 2 MiB).
     pub ring_buffer_bytes: usize,
-    /// Maximum process lifetime before automatic termination (default 1800s).
+    /// Maximum process lifetime before automatic termination (default 1800s, hard cap 7200s).
     pub max_lifetime_secs: u64,
     /// Graceful `SIGTERM` wait window before `SIGKILL` escalation (default 1200ms).
     pub stop_grace_ms: u64,
     /// Default byte budget for `read_logs` (default 32 KiB, hard cap 128 KiB).
     pub max_log_read_bytes: usize,
+    /// Maximum process-tree resident memory in MiB before circuit breaker trips (default 2048, hard cap 8192).
+    #[serde(default = "default_max_memory_mb")]
+    pub max_memory_mb: u64,
+    /// Maximum cumulative process-tree CPU time in seconds before circuit breaker trips (default 900, hard cap 3600).
+    #[serde(default = "default_max_cpu_time_secs")]
+    pub max_cpu_time_secs: u64,
+    /// Maximum live processes in a single process tree before circuit breaker trips (default 32, hard cap 128).
+    #[serde(default = "default_max_tree_processes")]
+    pub max_tree_processes: usize,
 }
 
 impl Default for SandboxLimits {
@@ -73,6 +114,9 @@ impl Default for SandboxLimits {
             max_lifetime_secs: DEFAULT_MAX_LIFETIME_SECS,
             stop_grace_ms: DEFAULT_STOP_GRACE_MS,
             max_log_read_bytes: DEFAULT_MAX_LOG_READ_BYTES,
+            max_memory_mb: DEFAULT_MAX_MEMORY_MB,
+            max_cpu_time_secs: DEFAULT_MAX_CPU_TIME_SECS,
+            max_tree_processes: DEFAULT_MAX_TREE_PROCESSES,
         }
     }
 }
@@ -98,6 +142,11 @@ impl SandboxLimits {
             max_log_read_bytes: self
                 .max_log_read_bytes
                 .clamp(256, HARD_CAP_MAX_LOG_READ_BYTES),
+            max_memory_mb: self.max_memory_mb.clamp(1, HARD_CAP_MAX_MEMORY_MB),
+            max_cpu_time_secs: self.max_cpu_time_secs.clamp(1, HARD_CAP_MAX_CPU_TIME_SECS),
+            max_tree_processes: self
+                .max_tree_processes
+                .clamp(1, HARD_CAP_MAX_TREE_PROCESSES),
         }
     }
 
@@ -109,7 +158,7 @@ impl SandboxLimits {
 }
 
 /// Spawn specification for launching an isolated process.
-#[derive(Clone, Debug, Serialize, Deserialize)]
+#[derive(Clone, Debug, Default, Serialize, Deserialize)]
 pub struct SandboxSpawnSpec {
     pub session_key: String,
     pub workdir: PathBuf,
@@ -130,9 +179,25 @@ pub struct SandboxSpawnSpec {
     /// Additional write-denied directories for [`IsolationMode::StrictSeatbeltMacOs`].
     #[serde(default)]
     pub extra_deny_write_paths: Vec<PathBuf>,
-    /// Optional per-process lifetime override (still clamped to [`SandboxLimits::max_lifetime_secs`]).
+    /// Optional per-process lifetime override (clamped to manager `max_lifetime_secs`).
     #[serde(default)]
     pub max_lifetime_secs: Option<u64>,
+    /// Terminal mode: `Pipe` (default) or interactive `Pty { cols, rows }`.
+    #[serde(default)]
+    pub terminal_mode: TerminalMode,
+    /// When `true` in `Pipe` mode, keeps stdin pipe open for [`SandboxProcessManager::write_stdin`].
+    /// In `Pty` mode, stdin is always attached to the PTY regardless of this flag.
+    #[serde(default)]
+    pub enable_stdin: bool,
+    /// Optional per-process memory cap in MiB (clamped to manager `max_memory_mb` and hard cap 8192).
+    #[serde(default)]
+    pub max_memory_mb: Option<u64>,
+    /// Optional per-process cumulative CPU time cap in seconds (clamped to manager `max_cpu_time_secs` and hard cap 3600).
+    #[serde(default)]
+    pub max_cpu_time_secs: Option<u64>,
+    /// Optional per-process descendant tree process count cap (clamped to manager `max_tree_processes` and hard cap 128).
+    #[serde(default)]
+    pub max_tree_processes: Option<usize>,
 }
 
 /// Lifecycle state of a managed sandbox process.
@@ -143,6 +208,7 @@ pub enum ProcessState {
     Exited,
     Stopped,
     TimedOut,
+    ResourceLimitExceeded,
 }
 
 impl ProcessState {
@@ -163,10 +229,12 @@ pub struct ProcessHandleInfo {
     pub started_at_ms: i64,
     pub state: ProcessState,
     pub isolation_mode: IsolationMode,
+    pub terminal_mode: TerminalMode,
+    pub stdin_open: bool,
 }
 
 /// Summary record returned by [`SandboxProcessManager::list`] and [`SandboxProcessManager::get`].
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct ProcessSummary {
     pub process_id: String,
     pub session_key: String,
@@ -185,6 +253,12 @@ pub struct ProcessSummary {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub exit_code: Option<i32>,
     pub isolation_mode: IsolationMode,
+    pub terminal_mode: TerminalMode,
+    pub stdin_open: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub termination_reason: Option<TerminationReason>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub resource_usage: Option<ProcessResourceUsage>,
 }
 
 /// Incremental log read payload returned by [`SandboxProcessManager::read_logs`].
@@ -214,16 +288,31 @@ pub struct ProcessStopOutcome {
     pub duration_ms: u64,
 }
 
-#[derive(Clone, Copy, Debug)]
+#[derive(Clone, Debug)]
 struct ProcessRuntimeStatus {
     state: ProcessState,
     exit_code: Option<i32>,
     ended_at_ms: Option<i64>,
+    termination_reason: Option<TerminationReason>,
+    /// Set by `stop_internal` before sending signals so the reaper never races and overwrites
+    /// `ResourceLimitExceeded` / `TimedOut` / `Stopped` with `Exited`, while keeping `state`
+    /// as `Running` until the entire process tree is actually terminated.
+    pending_termination: Option<(ProcessState, Option<TerminationReason>)>,
     /// `true` once the direct child process has been waited/reaped via `child.wait()`.
     root_reaped: bool,
     /// `true` once both the root child and all process-group descendants are confirmed dead.
     /// Prevents double-signalling recycled PIDs while ensuring orphaned grandchildren are cleaned.
     tree_cleaned: bool,
+}
+
+enum StdinTransport {
+    Disabled,
+    Pipe(Option<ChildStdin>),
+    #[cfg(unix)]
+    Pty {
+        master: Arc<UnixPtyMaster>,
+        closed: bool,
+    },
 }
 
 struct ManagedProcess {
@@ -236,6 +325,14 @@ struct ManagedProcess {
     pgid: u32,
     allocated_port: Option<u16>,
     isolation_mode: IsolationMode,
+    terminal_mode: Mutex<TerminalMode>,
+    stdin_open: Arc<AtomicBool>,
+    stdin_transport: AsyncMutex<StdinTransport>,
+    terminal_screen: Option<Arc<Mutex<VirtualTerminalScreen>>>,
+    #[cfg(unix)]
+    pty_master: Option<Arc<UnixPtyMaster>>,
+    effective_limits: EffectiveResourceLimits,
+    metrics: Arc<Mutex<ProcessMetricsTracker>>,
     started_at_ms: i64,
     logs: Arc<Mutex<RingLogBuffer>>,
     status: Arc<Mutex<ProcessRuntimeStatus>>,
@@ -252,23 +349,42 @@ impl ManagedProcess {
     fn snapshot_status(&self) -> ProcessRuntimeStatus {
         self.status
             .lock()
-            .map(|g| *g)
+            .map(|g| g.clone())
             .unwrap_or(ProcessRuntimeStatus {
                 state: ProcessState::Stopped,
                 exit_code: None,
                 ended_at_ms: Some(now_ms()),
+                termination_reason: None,
+                pending_termination: None,
                 root_reaped: true,
                 tree_cleaned: true,
             })
     }
 
-    fn uptime_ms(&self, status: ProcessRuntimeStatus) -> u64 {
+    fn current_terminal_mode(&self) -> TerminalMode {
+        self.terminal_mode
+            .lock()
+            .map(|g| *g)
+            .unwrap_or(TerminalMode::Pipe)
+    }
+
+    fn uptime_ms(&self, status: &ProcessRuntimeStatus) -> u64 {
         let end = status.ended_at_ms.unwrap_or_else(now_ms);
         end.saturating_sub(self.started_at_ms).max(0) as u64
     }
 
     fn summary(&self) -> ProcessSummary {
         let status = self.snapshot_status();
+        let resource_usage = self.metrics.lock().ok().and_then(|m| {
+            m.latest_usage().map(|mut u| {
+                if status.tree_cleaned {
+                    u.rss_bytes = 0;
+                    u.cpu_percent = 0.0;
+                    u.process_count = 0;
+                }
+                u
+            })
+        });
         ProcessSummary {
             process_id: self.process_id.clone(),
             session_key: self.session_key.clone(),
@@ -280,10 +396,14 @@ impl ManagedProcess {
             allocated_port: self.allocated_port,
             started_at_ms: self.started_at_ms,
             ended_at_ms: status.ended_at_ms,
-            uptime_ms: self.uptime_ms(status),
+            uptime_ms: self.uptime_ms(&status),
             state: status.state,
             exit_code: status.exit_code,
             isolation_mode: self.isolation_mode,
+            terminal_mode: self.current_terminal_mode(),
+            stdin_open: status.state.is_active() && self.stdin_open.load(Ordering::Acquire),
+            termination_reason: status.termination_reason,
+            resource_usage,
         }
     }
 }
@@ -360,7 +480,11 @@ impl ConcurrencySlotGuard {
         })
     }
 
-    fn commit(mut self, process_id: String, managed: Arc<ManagedProcess>) -> Result<(), SandboxError> {
+    fn commit(
+        mut self,
+        process_id: String,
+        managed: Arc<ManagedProcess>,
+    ) -> Result<(), SandboxError> {
         let mut table = self
             .inner
             .table
@@ -400,6 +524,11 @@ impl Drop for SandboxProcessManagerInner {
         if let Ok(table) = self.table.lock() {
             for proc_rec in table.processes.values() {
                 proc_rec.lifecycle_cancel.cancel();
+                proc_rec.stdin_open.store(false, Ordering::Release);
+                #[cfg(unix)]
+                if let Some(ref pty) = proc_rec.pty_master {
+                    pty.signal_reader_shutdown();
+                }
                 let (needs_cleanup, root_reaped) = match proc_rec.status.lock() {
                     Ok(st) => (!st.tree_cleaned, st.root_reaped),
                     Err(_) => (false, true),
@@ -416,6 +545,14 @@ impl Drop for SandboxProcessManagerInner {
                         st.tree_cleaned = true;
                         if st.state.is_active() {
                             st.state = ProcessState::Stopped;
+                            if st.termination_reason.is_none() {
+                                st.termination_reason = Some(TerminationReason {
+                                    kind: TerminationKind::UserStopped,
+                                    limit_value: 0,
+                                    observed_value: 0,
+                                    message: "process manager dropped".to_string(),
+                                });
+                            }
                         }
                         if st.ended_at_ms.is_none() {
                             st.ended_at_ms = Some(now_ms());
@@ -427,7 +564,7 @@ impl Drop for SandboxProcessManagerInner {
     }
 }
 
-/// Thread-safe, `Clone`able sandbox process-group manager.
+/// Thread-safe, `Clone`able sandbox process-group and POSIX PTY manager.
 ///
 /// Dropping the last handle synchronously terminates all still-uncleaned managed process trees.
 #[derive(Clone)]
@@ -456,13 +593,40 @@ impl SandboxProcessManager {
         self.inner.limits.clone()
     }
 
-    /// Spawns a managed process in an isolated process group with bounded ring logging.
+    /// Spawns a managed process in an isolated process group (or POSIX PTY session) with bounded
+    /// ring logging, optional `vt100` terminal screen rendering, and active resource circuit breakers.
     pub async fn start(&self, spec: SandboxSpawnSpec) -> Result<ProcessHandleInfo, SandboxError> {
         validate_spawn_spec(&spec)?;
 
-        // Atomically reserve a concurrency slot BEFORE allocating ports, tempdirs, or spawning.
-        let slot_guard =
-            ConcurrencySlotGuard::acquire(Arc::clone(&self.inner), &spec.session_key)?;
+        let terminal_mode = spec.terminal_mode.normalized();
+        let effective_limits = EffectiveResourceLimits {
+            max_memory_mb: spec
+                .max_memory_mb
+                .unwrap_or(self.inner.limits.max_memory_mb)
+                .clamp(1, self.inner.limits.max_memory_mb),
+            max_cpu_time_secs: spec
+                .max_cpu_time_secs
+                .unwrap_or(self.inner.limits.max_cpu_time_secs)
+                .clamp(1, self.inner.limits.max_cpu_time_secs),
+            max_tree_processes: spec
+                .max_tree_processes
+                .unwrap_or(self.inner.limits.max_tree_processes)
+                .clamp(1, self.inner.limits.max_tree_processes),
+            max_lifetime_secs: spec
+                .max_lifetime_secs
+                .unwrap_or(self.inner.limits.max_lifetime_secs)
+                .clamp(1, self.inner.limits.max_lifetime_secs),
+        };
+
+        #[cfg(not(unix))]
+        if terminal_mode.is_pty() {
+            return Err(SandboxError::PtyOperationFailed(
+                "TerminalMode::Pty is only supported on Unix/macOS hosts".to_string(),
+            ));
+        }
+
+        // Atomically reserve a concurrency slot BEFORE allocating ports, PTYs, tempdirs, or spawning.
+        let slot_guard = ConcurrencySlotGuard::acquire(Arc::clone(&self.inner), &spec.session_key)?;
 
         let allocated_port = if spec.allocate_port {
             Some(allocate_ephemeral_loopback_port()?)
@@ -505,19 +669,38 @@ impl SandboxProcessManager {
             }
         };
 
-        cmd.current_dir(&spec.workdir)
-            .stdin(Stdio::null())
-            .stdout(Stdio::piped())
-            .stderr(Stdio::piped())
-            .kill_on_drop(false);
+        cmd.current_dir(&spec.workdir).kill_on_drop(false);
 
-        configure_isolated_process_group(&mut cmd);
+        #[cfg(unix)]
+        let mut pty_pair = if let Some(pty_size) = terminal_mode.pty_size() {
+            let pair = open_pty_pair(pty_size)?;
+            configure_command_for_pty(&mut cmd, &pair.slave_fd)?;
+            Some(pair)
+        } else {
+            None
+        };
+
+        if !terminal_mode.is_pty() {
+            let stdin_stdio = if spec.enable_stdin {
+                Stdio::piped()
+            } else {
+                Stdio::null()
+            };
+            cmd.stdin(stdin_stdio)
+                .stdout(Stdio::piped())
+                .stderr(Stdio::piped());
+            configure_isolated_process_group(&mut cmd);
+        }
 
         // Inject isolated sandbox temporary directories while preserving toolchain env vars.
         cmd.env("TMPDIR", &sandbox_tmp);
         cmd.env("TEMP", &sandbox_tmp);
         cmd.env("TMP", &sandbox_tmp);
         cmd.env("WARPIN_SANDBOX_DIR", sandbox_dir.path());
+
+        if terminal_mode.is_pty() && !spec.env.contains_key("TERM") {
+            cmd.env("TERM", "xterm-256color");
+        }
 
         if spec.isolated_home {
             let iso_home = sandbox_dir.path().join("home");
@@ -554,6 +737,8 @@ impl SandboxProcessManager {
         let mut child = cmd.spawn().map_err(|err| {
             SandboxError::SpawnFailed(format!("failed to spawn '{}': {err}", spec.program))
         })?;
+        // Drop `cmd` immediately so cloned PTY slave Stdio handles are closed in the parent.
+        drop(cmd);
 
         let pid = child.id().ok_or_else(|| {
             SandboxError::SpawnFailed("spawned child exited before PID could be read".to_string())
@@ -569,9 +754,6 @@ impl SandboxProcessManager {
             }
         };
 
-        let stdout = child.stdout.take();
-        let stderr = child.stderr.take();
-
         let process_id = format!("sbx_{}", Uuid::new_v4().simple());
         let started_at_ms = now_ms();
         let logs = Arc::new(Mutex::new(RingLogBuffer::new(
@@ -581,12 +763,80 @@ impl SandboxProcessManager {
             state: ProcessState::Running,
             exit_code: None,
             ended_at_ms: None,
+            termination_reason: None,
+            pending_termination: None,
             root_reaped: false,
             tree_cleaned: false,
         }));
         let exit_notify = Arc::new(Notify::new());
         let io_done_notify = Arc::new(Notify::new());
         let lifecycle_cancel = CancellationToken::new();
+        let metrics = Arc::new(Mutex::new(ProcessMetricsTracker::default()));
+
+        let mut reader_handles: Vec<tokio::task::JoinHandle<()>> = Vec::new();
+        let mut terminal_screen: Option<Arc<Mutex<VirtualTerminalScreen>>> = None;
+        #[cfg(unix)]
+        let mut pty_master: Option<Arc<UnixPtyMaster>> = None;
+
+        let (stdin_transport, initial_stdin_open) = if let Some(pty_size) = terminal_mode.pty_size()
+        {
+            #[cfg(unix)]
+            {
+                let pair = pty_pair
+                    .take()
+                    .expect("pty_pair must be allocated in Pty mode");
+                // Close parent's reference to slave_fd immediately so child exit delivers EOF/HUP.
+                drop(pair.slave_fd);
+
+                let screen = Arc::new(Mutex::new(VirtualTerminalScreen::new(
+                    pty_size,
+                    started_at_ms,
+                )));
+                let (master, reader_handle) =
+                    UnixPtyMaster::start(pair.master_fd, Arc::clone(&logs), Arc::clone(&screen))?;
+                reader_handles.push(reader_handle);
+                terminal_screen = Some(screen);
+                pty_master = Some(Arc::clone(&master));
+                (
+                    StdinTransport::Pty {
+                        master,
+                        closed: false,
+                    },
+                    true,
+                )
+            }
+            #[cfg(not(unix))]
+            {
+                let _ = pty_size;
+                unreachable!("non-unix Pty rejected before spawn")
+            }
+        } else {
+            let stdin = child.stdin.take();
+            let stdout = child.stdout.take();
+            let stderr = child.stderr.take();
+
+            if let Some(pipe) = stdout {
+                let logs_clone = Arc::clone(&logs);
+                reader_handles.push(tokio::spawn(async move {
+                    pump_stream_to_ring(pipe, LogStream::Stdout, logs_clone).await;
+                }));
+            }
+            if let Some(pipe) = stderr {
+                let logs_clone = Arc::clone(&logs);
+                reader_handles.push(tokio::spawn(async move {
+                    pump_stream_to_ring(pipe, LogStream::Stderr, logs_clone).await;
+                }));
+            }
+
+            if spec.enable_stdin {
+                let open = stdin.is_some();
+                (StdinTransport::Pipe(stdin), open)
+            } else {
+                (StdinTransport::Disabled, false)
+            }
+        };
+
+        let stdin_open = Arc::new(AtomicBool::new(initial_stdin_open));
 
         let managed = Arc::new(ManagedProcess {
             process_id: process_id.clone(),
@@ -598,6 +848,14 @@ impl SandboxProcessManager {
             pgid,
             allocated_port,
             isolation_mode: spec.isolation_mode,
+            terminal_mode: Mutex::new(terminal_mode),
+            stdin_open: Arc::clone(&stdin_open),
+            stdin_transport: AsyncMutex::new(stdin_transport),
+            terminal_screen,
+            #[cfg(unix)]
+            pty_master,
+            effective_limits,
+            metrics,
             started_at_ms,
             logs: Arc::clone(&logs),
             status: Arc::clone(&status),
@@ -612,20 +870,6 @@ impl SandboxProcessManager {
 
         slot_guard.commit(process_id.clone(), Arc::clone(&managed))?;
 
-        // Spawn async stdout & stderr readers feeding the bounded ring buffer.
-        let stdout_handle = stdout.map(|pipe| {
-            let logs_clone = Arc::clone(&logs);
-            tokio::spawn(async move {
-                pump_stream_to_ring(pipe, LogStream::Stdout, logs_clone).await;
-            })
-        });
-        let stderr_handle = stderr.map(|pipe| {
-            let logs_clone = Arc::clone(&logs);
-            tokio::spawn(async move {
-                pump_stream_to_ring(pipe, LogStream::Stderr, logs_clone).await;
-            })
-        });
-
         // Spawn reaper task so exited children never become zombies; keep `tree_cleaned = false`
         // if background grandchildren survive parent exit so stop/stop_session/Drop/watchdog reap them.
         {
@@ -633,6 +877,7 @@ impl SandboxProcessManager {
             let exit_notify_reap = Arc::clone(&exit_notify);
             let io_done_reap = Arc::clone(&io_done_notify);
             let cancel_reap = lifecycle_cancel.clone();
+            let stdin_open_reap = Arc::clone(&stdin_open);
             tokio::spawn(async move {
                 let wait_res = child.wait().await;
                 let code = wait_res.ok().and_then(|st| st.code());
@@ -640,59 +885,172 @@ impl SandboxProcessManager {
                 let still_has_pgid_descendants =
                     !enumerate_descendant_pids(pid, pgid, true).is_empty();
 
+                stdin_open_reap.store(false, Ordering::Release);
+
                 if let Ok(mut guard) = status_reap.lock() {
                     guard.root_reaped = true;
-                    if guard.state.is_active() {
-                        guard.state = ProcessState::Exited;
-                    }
                     if guard.exit_code.is_none() {
                         guard.exit_code = code;
                     }
-                    if guard.ended_at_ms.is_none() {
-                        guard.ended_at_ms = Some(now_ms());
-                    }
-                    if !still_has_pgid_descendants {
-                        guard.tree_cleaned = true;
+                    // If `stop_internal` is actively terminating this tree, let `stop_internal`
+                    // atomically commit the final state, reason, and `tree_cleaned` after full cleanup.
+                    if guard.pending_termination.is_none() {
+                        if guard.state.is_active() {
+                            guard.state = ProcessState::Exited;
+                            if guard.termination_reason.is_none() {
+                                guard.termination_reason = Some(TerminationReason {
+                                    kind: TerminationKind::NormalExit,
+                                    limit_value: 0,
+                                    observed_value: code.map_or(0, |c| c.max(0) as u64),
+                                    message: match code {
+                                        Some(c) => format!("process exited with status code {c}"),
+                                        None => "process exited via signal".to_string(),
+                                    },
+                                });
+                            }
+                        }
+                        if guard.ended_at_ms.is_none() {
+                            guard.ended_at_ms = Some(now_ms());
+                        }
+                        if !still_has_pgid_descendants {
+                            guard.tree_cleaned = true;
+                        }
                     }
                 }
-                if !still_has_pgid_descendants {
+                let has_pending_stop = status_reap
+                    .lock()
+                    .map(|g| g.pending_termination.is_some())
+                    .unwrap_or(false);
+                if !still_has_pgid_descendants && !has_pending_stop {
                     cancel_reap.cancel();
                 }
                 exit_notify_reap.notify_waiters();
 
                 let drain = async {
-                    if let Some(h) = stdout_handle {
-                        let _ = h.await;
-                    }
-                    if let Some(h) = stderr_handle {
+                    for h in reader_handles {
                         let _ = h.await;
                     }
                 };
-                let _ = tokio::time::timeout(Duration::from_millis(250), drain).await;
+                let _ = tokio::time::timeout(Duration::from_millis(300), drain).await;
                 io_done_reap.notify_waiters();
+            });
+        }
+
+        // Spawn 250ms background resource monitor & hard circuit breaker using a Weak manager reference.
+        {
+            let weak_inner: Weak<SandboxProcessManagerInner> = Arc::downgrade(&self.inner);
+            let pid_for_monitor = process_id.clone();
+            let cancel_monitor = lifecycle_cancel.clone();
+            tokio::spawn(async move {
+                let mut ticker =
+                    tokio::time::interval(Duration::from_millis(RESOURCE_SAMPLE_INTERVAL_MS));
+                ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+                loop {
+                    tokio::select! {
+                        _ = cancel_monitor.cancelled() => break,
+                        _ = ticker.tick() => {}
+                    }
+                    let Some(inner) = weak_inner.upgrade() else {
+                        break;
+                    };
+                    let mgr = SandboxProcessManager { inner };
+                    let Ok(proc_rec) = mgr.lookup(&pid_for_monitor) else {
+                        break;
+                    };
+                    let st = proc_rec.snapshot_status();
+                    if st.tree_cleaned {
+                        break;
+                    }
+
+                    let pid = proc_rec.pid;
+                    let pgid = proc_rec.pgid;
+                    let root_reaped = st.root_reaped;
+                    let metrics_arc = Arc::clone(&proc_rec.metrics);
+                    let sample_res = tokio::task::spawn_blocking(
+                        move || -> Result<Option<ProcessResourceUsage>, ()> {
+                            let pids = enumerate_descendant_pids(pid, pgid, root_reaped);
+                            if pids.is_empty() && root_reaped {
+                                return Ok(None);
+                            }
+                            let usage = metrics_arc
+                                .lock()
+                                .map(|mut tracker| tracker.sample_pids(&pids, now_ms()))
+                                .map_err(|_| ())?;
+                            Ok(Some(usage))
+                        },
+                    )
+                    .await;
+
+                    let usage = match sample_res {
+                        Ok(Ok(Some(u))) => u,
+                        Ok(Ok(None)) => {
+                            if let Ok(mut guard) = proc_rec.status.lock() {
+                                guard.tree_cleaned = true;
+                            }
+                            proc_rec.lifecycle_cancel.cancel();
+                            break;
+                        }
+                        _ => break,
+                    };
+
+                    if let Some(reason) =
+                        evaluate_resource_limits(&usage, proc_rec.effective_limits)
+                    {
+                        tracing::warn!(
+                            process_id = %proc_rec.process_id,
+                            kind = ?reason.kind,
+                            limit = reason.limit_value,
+                            observed = reason.observed_value,
+                            "sandbox resource circuit breaker tripped; terminating process tree"
+                        );
+                        let _ = mgr
+                            .stop_internal(
+                                &proc_rec,
+                                true,
+                                ProcessState::ResourceLimitExceeded,
+                                Some(reason),
+                            )
+                            .await;
+                        break;
+                    }
+                }
             });
         }
 
         // Spawn max-lifetime watchdog using a Weak reference so dropping the last caller handle
         // immediately runs `Drop` on `SandboxProcessManagerInner`.
-        let effective_lifetime = spec
-            .max_lifetime_secs
-            .unwrap_or(self.inner.limits.max_lifetime_secs)
-            .clamp(1, self.inner.limits.max_lifetime_secs);
         {
             let weak_inner: Weak<SandboxProcessManagerInner> = Arc::downgrade(&self.inner);
             let pid_for_watchdog = process_id.clone();
             let cancel_watchdog = lifecycle_cancel;
+            let lifetime_secs = effective_limits.max_lifetime_secs;
             tokio::spawn(async move {
                 tokio::select! {
                     _ = cancel_watchdog.cancelled() => {}
-                    _ = tokio::time::sleep(Duration::from_secs(effective_lifetime)) => {
+                    _ = tokio::time::sleep(Duration::from_secs(lifetime_secs)) => {
                         if let Some(inner) = weak_inner.upgrade() {
                             let mgr = SandboxProcessManager { inner };
-                            if let Ok(proc_rec) = mgr.lookup(&pid_for_watchdog)
-                                && !proc_rec.snapshot_status().tree_cleaned
-                            {
-                                let _ = mgr.stop_internal(&proc_rec, false, ProcessState::TimedOut).await;
+                            if let Ok(proc_rec) = mgr.lookup(&pid_for_watchdog) {
+                                let st = proc_rec.snapshot_status();
+                                if !st.tree_cleaned {
+                                    let observed_ms = proc_rec.uptime_ms(&st);
+                                    let reason = TerminationReason {
+                                        kind: TerminationKind::LifetimeTimeout,
+                                        limit_value: lifetime_secs.saturating_mul(1000),
+                                        observed_value: observed_ms,
+                                        message: format!(
+                                            "process exceeded maximum lifetime of {lifetime_secs}s"
+                                        ),
+                                    };
+                                    let _ = mgr
+                                        .stop_internal(
+                                            &proc_rec,
+                                            false,
+                                            ProcessState::TimedOut,
+                                            Some(reason),
+                                        )
+                                        .await;
+                                }
                             }
                         }
                     }
@@ -709,6 +1067,263 @@ impl SandboxProcessManager {
             started_at_ms,
             state: ProcessState::Running,
             isolation_mode: spec.isolation_mode,
+            terminal_mode,
+            stdin_open: initial_stdin_open,
+        })
+    }
+
+    /// Writes up to 64 KiB to a managed process's stdin pipe or PTY master and optionally closes
+    /// stdin (drops Pipe writer for EOF, or sends `\x04` EOT on PTY).
+    pub async fn write_stdin(
+        &self,
+        session_key: &str,
+        process_id: &str,
+        bytes: &[u8],
+        close_stdin: bool,
+    ) -> Result<WriteStdinOutcome, SandboxError> {
+        if bytes.len() > MAX_STDIN_WRITE_BYTES {
+            return Err(SandboxError::StdinPayloadTooLarge(format!(
+                "write_stdin payload of {} bytes exceeds hard cap of {MAX_STDIN_WRITE_BYTES} bytes",
+                bytes.len()
+            )));
+        }
+
+        let proc_rec = self.lookup_for_session(session_key, process_id)?;
+        let status = proc_rec.snapshot_status();
+        if !status.state.is_active() {
+            return Err(SandboxError::StdinClosed(format!(
+                "process '{process_id}' is not running (state: {:?})",
+                status.state
+            )));
+        }
+
+        let mut transport = proc_rec.stdin_transport.lock().await;
+        match &mut *transport {
+            StdinTransport::Disabled => Err(SandboxError::StdinDisabled(format!(
+                "stdin is disabled for pipe process '{process_id}'; spawn with enable_stdin = true"
+            ))),
+            StdinTransport::Pipe(opt_stdin) => {
+                if opt_stdin.is_none() {
+                    return Err(SandboxError::StdinClosed(format!(
+                        "stdin pipe for process '{process_id}' is already closed"
+                    )));
+                }
+
+                if !bytes.is_empty() {
+                    let stdin = opt_stdin.as_mut().expect("checked is_some above");
+                    let write_res = tokio::time::timeout(PIPE_STDIN_WRITE_TIMEOUT, async {
+                        stdin.write_all(bytes).await?;
+                        stdin.flush().await
+                    })
+                    .await;
+
+                    match write_res {
+                        Ok(Ok(())) => {}
+                        Ok(Err(err)) => {
+                            *opt_stdin = None;
+                            proc_rec.stdin_open.store(false, Ordering::Release);
+                            return Err(SandboxError::StdinClosed(format!(
+                                "failed to write to stdin pipe: {err}"
+                            )));
+                        }
+                        Err(_) => {
+                            return Err(SandboxError::StdinClosed(
+                                "timed out writing to stdin pipe".to_string(),
+                            ));
+                        }
+                    }
+                }
+
+                if close_stdin {
+                    *opt_stdin = None;
+                    proc_rec.stdin_open.store(false, Ordering::Release);
+                }
+
+                Ok(WriteStdinOutcome {
+                    process_id: proc_rec.process_id.clone(),
+                    bytes_written: bytes.len(),
+                    stdin_open: opt_stdin.is_some(),
+                    closed_stdin: close_stdin,
+                })
+            }
+            #[cfg(unix)]
+            StdinTransport::Pty { master, closed } => {
+                if *closed {
+                    return Err(SandboxError::StdinClosed(format!(
+                        "PTY stdin for process '{process_id}' was already closed"
+                    )));
+                }
+
+                if !bytes.is_empty()
+                    && let Err(err) = master.write_all(bytes.to_vec()).await
+                {
+                    if matches!(err, SandboxError::StdinClosed(_)) {
+                        *closed = true;
+                        proc_rec.stdin_open.store(false, Ordering::Release);
+                    }
+                    return Err(err);
+                }
+
+                if close_stdin {
+                    if let Err(err) = master.write_all(vec![0x04u8]).await {
+                        *closed = true;
+                        proc_rec.stdin_open.store(false, Ordering::Release);
+                        return Err(err);
+                    }
+                    *closed = true;
+                    proc_rec.stdin_open.store(false, Ordering::Release);
+                }
+
+                Ok(WriteStdinOutcome {
+                    process_id: proc_rec.process_id.clone(),
+                    bytes_written: bytes.len(),
+                    stdin_open: !*closed,
+                    closed_stdin: close_stdin,
+                })
+            }
+        }
+    }
+
+    /// Resizes a PTY process (`TIOCSWINSZ` + `SIGWINCH` to `-pgid` + `vt100::Parser::set_size`),
+    /// clamping `cols: 20..=300` and `rows: 5..=120`. Returns [`SandboxError::UnsupportedForPipe`]
+    /// for `TerminalMode::Pipe` processes.
+    pub async fn resize_pty(
+        &self,
+        session_key: &str,
+        process_id: &str,
+        cols: u16,
+        rows: u16,
+    ) -> Result<PtySize, SandboxError> {
+        let proc_rec = self.lookup_for_session(session_key, process_id)?;
+        if !proc_rec.current_terminal_mode().is_pty() {
+            return Err(SandboxError::UnsupportedForPipe(format!(
+                "process '{process_id}' is running in Pipe mode; resize_pty requires TerminalMode::Pty"
+            )));
+        }
+
+        let status = proc_rec.snapshot_status();
+        if !status.state.is_active() {
+            return Err(SandboxError::PtyOperationFailed(format!(
+                "cannot resize PTY for non-running process '{process_id}' (state: {:?})",
+                status.state
+            )));
+        }
+
+        let clamped = PtySize::new(cols, rows);
+
+        #[cfg(unix)]
+        {
+            let pty = proc_rec.pty_master.as_ref().ok_or_else(|| {
+                SandboxError::PtyOperationFailed("PTY master handle missing".to_string())
+            })?;
+            pty.resize(proc_rec.pgid, clamped)?;
+        }
+
+        if let Some(ref screen_arc) = proc_rec.terminal_screen {
+            let mut screen = screen_arc.lock().map_err(|_| {
+                SandboxError::Internal("virtual terminal screen mutex poisoned".to_string())
+            })?;
+            screen.resize(clamped, now_ms());
+        }
+
+        if let Ok(mut mode_guard) = proc_rec.terminal_mode.lock() {
+            *mode_guard = TerminalMode::Pty {
+                cols: clamped.cols,
+                rows: clamped.rows,
+            };
+        }
+
+        Ok(clamped)
+    }
+
+    /// Reads the rendered `vt100` virtual terminal screen for a PTY process, or an ANSI-stripped
+    /// read-only tail log screen summary for a Pipe process.
+    pub async fn read_terminal_screen(
+        &self,
+        session_key: &str,
+        process_id: &str,
+    ) -> Result<TerminalScreenSnapshot, SandboxError> {
+        let proc_rec = self.lookup_for_session(session_key, process_id)?;
+        let status = proc_rec.snapshot_status();
+
+        if let Some(ref screen_arc) = proc_rec.terminal_screen {
+            let screen = screen_arc.lock().map_err(|_| {
+                SandboxError::Internal("virtual terminal screen mutex poisoned".to_string())
+            })?;
+            return Ok(screen.snapshot(
+                proc_rec.process_id.clone(),
+                status.state,
+                status.exit_code,
+            ));
+        }
+
+        let tail_entries = proc_rec
+            .logs
+            .lock()
+            .map_err(|_| SandboxError::Internal("ring log mutex poisoned".to_string()))?
+            .tail_entries(PIPE_SCREEN_TAIL_LINES, PIPE_SCREEN_TAIL_BYTES);
+        let fallback_ts = status.ended_at_ms.unwrap_or(proc_rec.started_at_ms);
+
+        Ok(build_pipe_screen_snapshot(
+            proc_rec.process_id.clone(),
+            &tail_entries,
+            fallback_ts,
+            status.state,
+            status.exit_code,
+        ))
+    }
+
+    /// Reads process-tree resource metrics and effective circuit-breaker limits for `process_id`.
+    /// Performs a fresh OS-native sample while the process tree is still alive.
+    pub async fn read_metrics(
+        &self,
+        session_key: &str,
+        process_id: &str,
+    ) -> Result<ProcessMetricsSnapshot, SandboxError> {
+        let proc_rec = self.lookup_for_session(session_key, process_id)?;
+        let status = proc_rec.snapshot_status();
+
+        let usage = if !status.tree_cleaned {
+            let pid = proc_rec.pid;
+            let pgid = proc_rec.pgid;
+            let root_reaped = status.root_reaped;
+            let metrics_arc = Arc::clone(&proc_rec.metrics);
+            tokio::task::spawn_blocking(move || {
+                let pids = enumerate_descendant_pids(pid, pgid, root_reaped);
+                metrics_arc
+                    .lock()
+                    .map(|mut tracker| tracker.sample_pids(&pids, now_ms()))
+                    .unwrap_or_else(|_| ProcessResourceUsage::empty(now_ms()))
+            })
+            .await
+            .map_err(|err| SandboxError::Internal(format!("metrics sampling task failed: {err}")))?
+        } else {
+            let prev = proc_rec.metrics.lock().ok().and_then(|m| m.latest_usage());
+            match prev {
+                Some(mut u) => {
+                    u.rss_bytes = 0;
+                    u.cpu_percent = 0.0;
+                    u.process_count = 0;
+                    u
+                }
+                None => ProcessResourceUsage::empty(
+                    status.ended_at_ms.unwrap_or(proc_rec.started_at_ms),
+                ),
+            }
+        };
+
+        let fresh_status = proc_rec.snapshot_status();
+        Ok(ProcessMetricsSnapshot {
+            process_id: proc_rec.process_id.clone(),
+            session_key: proc_rec.session_key.clone(),
+            pid: proc_rec.pid,
+            pgid: proc_rec.pgid,
+            state: fresh_status.state,
+            exit_code: fresh_status.exit_code,
+            uptime_ms: proc_rec.uptime_ms(&fresh_status),
+            limits: proc_rec.effective_limits,
+            usage,
+            termination_reason: fresh_status.termination_reason,
         })
     }
 
@@ -740,7 +1355,7 @@ impl SandboxProcessManager {
             truncated: slice.truncated,
             state: status.state,
             exit_code: status.exit_code,
-            uptime_ms: proc_rec.uptime_ms(status),
+            uptime_ms: proc_rec.uptime_ms(&status),
         })
     }
 
@@ -764,11 +1379,13 @@ impl SandboxProcessManager {
             move || {
                 let st = status_arc
                     .lock()
-                    .map(|g| *g)
+                    .map(|g| g.clone())
                     .unwrap_or(ProcessRuntimeStatus {
                         state: ProcessState::Exited,
                         exit_code: None,
                         ended_at_ms: None,
+                        termination_reason: None,
+                        pending_termination: None,
                         root_reaped: true,
                         tree_cleaned: true,
                     });
@@ -790,7 +1407,17 @@ impl SandboxProcessManager {
         force: bool,
     ) -> Result<ProcessStopOutcome, SandboxError> {
         let proc_rec = self.lookup(process_id)?;
-        self.stop_internal(&proc_rec, force, ProcessState::Stopped)
+        let reason = TerminationReason {
+            kind: TerminationKind::UserStopped,
+            limit_value: 0,
+            observed_value: 0,
+            message: if force {
+                "process force-stopped by caller".to_string()
+            } else {
+                "process stopped by caller".to_string()
+            },
+        };
+        self.stop_internal(&proc_rec, force, ProcessState::Stopped, Some(reason))
             .await
     }
 
@@ -799,6 +1426,7 @@ impl SandboxProcessManager {
         proc_rec: &Arc<ManagedProcess>,
         force: bool,
         terminal_state: ProcessState,
+        reason: Option<TerminationReason>,
     ) -> Result<ProcessStopOutcome, SandboxError> {
         let _guard = proc_rec.stop_lock.lock().await;
         let initial = proc_rec.snapshot_status();
@@ -814,6 +1442,16 @@ impl SandboxProcessManager {
         }
 
         proc_rec.lifecycle_cancel.cancel();
+        proc_rec.stdin_open.store(false, Ordering::Release);
+
+        // Mark pending termination BEFORE sending signals so the reaper task does not race and
+        // overwrite `ResourceLimitExceeded` / `TimedOut` / `Stopped`, while keeping the observable
+        // state `Running` until `stop_process_tree_async` has actually finished killing all PIDs.
+        if let Ok(mut st) = proc_rec.status.lock()
+            && st.state.is_active()
+        {
+            st.pending_termination = Some((terminal_state, reason.clone()));
+        }
 
         #[cfg(windows)]
         if let Ok(mut job_guard) = proc_rec.windows_job.lock()
@@ -843,13 +1481,22 @@ impl SandboxProcessManager {
                 .status
                 .lock()
                 .map_err(|_| SandboxError::Internal("status mutex poisoned".to_string()))?;
+            let pending = st.pending_termination.take();
             if kill_res.remaining_pids.is_empty() {
                 st.tree_cleaned = true;
             }
-            if (st.state.is_active() || st.state == ProcessState::Exited)
+            if let Some((pending_state, pending_reason)) = pending {
+                st.state = pending_state;
+                if let Some(r) = pending_reason {
+                    st.termination_reason = Some(r);
+                }
+            } else if (st.state.is_active() || st.state == ProcessState::Exited)
                 && (kill_res.killed_pids_count > 0 || st.state.is_active())
             {
                 st.state = terminal_state;
+                if let Some(ref r) = reason {
+                    st.termination_reason = Some(r.clone());
+                }
             }
             if st.ended_at_ms.is_none() {
                 st.ended_at_ms = Some(now_ms());
@@ -858,10 +1505,14 @@ impl SandboxProcessManager {
         };
         proc_rec.exit_notify.notify_waiters();
 
-        if kill_res.remaining_pids.is_empty()
-            && let Ok(mut dir_guard) = proc_rec._sandbox_dir.lock()
-        {
-            dir_guard.take();
+        if kill_res.remaining_pids.is_empty() {
+            #[cfg(unix)]
+            if let Some(ref pty) = proc_rec.pty_master {
+                pty.signal_reader_shutdown();
+            }
+            if let Ok(mut dir_guard) = proc_rec._sandbox_dir.lock() {
+                dir_guard.take();
+            }
         }
 
         Ok(ProcessStopOutcome {
@@ -890,7 +1541,13 @@ impl SandboxProcessManager {
         for proc_rec in targets {
             let mgr = self.clone();
             handles.push(tokio::spawn(async move {
-                mgr.stop_internal(&proc_rec, false, ProcessState::Stopped)
+                let reason = TerminationReason {
+                    kind: TerminationKind::UserStopped,
+                    limit_value: 0,
+                    observed_value: 0,
+                    message: "session stopped by caller".to_string(),
+                };
+                mgr.stop_internal(&proc_rec, false, ProcessState::Stopped, Some(reason))
                     .await
             }));
         }
@@ -920,7 +1577,13 @@ impl SandboxProcessManager {
         for proc_rec in targets {
             let mgr = self.clone();
             handles.push(tokio::spawn(async move {
-                mgr.stop_internal(&proc_rec, false, ProcessState::Stopped)
+                let reason = TerminationReason {
+                    kind: TerminationKind::UserStopped,
+                    limit_value: 0,
+                    observed_value: 0,
+                    message: "all sandbox processes stopped by caller".to_string(),
+                };
+                mgr.stop_internal(&proc_rec, false, ProcessState::Stopped, Some(reason))
                     .await
             }));
         }
@@ -979,6 +1642,20 @@ impl SandboxProcessManager {
         table.processes.get(process_id).cloned().ok_or_else(|| {
             SandboxError::ProcessNotFound(format!("unknown process_id '{process_id}'"))
         })
+    }
+
+    fn lookup_for_session(
+        &self,
+        session_key: &str,
+        process_id: &str,
+    ) -> Result<Arc<ManagedProcess>, SandboxError> {
+        let proc_rec = self.lookup(process_id)?;
+        if proc_rec.session_key != session_key {
+            return Err(SandboxError::ProcessNotFound(format!(
+                "process_id '{process_id}' not found in session '{session_key}'"
+            )));
+        }
+        Ok(proc_rec)
     }
 }
 

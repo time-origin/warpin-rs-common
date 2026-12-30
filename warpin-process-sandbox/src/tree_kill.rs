@@ -11,7 +11,10 @@ pub struct TreeKillResult {
 
 #[cfg(unix)]
 mod unix_impl {
-    use std::collections::{BTreeSet, HashMap, VecDeque};
+    #[cfg(not(target_os = "macos"))]
+    use std::collections::HashMap;
+    use std::collections::{BTreeSet, VecDeque};
+    #[cfg(not(target_os = "macos"))]
     use std::process::Command as StdCommand;
     use std::sync::Arc;
     use std::time::{Duration, Instant};
@@ -21,7 +24,7 @@ mod unix_impl {
     use super::TreeKillResult;
 
     /// Converts a positive `u32` PID into a safe `libc::pid_t` (`> 0`, no `i32` wrap to `-1`).
-    fn to_positive_pid_t(pid: u32) -> Option<libc::pid_t> {
+    pub(crate) fn to_positive_pid_t(pid: u32) -> Option<libc::pid_t> {
         if pid == 0 {
             return None;
         }
@@ -30,7 +33,7 @@ mod unix_impl {
     }
 
     /// Converts a safe process-group/kill target (`> 1`, preventing `kill(0)` or `kill(-1)`).
-    fn to_killable_pid_t(pid: u32) -> Option<libc::pid_t> {
+    pub(crate) fn to_killable_pid_t(pid: u32) -> Option<libc::pid_t> {
         let converted = to_positive_pid_t(pid)?;
         (converted > 1).then_some(converted)
     }
@@ -58,7 +61,185 @@ mod unix_impl {
     /// When `root_reaped` is `true`, `root_pid` itself is NOT queried (avoiding any match against
     /// an unrelated process that recycled `root_pid`); only live members still belonging to `pgid`
     /// and their descendants are returned.
+    #[cfg(target_os = "macos")]
     pub fn enumerate_descendant_pids(root_pid: u32, pgid: u32, root_reaped: bool) -> Vec<u32> {
+        use std::mem::size_of;
+
+        fn is_non_zombie_macos(pid: u32) -> bool {
+            let Some(pid_t) = to_positive_pid_t(pid) else {
+                return false;
+            };
+            let mut info: libc::proc_bsdshortinfo = unsafe { std::mem::zeroed() };
+            let expected = size_of::<libc::proc_bsdshortinfo>() as libc::c_int;
+            // SAFETY: `info` is validly sized for `PROC_PIDT_SHORTBSDINFO`.
+            let rc = unsafe {
+                libc::proc_pidinfo(
+                    pid_t,
+                    libc::PROC_PIDT_SHORTBSDINFO,
+                    0,
+                    (&mut info as *mut libc::proc_bsdshortinfo).cast(),
+                    expected,
+                )
+            };
+            rc >= expected && info.pbsi_status != libc::SZOMB
+        }
+
+        fn list_pgrp_pids_macos(pgid_t: libc::pid_t) -> Vec<u32> {
+            let mut cap: usize = 256;
+            loop {
+                let mut buf = vec![0 as libc::pid_t; cap];
+                let bytes = (buf.len() * size_of::<libc::pid_t>()) as libc::c_int;
+                // SAFETY: `buf` is a writable `pid_t` buffer of `bytes` bytes.
+                let count =
+                    unsafe { libc::proc_listpgrppids(pgid_t, buf.as_mut_ptr().cast(), bytes) };
+                if count <= 0 {
+                    return Vec::new();
+                }
+                let n = count as usize;
+                if n >= buf.len() && cap < 16_384 {
+                    cap *= 2;
+                    continue;
+                }
+                return buf
+                    .into_iter()
+                    .take(n.min(cap))
+                    .filter_map(|p| (p > 0).then_some(p as u32))
+                    .collect();
+            }
+        }
+
+        fn list_child_pids_macos(ppid_t: libc::pid_t) -> Vec<u32> {
+            let mut cap: usize = 256;
+            loop {
+                let mut buf = vec![0 as libc::pid_t; cap];
+                let bytes = (buf.len() * size_of::<libc::pid_t>()) as libc::c_int;
+                // SAFETY: `buf` is a writable `pid_t` buffer of `bytes` bytes.
+                let count =
+                    unsafe { libc::proc_listchildpids(ppid_t, buf.as_mut_ptr().cast(), bytes) };
+                if count <= 0 {
+                    return Vec::new();
+                }
+                let n = count as usize;
+                if n >= buf.len() && cap < 16_384 {
+                    cap *= 2;
+                    continue;
+                }
+                return buf
+                    .into_iter()
+                    .take(n.min(cap))
+                    .filter_map(|p| (p > 0).then_some(p as u32))
+                    .collect();
+            }
+        }
+
+        let mut visited = BTreeSet::new();
+        let mut queue = VecDeque::new();
+
+        if !root_reaped && is_non_zombie_macos(root_pid) {
+            visited.insert(root_pid);
+            queue.push_back(root_pid);
+        }
+
+        if let Some(pgid_t) = to_killable_pid_t(pgid) {
+            for member in list_pgrp_pids_macos(pgid_t) {
+                if is_non_zombie_macos(member) && visited.insert(member) {
+                    queue.push_back(member);
+                }
+            }
+        }
+
+        while let Some(current) = queue.pop_front() {
+            if let Some(cur_t) = to_positive_pid_t(current) {
+                for child in list_child_pids_macos(cur_t) {
+                    if is_non_zombie_macos(child) && visited.insert(child) {
+                        queue.push_back(child);
+                    }
+                }
+            }
+        }
+
+        visited.into_iter().collect()
+    }
+
+    #[cfg(target_os = "linux")]
+    pub fn enumerate_descendant_pids(root_pid: u32, pgid: u32, root_reaped: bool) -> Vec<u32> {
+        let Ok(entries) = std::fs::read_dir("/proc") else {
+            return enumerate_descendant_pids_via_ps(root_pid, pgid, root_reaped);
+        };
+
+        let mut children_by_ppid: HashMap<u32, Vec<u32>> = HashMap::new();
+        let mut alive_non_zombie: BTreeSet<u32> = BTreeSet::new();
+        let mut pgid_members: Vec<u32> = Vec::new();
+
+        for entry in entries.flatten() {
+            let Ok(name) = entry.file_name().into_string() else {
+                continue;
+            };
+            let Ok(pid) = name.parse::<u32>() else {
+                continue;
+            };
+            if to_positive_pid_t(pid).is_none() {
+                continue;
+            }
+            let Ok(stat) = std::fs::read_to_string(entry.path().join("stat")) else {
+                continue;
+            };
+            let Some(rparen) = stat.rfind(')') else {
+                continue;
+            };
+            let rest = stat.get(rparen + 1..).unwrap_or("");
+            let mut fields = rest.split_whitespace();
+            let state = fields.next().unwrap_or("");
+            if state == "Z" || state == "X" {
+                continue;
+            }
+            let (Some(ppid_s), Some(pgid_s)) = (fields.next(), fields.next()) else {
+                continue;
+            };
+            let (Ok(ppid), Ok(proc_pgid)) = (ppid_s.parse::<u32>(), pgid_s.parse::<u32>()) else {
+                continue;
+            };
+
+            alive_non_zombie.insert(pid);
+            children_by_ppid.entry(ppid).or_default().push(pid);
+            if to_killable_pid_t(pgid).is_some() && proc_pgid == pgid {
+                pgid_members.push(pid);
+            }
+        }
+
+        let mut visited = BTreeSet::new();
+        let mut queue = VecDeque::new();
+
+        if !root_reaped && alive_non_zombie.contains(&root_pid) {
+            visited.insert(root_pid);
+            queue.push_back(root_pid);
+        }
+        for member in pgid_members {
+            if visited.insert(member) {
+                queue.push_back(member);
+            }
+        }
+
+        while let Some(current) = queue.pop_front() {
+            if let Some(children) = children_by_ppid.get(&current) {
+                for &child in children {
+                    if visited.insert(child) {
+                        queue.push_back(child);
+                    }
+                }
+            }
+        }
+
+        visited.into_iter().collect()
+    }
+
+    #[cfg(not(any(target_os = "macos", target_os = "linux")))]
+    pub fn enumerate_descendant_pids(root_pid: u32, pgid: u32, root_reaped: bool) -> Vec<u32> {
+        enumerate_descendant_pids_via_ps(root_pid, pgid, root_reaped)
+    }
+
+    #[cfg(not(target_os = "macos"))]
+    fn enumerate_descendant_pids_via_ps(root_pid: u32, pgid: u32, root_reaped: bool) -> Vec<u32> {
         let output = match StdCommand::new("ps")
             .args(["-axo", "pid=,ppid=,pgid=,stat="])
             .output()
@@ -325,8 +506,7 @@ mod windows_impl {
                 return Err(format!("SetInformationJobObject failed: {err}"));
             }
 
-            let proc_handle =
-                unsafe { OpenProcess(PROCESS_SET_QUOTA | PROCESS_TERMINATE, 0, pid) };
+            let proc_handle = unsafe { OpenProcess(PROCESS_SET_QUOTA | PROCESS_TERMINATE, 0, pid) };
             if proc_handle == 0 {
                 let err = std::io::Error::last_os_error();
                 unsafe {
@@ -496,6 +676,8 @@ pub use unix_impl::{
     configure_isolated_process_group, enumerate_descendant_pids, is_pid_alive,
     kill_process_tree_sync, stop_process_tree_async,
 };
+#[cfg(unix)]
+pub(crate) use unix_impl::{to_killable_pid_t, to_positive_pid_t};
 
 #[cfg(windows)]
 pub use windows_impl::{

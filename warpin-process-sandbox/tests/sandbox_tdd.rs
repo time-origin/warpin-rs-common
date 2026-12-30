@@ -6,8 +6,10 @@ use tokio::net::TcpListener;
 use tokio_util::sync::CancellationToken;
 use warpin_process_sandbox::{
     ERR_CONCURRENCY_LIMIT_EXCEEDED, ERR_NON_LOOPBACK_PROBE_FORBIDDEN, ERR_PROBE_PROCESS_EXITED,
-    IsolationMode, LogStreamFilter, ProcessState, ReadyProbeSpec, SandboxLimits,
-    SandboxProcessManager, SandboxSpawnSpec, is_pid_alive,
+    ERR_PROCESS_NOT_FOUND, ERR_STDIN_CLOSED, ERR_STDIN_DISABLED, ERR_STDIN_PAYLOAD_TOO_LARGE,
+    ERR_UNSUPPORTED_FOR_PIPE, IsolationMode, LogStream, LogStreamFilter, MAX_STDIN_WRITE_BYTES,
+    ProcessState, PtySize, ReadyProbeSpec, SandboxLimits, SandboxProcessManager, SandboxSpawnSpec,
+    TerminalMode, TerminationKind, is_pid_alive,
 };
 
 #[cfg(unix)]
@@ -31,6 +33,7 @@ async fn grandchild_tree_kill_and_descendant_pids_within_two_seconds() {
             isolated_home: false,
             extra_deny_write_paths: Vec::new(),
             max_lifetime_secs: None,
+            ..SandboxSpawnSpec::default()
         })
         .await
         .unwrap();
@@ -116,6 +119,7 @@ async fn drop_manager_cleans_up_active_process_groups() {
                 isolated_home: false,
                 extra_deny_write_paths: Vec::new(),
                 max_lifetime_secs: None,
+                ..SandboxSpawnSpec::default()
             })
             .await
             .unwrap();
@@ -186,6 +190,7 @@ async fn live_process_ring_buffer_overflow_cjk_is_utf8_safe() {
             isolated_home: false,
             extra_deny_write_paths: Vec::new(),
             max_lifetime_secs: None,
+            ..SandboxSpawnSpec::default()
         })
         .await
         .unwrap();
@@ -228,7 +233,10 @@ async fn live_process_ring_buffer_overflow_cjk_is_utf8_safe() {
         cursor = Some(slice.next_cursor);
     }
 
-    assert!(dropped > 0, "expected >2 MiB output to overflow ring buffer");
+    assert!(
+        dropped > 0,
+        "expected >2 MiB output to overflow ring buffer"
+    );
     assert!(total_entries > 0);
 }
 
@@ -262,6 +270,7 @@ async fn ready_probes_http_tcp_logregex_exitzero_early_exit_and_ssrf_rejection()
             isolated_home: false,
             extra_deny_write_paths: Vec::new(),
             max_lifetime_secs: None,
+            ..SandboxSpawnSpec::default()
         })
         .await
         .unwrap();
@@ -340,16 +349,14 @@ async fn ready_probes_http_tcp_logregex_exitzero_early_exit_and_ssrf_rejection()
             session_key: "sess-probes".into(),
             workdir: tmp.path().to_path_buf(),
             program: "/bin/sh".into(),
-            args: vec![
-                "-c".into(),
-                "echo 'FATAL_BOOT_ERROR_42' >&2; exit 7".into(),
-            ],
+            args: vec!["-c".into(), "echo 'FATAL_BOOT_ERROR_42' >&2; exit 7".into()],
             env: BTreeMap::new(),
             allocate_port: false,
             isolation_mode: IsolationMode::StandardProcessGroup,
             isolated_home: false,
             extra_deny_write_paths: Vec::new(),
             max_lifetime_secs: None,
+            ..SandboxSpawnSpec::default()
         })
         .await
         .unwrap();
@@ -374,7 +381,9 @@ async fn ready_probes_http_tcp_logregex_exitzero_early_exit_and_ssrf_rejection()
         started.elapsed()
     );
     assert!(
-        err.tail_logs().unwrap_or("").contains("FATAL_BOOT_ERROR_42"),
+        err.tail_logs()
+            .unwrap_or("")
+            .contains("FATAL_BOOT_ERROR_42"),
         "tail logs missing crash diagnostic: {:?}",
         err.tail_logs()
     );
@@ -395,6 +404,7 @@ async fn ready_probes_http_tcp_logregex_exitzero_early_exit_and_ssrf_rejection()
             isolated_home: false,
             extra_deny_write_paths: Vec::new(),
             max_lifetime_secs: None,
+            ..SandboxSpawnSpec::default()
         })
         .await
         .unwrap();
@@ -432,6 +442,7 @@ async fn concurrency_cap_rejects_fifth_process_and_enforces_hard_cap() {
                 isolated_home: false,
                 extra_deny_write_paths: Vec::new(),
                 max_lifetime_secs: None,
+                ..SandboxSpawnSpec::default()
             })
             .await
             .unwrap();
@@ -451,6 +462,7 @@ async fn concurrency_cap_rejects_fifth_process_and_enforces_hard_cap() {
             isolated_home: false,
             extra_deny_write_paths: Vec::new(),
             max_lifetime_secs: None,
+            ..SandboxSpawnSpec::default()
         })
         .await
         .unwrap_err();
@@ -505,6 +517,7 @@ async fn macos_seatbelt_allows_workdir_and_denies_protected_directory() {
             isolated_home: false,
             extra_deny_write_paths: vec![denied_dir.clone()],
             max_lifetime_secs: None,
+            ..SandboxSpawnSpec::default()
         })
         .await
         .unwrap();
@@ -543,6 +556,7 @@ async fn macos_seatbelt_allows_workdir_and_denies_protected_directory() {
             isolated_home: false,
             extra_deny_write_paths: vec![denied_dir.clone()],
             max_lifetime_secs: None,
+            ..SandboxSpawnSpec::default()
         })
         .await
         .unwrap();
@@ -585,6 +599,7 @@ async fn sigterm_trapping_process_tree_escalates_to_sigkill_within_two_seconds()
             isolated_home: false,
             extra_deny_write_paths: Vec::new(),
             max_lifetime_secs: None,
+            ..SandboxSpawnSpec::default()
         })
         .await
         .unwrap();
@@ -647,6 +662,7 @@ async fn stream_filter_and_probe_cancellation_work_cleanly() {
             isolated_home: true,
             extra_deny_write_paths: Vec::new(),
             max_lifetime_secs: None,
+            ..SandboxSpawnSpec::default()
         })
         .await
         .unwrap();
@@ -715,6 +731,7 @@ async fn parallel_starts_enforce_concurrency_cap_without_toctou_race() {
                 isolated_home: false,
                 extra_deny_write_paths: Vec::new(),
                 max_lifetime_secs: None,
+                ..SandboxSpawnSpec::default()
             })
             .await
         });
@@ -729,7 +746,10 @@ async fn parallel_starts_enforce_concurrency_cap_without_toctou_race() {
             Err(other) => panic!("unexpected start error: {other}"),
         }
     }
-    assert_eq!(ok_count, 4, "exact concurrency cap must hold under parallel starts");
+    assert_eq!(
+        ok_count, 4,
+        "exact concurrency cap must hold under parallel starts"
+    );
     assert_eq!(cap_err_count, 8);
 
     let stopped = mgr.stop_session("sess-parallel").await;
@@ -758,6 +778,7 @@ async fn early_parent_exit_orphan_grandchild_is_reaped_and_repeated_stop_is_idem
             isolated_home: false,
             extra_deny_write_paths: Vec::new(),
             max_lifetime_secs: None,
+            ..SandboxSpawnSpec::default()
         })
         .await
         .unwrap();
@@ -785,7 +806,10 @@ async fn early_parent_exit_orphan_grandchild_is_reaped_and_repeated_stop_is_idem
 
     // Wait briefly so parent `sh` finishes exiting and is reaped.
     tokio::time::sleep(Duration::from_millis(120)).await;
-    assert!(is_pid_alive(orphan_pid), "orphan grandchild should still be running");
+    assert!(
+        is_pid_alive(orphan_pid),
+        "orphan grandchild should still be running"
+    );
 
     // stop_session MUST still find and terminate the uncleaned PGID orphan!
     let outcomes = mgr.stop_session("sess-orphan").await;
@@ -793,11 +817,917 @@ async fn early_parent_exit_orphan_grandchild_is_reaped_and_repeated_stop_is_idem
     assert!(outcomes[0].stopped);
 
     tokio::time::sleep(Duration::from_millis(50)).await;
-    assert!(!is_pid_alive(orphan_pid), "orphan grandchild leaked after stop_session");
+    assert!(
+        !is_pid_alive(orphan_pid),
+        "orphan grandchild leaked after stop_session"
+    );
 
     // Calling stop(..., true) and descendant_pids() after tree cleanup must short-circuit safely.
     let second_stop = mgr.stop(&handle.process_id, true).await.unwrap();
     assert!(second_stop.stopped);
     assert_eq!(second_stop.killed_pids_count, 0);
     assert!(mgr.descendant_pids(&handle.process_id).unwrap().is_empty());
+}
+
+#[cfg(unix)]
+fn python3_program() -> String {
+    if std::path::Path::new("/usr/bin/python3").exists() {
+        "/usr/bin/python3".to_string()
+    } else {
+        "python3".to_string()
+    }
+}
+
+#[cfg(unix)]
+async fn wait_for_terminal_state(
+    mgr: &SandboxProcessManager,
+    process_id: &str,
+    timeout: Duration,
+) -> warpin_process_sandbox::ProcessSummary {
+    let deadline = Instant::now() + timeout;
+    loop {
+        let summary = mgr.get(process_id).expect("process summary should exist");
+        if !summary.state.is_active() {
+            return summary;
+        }
+        assert!(
+            Instant::now() < deadline,
+            "process '{process_id}' stayed Running past {timeout:?}: {summary:?}"
+        );
+        tokio::time::sleep(Duration::from_millis(25)).await;
+    }
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn pipe_stdin_write_eof_validation_and_readonly_screen_summary() {
+    let tmp = tempfile::tempdir().unwrap();
+    let mgr = SandboxProcessManager::default();
+
+    // 1. Pipe process with enable_stdin = true computes sum from piped stdin upon EOF.
+    let sum_proc = mgr
+        .start(SandboxSpawnSpec {
+            session_key: "sess-stdin".into(),
+            workdir: tmp.path().to_path_buf(),
+            program: python3_program(),
+            args: vec![
+                "-u".into(),
+                "-c".into(),
+                "import sys; nums = [int(x) for x in sys.stdin.read().split()]; print(f'\\x1b[32mSUM={sum(nums)}\\x1b[0m')".into(),
+            ],
+            enable_stdin: true,
+            ..SandboxSpawnSpec::default()
+        })
+        .await
+        .unwrap();
+
+    assert_eq!(sum_proc.terminal_mode, TerminalMode::Pipe);
+    assert!(sum_proc.stdin_open);
+
+    // Cross-session isolation must reject mismatched session_key on all 4 new methods.
+    assert_eq!(
+        mgr.write_stdin("wrong-sess", &sum_proc.process_id, b"1\n", false)
+            .await
+            .unwrap_err()
+            .code(),
+        ERR_PROCESS_NOT_FOUND
+    );
+    assert_eq!(
+        mgr.resize_pty("wrong-sess", &sum_proc.process_id, 80, 24)
+            .await
+            .unwrap_err()
+            .code(),
+        ERR_PROCESS_NOT_FOUND
+    );
+    assert_eq!(
+        mgr.read_terminal_screen("wrong-sess", &sum_proc.process_id)
+            .await
+            .unwrap_err()
+            .code(),
+        ERR_PROCESS_NOT_FOUND
+    );
+    assert_eq!(
+        mgr.read_metrics("wrong-sess", &sum_proc.process_id)
+            .await
+            .unwrap_err()
+            .code(),
+        ERR_PROCESS_NOT_FOUND
+    );
+
+    // Oversized write (> 64 KiB) rejected cleanly before touching stdin.
+    let too_big = vec![b'a'; MAX_STDIN_WRITE_BYTES + 1];
+    assert_eq!(
+        mgr.write_stdin("sess-stdin", &sum_proc.process_id, &too_big, false)
+            .await
+            .unwrap_err()
+            .code(),
+        ERR_STDIN_PAYLOAD_TOO_LARGE
+    );
+
+    // resize_pty on Pipe process returns structured ERR_UNSUPPORTED_FOR_PIPE.
+    assert_eq!(
+        mgr.resize_pty("sess-stdin", &sum_proc.process_id, 100, 30)
+            .await
+            .unwrap_err()
+            .code(),
+        ERR_UNSUPPORTED_FOR_PIPE
+    );
+
+    // Stream two chunks and close stdin (EOF).
+    let w1 = mgr
+        .write_stdin("sess-stdin", &sum_proc.process_id, b"10\n20\n", false)
+        .await
+        .unwrap();
+    assert_eq!(w1.bytes_written, 6);
+    assert!(w1.stdin_open);
+    assert!(!w1.closed_stdin);
+
+    let w2 = mgr
+        .write_stdin("sess-stdin", &sum_proc.process_id, b"12\n", true)
+        .await
+        .unwrap();
+    assert_eq!(w2.bytes_written, 3);
+    assert!(!w2.stdin_open);
+    assert!(w2.closed_stdin);
+
+    // Writing after EOF must fail with ERR_STDIN_CLOSED.
+    assert_eq!(
+        mgr.write_stdin("sess-stdin", &sum_proc.process_id, b"99\n", false)
+            .await
+            .unwrap_err()
+            .code(),
+        ERR_STDIN_CLOSED
+    );
+
+    let ready = mgr
+        .wait_ready(
+            &sum_proc.process_id,
+            ReadyProbeSpec::ExitZero,
+            5_000,
+            CancellationToken::new(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(ready.exit_code, Some(0));
+
+    // Read-only Pipe screen summary must strip ANSI escape codes while preserving ansi_lines.
+    let screen = mgr
+        .read_terminal_screen("sess-stdin", &sum_proc.process_id)
+        .await
+        .unwrap();
+    assert_eq!(screen.terminal_mode, TerminalMode::Pipe);
+    assert!(!screen.alternate_screen);
+    assert!(
+        screen.plain_text.contains("SUM=42"),
+        "expected ANSI-stripped SUM=42, got: {:?}",
+        screen.plain_text
+    );
+    assert!(
+        !screen.plain_text.contains('\x1b'),
+        "plain_text should not retain ANSI escapes: {:?}",
+        screen.plain_text
+    );
+    assert!(
+        screen.ansi_lines.iter().any(|l| l.contains("\x1b[32m")),
+        "ansi_lines should preserve original ANSI formatting: {:?}",
+        screen.ansi_lines
+    );
+
+    let summary = mgr.get(&sum_proc.process_id).unwrap();
+    assert!(!summary.stdin_open);
+    assert_eq!(summary.state, ProcessState::Exited);
+    assert_eq!(
+        summary.termination_reason.as_ref().map(|r| r.kind),
+        Some(TerminationKind::NormalExit)
+    );
+
+    // 2. Pipe process with default enable_stdin = false must reject write_stdin with ERR_STDIN_DISABLED.
+    let no_stdin = mgr
+        .start(SandboxSpawnSpec {
+            session_key: "sess-stdin".into(),
+            workdir: tmp.path().to_path_buf(),
+            program: "/bin/sleep".into(),
+            args: vec!["10".into()],
+            ..SandboxSpawnSpec::default()
+        })
+        .await
+        .unwrap();
+    assert!(!no_stdin.stdin_open);
+    assert_eq!(
+        mgr.write_stdin("sess-stdin", &no_stdin.process_id, b"hi\n", false)
+            .await
+            .unwrap_err()
+            .code(),
+        ERR_STDIN_DISABLED
+    );
+    mgr.stop(&no_stdin.process_id, true).await.unwrap();
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn pty_interactive_vt100_redraws_resize_sigwinch_ctrl_c_and_eot() {
+    let tmp = tempfile::tempdir().unwrap();
+    let mgr = SandboxProcessManager::default();
+
+    // Interactive TUI Python script:
+    // - Enters alternate screen, draws initial frame with SCORE: 10 and terminal size
+    // - On SIGWINCH, redraws row 2 with RESIZED=<cols>x<rows>
+    // - On receiving line 'inc', redraws row 1 with SCORE: 42
+    // - On SIGINT (Ctrl+C), prints BYE_SIGINT and exits cleanly with code 0
+    let tui_script = r#"
+import os, signal, sys
+
+state = {"score": 10}
+
+def draw(tag="INIT"):
+    sz = os.get_terminal_size(0)
+    sys.stdout.write(
+        f"\x1b[2J\x1b[1;1HSCORE: {state['score']}\x1b[2;1HSIZE={sz.columns}x{sz.lines} TAG={tag}\x1b[3;1HREADY\n"
+    )
+    sys.stdout.flush()
+
+def on_winch(signum, frame):
+    draw("WINCH")
+
+def on_int(signum, frame):
+    sys.stdout.write("\x1b[?1049lBYE_SIGINT\n")
+    sys.stdout.flush()
+    sys.exit(0)
+
+signal.signal(signal.SIGWINCH, on_winch)
+signal.signal(signal.SIGINT, on_int)
+
+sys.stdout.write("\x1b[?1049h")
+draw("INIT")
+
+while True:
+    try:
+        line = sys.stdin.readline()
+    except KeyboardInterrupt:
+        on_int(signal.SIGINT, None)
+    if not line:
+        break
+    if line.strip() == "inc":
+        state["score"] = 42
+        draw("INC")
+"#;
+
+    let handle = mgr
+        .start(SandboxSpawnSpec {
+            session_key: "sess-pty".into(),
+            workdir: tmp.path().to_path_buf(),
+            program: python3_program(),
+            args: vec!["-u".into(), "-c".into(), tui_script.into()],
+            terminal_mode: TerminalMode::Pty { cols: 60, rows: 16 },
+            ..SandboxSpawnSpec::default()
+        })
+        .await
+        .unwrap();
+
+    assert_eq!(
+        handle.terminal_mode,
+        TerminalMode::Pty { cols: 60, rows: 16 }
+    );
+    assert!(handle.stdin_open);
+
+    // Wait for initial render via vt100 screen.
+    let deadline = Instant::now() + Duration::from_secs(5);
+    let initial_screen = loop {
+        let snap = mgr
+            .read_terminal_screen("sess-pty", &handle.process_id)
+            .await
+            .unwrap();
+        if snap.plain_text.contains("SCORE: 10") && snap.plain_text.contains("SIZE=60x16") {
+            break snap;
+        }
+        assert!(
+            Instant::now() < deadline,
+            "timed out waiting for initial PTY render: {snap:?}"
+        );
+        tokio::time::sleep(Duration::from_millis(25)).await;
+    };
+    assert!(initial_screen.alternate_screen);
+    assert_eq!(initial_screen.cols, 60);
+    assert_eq!(initial_screen.rows, 16);
+    assert_eq!(initial_screen.lines.len(), 16);
+    assert_eq!(initial_screen.ansi_lines.len(), 16);
+
+    // Verify PTY stream also flows into RingLogBuffer tagged as LogStream::Pty.
+    let pty_logs = mgr
+        .read_logs(&handle.process_id, None, None, LogStreamFilter::Pty)
+        .unwrap();
+    assert!(!pty_logs.entries.is_empty());
+    assert!(pty_logs.entries.iter().all(|e| e.stream == LogStream::Pty));
+
+    // Send interactive command and verify in-place vt100 redraw.
+    mgr.write_stdin("sess-pty", &handle.process_id, b"inc\n", false)
+        .await
+        .unwrap();
+    let deadline = Instant::now() + Duration::from_secs(5);
+    loop {
+        let snap = mgr
+            .read_terminal_screen("sess-pty", &handle.process_id)
+            .await
+            .unwrap();
+        if snap.plain_text.contains("SCORE: 42") && snap.plain_text.contains("TAG=INC") {
+            assert!(!snap.plain_text.contains("SCORE: 10"));
+            break;
+        }
+        assert!(
+            Instant::now() < deadline,
+            "timed out waiting for PTY redraw: {snap:?}"
+        );
+        tokio::time::sleep(Duration::from_millis(25)).await;
+    }
+
+    // Resize PTY and verify clamping + TIOCSWINSZ + SIGWINCH delivery + vt100 resize.
+    let resized = mgr
+        .resize_pty("sess-pty", &handle.process_id, 100, 30)
+        .await
+        .unwrap();
+    assert_eq!(
+        resized,
+        PtySize {
+            cols: 100,
+            rows: 30
+        }
+    );
+    assert_eq!(
+        mgr.get(&handle.process_id).unwrap().terminal_mode,
+        TerminalMode::Pty {
+            cols: 100,
+            rows: 30
+        }
+    );
+
+    let deadline = Instant::now() + Duration::from_secs(5);
+    loop {
+        let snap = mgr
+            .read_terminal_screen("sess-pty", &handle.process_id)
+            .await
+            .unwrap();
+        if snap.cols == 100
+            && snap.rows == 30
+            && snap.plain_text.contains("SIZE=100x30")
+            && snap.plain_text.contains("TAG=WINCH")
+        {
+            break;
+        }
+        assert!(
+            Instant::now() < deadline,
+            "timed out waiting for SIGWINCH redraw: {snap:?}"
+        );
+        tokio::time::sleep(Duration::from_millis(25)).await;
+    }
+
+    // Send Ctrl+C (\x03) and verify child receives SIGINT and exits cleanly.
+    mgr.write_stdin("sess-pty", &handle.process_id, b"\x03", false)
+        .await
+        .unwrap();
+
+    let final_summary =
+        wait_for_terminal_state(&mgr, &handle.process_id, Duration::from_secs(5)).await;
+    assert_eq!(final_summary.state, ProcessState::Exited);
+    assert_eq!(final_summary.exit_code, Some(0));
+    assert!(!final_summary.stdin_open);
+
+    tokio::time::sleep(Duration::from_millis(60)).await;
+    let final_screen = mgr
+        .read_terminal_screen("sess-pty", &handle.process_id)
+        .await
+        .unwrap();
+    assert!(!final_screen.alternate_screen);
+    assert!(
+        final_screen.plain_text.contains("BYE_SIGINT"),
+        "expected BYE_SIGINT on main screen: {:?}",
+        final_screen.plain_text
+    );
+    assert!(!is_pid_alive(handle.pid));
+
+    // Verify PTY close_stdin = true sends EOT (\x04) cleanly.
+    let eot_proc = mgr
+        .start(SandboxSpawnSpec {
+            session_key: "sess-pty".into(),
+            workdir: tmp.path().to_path_buf(),
+            program: python3_program(),
+            args: vec![
+                "-u".into(),
+                "-c".into(),
+                "import sys; data = sys.stdin.read(); print('EOT_LEN=' + str(len(data.strip())))"
+                    .into(),
+            ],
+            terminal_mode: TerminalMode::pty_default(),
+            ..SandboxSpawnSpec::default()
+        })
+        .await
+        .unwrap();
+
+    tokio::time::sleep(Duration::from_millis(120)).await;
+    let w = mgr
+        .write_stdin("sess-pty", &eot_proc.process_id, b"hello\n", true)
+        .await
+        .unwrap();
+    assert!(w.closed_stdin);
+    assert!(!w.stdin_open);
+
+    let eot_exit = mgr
+        .wait_ready(
+            &eot_proc.process_id,
+            ReadyProbeSpec::ExitZero,
+            5_000,
+            CancellationToken::new(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(eot_exit.exit_code, Some(0));
+    let eot_screen = mgr
+        .read_terminal_screen("sess-pty", &eot_proc.process_id)
+        .await
+        .unwrap();
+    assert!(
+        eot_screen.plain_text.contains("EOT_LEN=5"),
+        "expected EOT_LEN=5 in PTY screen: {:?}",
+        eot_screen.plain_text
+    );
+}
+
+#[cfg(target_os = "macos")]
+#[tokio::test]
+async fn macos_seatbelt_is_compatible_with_pty_mode() {
+    let tmp = tempfile::tempdir().unwrap();
+    let workdir = tmp.path().join("workspace");
+    let denied_dir = tmp.path().join("denied");
+    std::fs::create_dir_all(&workdir).unwrap();
+    std::fs::create_dir_all(&denied_dir).unwrap();
+
+    let mgr = SandboxProcessManager::default();
+    let denied_file = denied_dir.join("blocked.txt");
+
+    let handle = mgr
+        .start(SandboxSpawnSpec {
+            session_key: "sess-pty-seatbelt".into(),
+            workdir: workdir.clone(),
+            program: "/bin/sh".into(),
+            args: vec![
+                "-c".into(),
+                format!(
+                    "tty >/dev/null && echo ok > allowed.txt && (echo bad > '{}' 2>/dev/null && echo BREACH || echo DENIED_OK)",
+                    denied_file.display()
+                ),
+            ],
+            isolation_mode: IsolationMode::StrictSeatbeltMacOs,
+            extra_deny_write_paths: vec![denied_dir.clone()],
+            terminal_mode: TerminalMode::pty_default(),
+            ..SandboxSpawnSpec::default()
+        })
+        .await
+        .unwrap();
+
+    let ready = mgr
+        .wait_ready(
+            &handle.process_id,
+            ReadyProbeSpec::ExitZero,
+            5_000,
+            CancellationToken::new(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(ready.exit_code, Some(0));
+    assert!(workdir.join("allowed.txt").exists());
+    assert!(!denied_file.exists());
+
+    let screen = mgr
+        .read_terminal_screen("sess-pty-seatbelt", &handle.process_id)
+        .await
+        .unwrap();
+    assert!(
+        screen.plain_text.contains("DENIED_OK"),
+        "expected DENIED_OK in Seatbelt PTY screen: {:?}",
+        screen.plain_text
+    );
+}
+
+#[cfg(any(target_os = "macos", target_os = "linux"))]
+#[tokio::test]
+async fn memory_circuit_breaker_terminates_tree_with_zero_orphans() {
+    let tmp = tempfile::tempdir().unwrap();
+    let mgr = SandboxProcessManager::default();
+
+    // Spawn a process with a background sleep grandchild and allocate ~80 MiB of touched RAM.
+    let script = r#"
+import subprocess, time
+child = subprocess.Popen(["/bin/sleep", "60"])
+print(f"MEM_CHILD={child.pid}", flush=True)
+buf = bytearray(80 * 1024 * 1024)
+for i in range(0, len(buf), 4096):
+    buf[i] = 1
+print("ALLOC_DONE", flush=True)
+time.sleep(30)
+"#;
+
+    let handle = mgr
+        .start(SandboxSpawnSpec {
+            session_key: "sess-mem".into(),
+            workdir: tmp.path().to_path_buf(),
+            program: python3_program(),
+            args: vec!["-u".into(), "-c".into(), script.into()],
+            max_memory_mb: Some(32),
+            ..SandboxSpawnSpec::default()
+        })
+        .await
+        .unwrap();
+
+    // Wait briefly until grandchild PID is logged (or circuit breaker already tripped).
+    let mut grandchild_pid: Option<u32> = None;
+    let wait_started = Instant::now();
+    let summary = loop {
+        if grandchild_pid.is_none()
+            && let Ok(logs) = mgr.read_logs(&handle.process_id, None, None, LogStreamFilter::Stdout)
+        {
+            for e in logs.entries {
+                if let Some(rest) = e.text.trim().strip_prefix("MEM_CHILD=") {
+                    grandchild_pid = rest.parse::<u32>().ok();
+                }
+            }
+        }
+        let s = mgr.get(&handle.process_id).unwrap();
+        if !s.state.is_active() {
+            break s;
+        }
+        assert!(
+            wait_started.elapsed() <= Duration::from_secs(2),
+            "memory circuit breaker exceeded 2s budget: {s:?}"
+        );
+        tokio::time::sleep(Duration::from_millis(25)).await;
+    };
+
+    assert_eq!(summary.state, ProcessState::ResourceLimitExceeded);
+    assert!(
+        wait_started.elapsed() <= Duration::from_secs(2),
+        "memory circuit breaker took {:?} (> 2s)",
+        wait_started.elapsed()
+    );
+    let reason = summary
+        .termination_reason
+        .as_ref()
+        .expect("termination_reason must be recorded");
+    assert_eq!(reason.kind, TerminationKind::MemoryLimitExceeded);
+    assert_eq!(reason.limit_value, 32 * 1024 * 1024);
+    assert!(
+        reason.observed_value > reason.limit_value,
+        "observed RSS {} must exceed limit {}",
+        reason.observed_value,
+        reason.limit_value
+    );
+
+    let metrics = mgr
+        .read_metrics("sess-mem", &handle.process_id)
+        .await
+        .unwrap();
+    assert_eq!(metrics.state, ProcessState::ResourceLimitExceeded);
+    assert_eq!(metrics.limits.max_memory_mb, 32);
+    assert!(metrics.usage.peak_rss_bytes > 32 * 1024 * 1024);
+    assert_eq!(
+        metrics.termination_reason.as_ref().map(|r| r.kind),
+        Some(TerminationKind::MemoryLimitExceeded)
+    );
+
+    tokio::time::sleep(Duration::from_millis(60)).await;
+    assert!(
+        !is_pid_alive(handle.pid),
+        "root PID still alive after memory kill"
+    );
+    if let Some(gc) = grandchild_pid {
+        assert!(
+            !is_pid_alive(gc),
+            "grandchild PID {gc} leaked after memory circuit breaker"
+        );
+    }
+    assert!(mgr.descendant_pids(&handle.process_id).unwrap().is_empty());
+}
+
+#[cfg(any(target_os = "macos", target_os = "linux"))]
+#[tokio::test]
+async fn cpu_time_circuit_breaker_terminates_spinner_within_two_seconds_of_limit() {
+    let tmp = tempfile::tempdir().unwrap();
+    let mgr = SandboxProcessManager::default();
+
+    let started = Instant::now();
+    let handle = mgr
+        .start(SandboxSpawnSpec {
+            session_key: "sess-cpu".into(),
+            workdir: tmp.path().to_path_buf(),
+            program: python3_program(),
+            args: vec![
+                "-c".into(),
+                "x = 0\nwhile True:\n    x = (x + 1) & 0xFFFF".into(),
+            ],
+            max_cpu_time_secs: Some(1),
+            ..SandboxSpawnSpec::default()
+        })
+        .await
+        .unwrap();
+
+    let summary = wait_for_terminal_state(&mgr, &handle.process_id, Duration::from_secs(6)).await;
+    let total_elapsed = started.elapsed();
+
+    assert_eq!(summary.state, ProcessState::ResourceLimitExceeded);
+    let reason = summary
+        .termination_reason
+        .as_ref()
+        .expect("termination_reason must be recorded");
+    assert_eq!(reason.kind, TerminationKind::CpuTimeLimitExceeded);
+    assert_eq!(reason.limit_value, 1_000);
+    assert!(reason.observed_value > 1_000);
+    assert!(
+        total_elapsed <= Duration::from_secs(4),
+        "expected 1s CPU limit to trip and kill quickly, took {total_elapsed:?}"
+    );
+
+    let metrics = mgr
+        .read_metrics("sess-cpu", &handle.process_id)
+        .await
+        .unwrap();
+    assert!(metrics.usage.cpu_time_ms > 1_000);
+    assert_eq!(metrics.limits.max_cpu_time_secs, 1);
+
+    tokio::time::sleep(Duration::from_millis(60)).await;
+    assert!(!is_pid_alive(handle.pid));
+    assert!(mgr.descendant_pids(&handle.process_id).unwrap().is_empty());
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn tree_process_count_circuit_breaker_terminates_fork_burst_with_zero_orphans() {
+    let tmp = tempfile::tempdir().unwrap();
+    let mgr = SandboxProcessManager::default();
+
+    let started = Instant::now();
+    let handle = mgr
+        .start(SandboxSpawnSpec {
+            session_key: "sess-fork".into(),
+            workdir: tmp.path().to_path_buf(),
+            program: "/bin/sh".into(),
+            args: vec![
+                "-c".into(),
+                "for i in 1 2 3 4 5 6 7 8; do sleep 60 & echo FORK_PID=$!; done; wait".into(),
+            ],
+            max_tree_processes: Some(4),
+            ..SandboxSpawnSpec::default()
+        })
+        .await
+        .unwrap();
+
+    let summary = wait_for_terminal_state(&mgr, &handle.process_id, Duration::from_secs(2)).await;
+    let elapsed = started.elapsed();
+
+    assert_eq!(summary.state, ProcessState::ResourceLimitExceeded);
+    let reason = summary
+        .termination_reason
+        .as_ref()
+        .expect("termination_reason must be recorded");
+    assert_eq!(reason.kind, TerminationKind::TreeProcessLimitExceeded);
+    assert_eq!(reason.limit_value, 4);
+    assert!(
+        reason.observed_value > 4,
+        "observed process count {} should exceed 4",
+        reason.observed_value
+    );
+    assert!(
+        elapsed <= Duration::from_secs(2),
+        "tree process circuit breaker exceeded 2s budget: {elapsed:?}"
+    );
+
+    tokio::time::sleep(Duration::from_millis(80)).await;
+    assert!(
+        !is_pid_alive(handle.pid),
+        "root PID still alive after fork kill"
+    );
+    assert!(mgr.descendant_pids(&handle.process_id).unwrap().is_empty());
+
+    let logs = mgr
+        .read_logs(&handle.process_id, None, None, LogStreamFilter::Stdout)
+        .unwrap();
+    for entry in logs.entries {
+        if let Some(pid_s) = entry.text.trim().strip_prefix("FORK_PID=")
+            && let Ok(child_pid) = pid_s.parse::<u32>()
+        {
+            assert!(
+                !is_pid_alive(child_pid),
+                "forked child PID {child_pid} leaked after TreeProcessLimitExceeded"
+            );
+        }
+    }
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn resource_limits_hard_caps_and_read_metrics_are_non_bypassable() {
+    let tmp = tempfile::tempdir().unwrap();
+    let mgr = SandboxProcessManager::new(SandboxLimits {
+        max_memory_mb: 99_999,
+        max_cpu_time_secs: 99_999,
+        max_tree_processes: 999,
+        ..SandboxLimits::default()
+    });
+    assert_eq!(mgr.limits().max_memory_mb, 8192);
+    assert_eq!(mgr.limits().max_cpu_time_secs, 3600);
+    assert_eq!(mgr.limits().max_tree_processes, 128);
+
+    // Lower manager limits cannot be bypassed by higher per-spawn overrides.
+    let tight = SandboxProcessManager::new(SandboxLimits {
+        max_memory_mb: 512,
+        max_cpu_time_secs: 60,
+        max_tree_processes: 8,
+        ..SandboxLimits::default()
+    });
+    let handle = tight
+        .start(SandboxSpawnSpec {
+            session_key: "sess-metrics".into(),
+            workdir: tmp.path().to_path_buf(),
+            program: "/bin/sleep".into(),
+            args: vec!["10".into()],
+            max_memory_mb: Some(4096),
+            max_cpu_time_secs: Some(1800),
+            max_tree_processes: Some(64),
+            ..SandboxSpawnSpec::default()
+        })
+        .await
+        .unwrap();
+
+    let snap = tight
+        .read_metrics("sess-metrics", &handle.process_id)
+        .await
+        .unwrap();
+    assert_eq!(snap.limits.max_memory_mb, 512);
+    assert_eq!(snap.limits.max_cpu_time_secs, 60);
+    assert_eq!(snap.limits.max_tree_processes, 8);
+    assert!(snap.usage.process_count >= 1);
+    #[cfg(any(target_os = "macos", target_os = "linux"))]
+    assert!(snap.usage.rss_bytes > 0);
+
+    let summary = tight.get(&handle.process_id).unwrap();
+    assert!(summary.resource_usage.is_some());
+    assert_eq!(summary.terminal_mode, TerminalMode::Pipe);
+    assert!(!summary.stdin_open);
+
+    tight.stop(&handle.process_id, true).await.unwrap();
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn pty_preserves_isolated_pgid_fd_cloexec_and_sub_2s_grandchild_cleanup() {
+    let tmp = tempfile::tempdir().unwrap();
+    let mgr = SandboxProcessManager::default();
+
+    // Verify inside PTY child:
+    // 1) PGID == PID and SID == PID (isolated process group + new session via setsid)
+    // 2) Only standard fds 0/1/2 (plus python's own internal fds, zero leaked PTY master fd)
+    // 3) Spawn a SIGTERM-trapping grandchild `sleep 60` and verify mgr.stop() cleans all <= 2s
+    let script = r#"
+import os, signal, subprocess, sys, time
+signal.signal(signal.SIGTERM, signal.SIG_IGN)
+pid = os.getpid()
+pgid = os.getpgrp()
+sid = os.getsid(0)
+is_tty = os.isatty(0) and os.isatty(1)
+# Check that no unexpected extra TTY master descriptors leaked into low fd slots 3..16
+leaked = []
+for fd in range(3, 16):
+    try:
+        os.fstat(fd)
+        if os.isatty(fd):
+            leaked.append(fd)
+    except OSError:
+        pass
+child = subprocess.Popen(["/bin/sh", "-c", "trap '' TERM; sleep 60"])
+print(f"PTY_META pid={pid} pgid={pgid} sid={sid} tty={is_tty} leaked={len(leaked)} child={child.pid}", flush=True)
+while True:
+    time.sleep(1)
+"#;
+
+    let handle = mgr
+        .start(SandboxSpawnSpec {
+            session_key: "sess-pty-iso".into(),
+            workdir: tmp.path().to_path_buf(),
+            program: python3_program(),
+            args: vec!["-u".into(), "-c".into(), script.into()],
+            terminal_mode: TerminalMode::pty_default(),
+            ..SandboxSpawnSpec::default()
+        })
+        .await
+        .unwrap();
+
+    let ready = mgr
+        .wait_ready(
+            &handle.process_id,
+            ReadyProbeSpec::LogRegex {
+                pattern: r"PTY_META pid=\d+ pgid=\d+ sid=\d+ tty=True leaked=0 child=\d+".into(),
+                stream: LogStreamFilter::Pty,
+            },
+            5_000,
+            CancellationToken::new(),
+        )
+        .await
+        .unwrap();
+
+    let line = ready.matched_line.expect("PTY_META line");
+    assert!(
+        line.contains(&format!(
+            "pid={} pgid={} sid={}",
+            handle.pid, handle.pid, handle.pid
+        )),
+        "expected PGID == SID == PID ({}), got: {line}",
+        handle.pid
+    );
+    let child_pid: u32 = line
+        .split("child=")
+        .nth(1)
+        .unwrap()
+        .split_whitespace()
+        .next()
+        .unwrap()
+        .parse()
+        .unwrap();
+    assert!(is_pid_alive(child_pid));
+
+    let stop_started = Instant::now();
+    let outcome = mgr.stop(&handle.process_id, false).await.unwrap();
+    let elapsed = stop_started.elapsed();
+    assert!(outcome.stopped);
+    assert!(outcome.forced_sigkill);
+    assert!(
+        elapsed <= Duration::from_secs(2),
+        "PTY grandchild cleanup exceeded 2s: {elapsed:?}"
+    );
+
+    assert!(!is_pid_alive(handle.pid));
+    assert!(!is_pid_alive(child_pid));
+    assert!(mgr.descendant_pids(&handle.process_id).unwrap().is_empty());
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn pipe_cat_stdin_and_v010_serde_backward_compatibility() {
+    // 1. Verify v0.1.0 JSON payloads deserialize cleanly with v0.2.0 defaults.
+    let v010_limits_json = r#"{
+        "max_concurrent_processes": 4,
+        "ring_buffer_bytes": 2097152,
+        "max_lifetime_secs": 1800,
+        "stop_grace_ms": 1200,
+        "max_log_read_bytes": 32768
+    }"#;
+    let limits: SandboxLimits = serde_json::from_str(v010_limits_json).unwrap();
+    assert_eq!(limits.max_memory_mb, 2048);
+    assert_eq!(limits.max_cpu_time_secs, 900);
+    assert_eq!(limits.max_tree_processes, 32);
+
+    let v010_spec_json = r#"{
+        "session_key": "s1",
+        "workdir": "/tmp",
+        "program": "/bin/echo",
+        "args": ["hi"]
+    }"#;
+    let spec: SandboxSpawnSpec = serde_json::from_str(v010_spec_json).unwrap();
+    assert_eq!(spec.terminal_mode, TerminalMode::Pipe);
+    assert!(!spec.enable_stdin);
+    assert_eq!(spec.max_memory_mb, None);
+    assert_eq!(spec.max_cpu_time_secs, None);
+    assert_eq!(spec.max_tree_processes, None);
+
+    // 2. Verify `/bin/cat` with Pipe stdin + EOF echoes exact UTF-8 lines and exits 0.
+    let tmp = tempfile::tempdir().unwrap();
+    let mgr = SandboxProcessManager::default();
+    let handle = mgr
+        .start(SandboxSpawnSpec {
+            session_key: "sess-cat".into(),
+            workdir: tmp.path().to_path_buf(),
+            program: "/bin/cat".into(),
+            enable_stdin: true,
+            ..SandboxSpawnSpec::default()
+        })
+        .await
+        .unwrap();
+
+    mgr.write_stdin(
+        "sess-cat",
+        &handle.process_id,
+        "第一行\n第二行🚀\n".as_bytes(),
+        true,
+    )
+    .await
+    .unwrap();
+
+    let exit = mgr
+        .wait_ready(
+            &handle.process_id,
+            ReadyProbeSpec::ExitZero,
+            5_000,
+            CancellationToken::new(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(exit.exit_code, Some(0));
+    assert!(exit.tail_logs.contains("第一行"));
+    assert!(exit.tail_logs.contains("第二行🚀"));
 }

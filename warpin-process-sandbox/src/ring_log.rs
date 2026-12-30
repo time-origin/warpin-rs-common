@@ -16,6 +16,7 @@ pub const MAX_ENTRIES_PER_READ: usize = 2048;
 pub enum LogStream {
     Stdout,
     Stderr,
+    Pty,
 }
 
 /// Filter applied when reading or probing captured log entries.
@@ -26,6 +27,7 @@ pub enum LogStreamFilter {
     All,
     Stdout,
     Stderr,
+    Pty,
 }
 
 impl LogStreamFilter {
@@ -34,6 +36,7 @@ impl LogStreamFilter {
             Self::All => true,
             Self::Stdout => matches!(stream, LogStream::Stdout),
             Self::Stderr => matches!(stream, LogStream::Stderr),
+            Self::Pty => matches!(stream, LogStream::Pty),
         }
     }
 }
@@ -306,6 +309,37 @@ impl RingLogBuffer {
 
         chunks.reverse();
         chunks.join("\n")
+    }
+
+    /// Returns up to the most recent `max_entries` retained log entries fitting within `max_bytes`.
+    pub fn tail_entries(&self, max_entries: usize, max_bytes: usize) -> Vec<LogEntry> {
+        if max_entries == 0 || max_bytes == 0 || self.entries.is_empty() {
+            return Vec::new();
+        }
+
+        let mut out = Vec::new();
+        let mut remaining = max_bytes;
+
+        for entry in self.entries.iter().rev() {
+            if out.len() >= max_entries {
+                break;
+            }
+            let cost = entry.text.len().max(1);
+            if cost <= remaining {
+                remaining -= cost;
+                out.push(entry.clone());
+            } else if out.is_empty() {
+                let mut clipped = entry.clone();
+                clipped.text = truncate_utf8_suffix(&entry.text, remaining).to_owned();
+                out.push(clipped);
+                break;
+            } else {
+                break;
+            }
+        }
+
+        out.reverse();
+        out
     }
 }
 

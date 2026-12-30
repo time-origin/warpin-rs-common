@@ -217,7 +217,8 @@ where
         let snap = get_exit_state();
         if snap.exited {
             // Briefly allow stdout/stderr reader tasks to flush final bytes into the ring buffer.
-            let _ = tokio::time::timeout(Duration::from_millis(80), io_done_notify.notified()).await;
+            let _ =
+                tokio::time::timeout(Duration::from_millis(80), io_done_notify.notified()).await;
 
             if matches!(probe, ReadyProbeSpec::ExitZero) {
                 let tail = read_tail();
