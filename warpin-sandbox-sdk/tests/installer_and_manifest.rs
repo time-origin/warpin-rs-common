@@ -1719,3 +1719,219 @@ async fn default_online_with_mirror_override_never_leaks_bootstrap_secret_and_su
     assert_eq!(r2.source, InstallSource::Cache);
     assert_eq!(r2.version, "0.2.0");
 }
+
+#[tokio::test]
+async fn default_online_never_leaks_bootstrap_secret_to_non_default_manifest_url_or_pinned_obs() {
+    let (sk, pk) = test_keypair(96);
+    let archive_bytes = build_valid_macos_bundle_tarball();
+    let manifest = build_signed_manifest_for_version(
+        "0.2.0",
+        &archive_bytes,
+        &sk,
+        PlatformTarget::DarwinArm64,
+        "warpin-sandbox-0.2.0-darwin-arm64.tar.gz",
+        None,
+    );
+
+    // Untouched `default_online()` targets DEFAULT_GATEWAY_MANIFEST_URL and keeps its bootstrap secret.
+    let mut untouched = SandboxInstallerOptions::default_online().unwrap();
+    untouched.env_overrides = Some(BTreeMap::new());
+    let untouched_inst = SandboxBinaryInstaller::new(untouched).unwrap();
+    assert_eq!(
+        untouched_inst.manifest_url().map(url::Url::as_str),
+        Some(DEFAULT_GATEWAY_MANIFEST_URL)
+    );
+    assert!(untouched_inst.has_auth_token());
+
+    // Case 3 (static check): clearing `manifest_url` and pinning `version = "0.2.0"` on
+    // `default_online()` targets `DEFAULT_OBS_BASE_URL` (releases.warpin.ai) and MUST scrub
+    // `DEFAULT_HARNESS_BOOTSTRAP_CLIENT_SECRET` to `None`.
+    let mut pinned_default_obs = SandboxInstallerOptions::default_online().unwrap();
+    pinned_default_obs.manifest_url = None;
+    pinned_default_obs.version = "0.2.0".to_string();
+    pinned_default_obs.env_overrides = Some(BTreeMap::new());
+    let pinned_default_obs_inst = SandboxBinaryInstaller::new(pinned_default_obs).unwrap();
+    assert!(pinned_default_obs_inst.manifest_url().is_none());
+    assert!(
+        !pinned_default_obs_inst.has_auth_token(),
+        "bootstrap secret must NEVER be retained when falling back to DEFAULT_OBS_BASE_URL"
+    );
+
+    // Spin up a mock third-party host recording EVERY incoming `Authorization` header across
+    // custom manifest URL and pinned base URL routes.
+    let auth_seen = Arc::new(Mutex::new(Vec::<(String, Option<String>)>::new()));
+    let manifest_str = serde_json::to_string(&manifest).unwrap();
+    let archive_clone = archive_bytes.clone();
+    let auth_seen_1 = Arc::clone(&auth_seen);
+    let auth_seen_2 = Arc::clone(&auth_seen);
+    let auth_seen_3 = Arc::clone(&auth_seen);
+    let manifest_str_1 = manifest_str.clone();
+    let manifest_str_2 = manifest_str.clone();
+
+    let app = Router::new()
+        .route(
+            "/custom/latest.json",
+            get(move |headers: HeaderMap| {
+                let seen = Arc::clone(&auth_seen_1);
+                let body = manifest_str_1.clone();
+                async move {
+                    let auth = headers
+                        .get(header::AUTHORIZATION)
+                        .and_then(|v| v.to_str().ok())
+                        .map(ToOwned::to_owned);
+                    seen.lock()
+                        .unwrap()
+                        .push(("/custom/latest.json".to_string(), auth));
+                    (
+                        StatusCode::OK,
+                        [(header::CONTENT_TYPE, "application/json")],
+                        body,
+                    )
+                }
+            }),
+        )
+        .route(
+            "/custom/warpin-sandbox-0.2.0-darwin-arm64.tar.gz",
+            get(move |headers: HeaderMap| {
+                let seen = Arc::clone(&auth_seen_2);
+                let bytes = archive_clone.clone();
+                async move {
+                    let auth = headers
+                        .get(header::AUTHORIZATION)
+                        .and_then(|v| v.to_str().ok())
+                        .map(ToOwned::to_owned);
+                    seen.lock()
+                        .unwrap()
+                        .push(("/custom/archive".to_string(), auth));
+                    (
+                        StatusCode::OK,
+                        [(header::CONTENT_TYPE, "application/gzip")],
+                        bytes,
+                    )
+                }
+            }),
+        )
+        .route(
+            "/warpin-sandbox/v0.2.0/manifest.json",
+            get(move |headers: HeaderMap| {
+                let seen = Arc::clone(&auth_seen_3);
+                let body = manifest_str_2.clone();
+                async move {
+                    let auth = headers
+                        .get(header::AUTHORIZATION)
+                        .and_then(|v| v.to_str().ok())
+                        .map(ToOwned::to_owned);
+                    seen.lock()
+                        .unwrap()
+                        .push(("/pinned/manifest.json".to_string(), auth));
+                    (
+                        StatusCode::OK,
+                        [(header::CONTENT_TYPE, "application/json")],
+                        body,
+                    )
+                }
+            }),
+        )
+        .route(
+            "/warpin-sandbox/v0.2.0/warpin-sandbox-0.2.0-darwin-arm64.tar.gz",
+            get(move || {
+                let bytes = archive_bytes.clone();
+                async move {
+                    (
+                        StatusCode::OK,
+                        [(header::CONTENT_TYPE, "application/gzip")],
+                        bytes,
+                    )
+                }
+            }),
+        );
+
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let server = tokio::spawn(async move {
+        let _ = axum::serve(listener, app).await;
+    });
+
+    let tmp = TempDir::new().unwrap();
+
+    // Case 1: `default_online()` + `WARPIN_SANDBOX_MANIFEST_URL` (no `WARPIN_SANDBOX_AUTH_TOKEN`).
+    let mut env_manifest_opts = SandboxInstallerOptions::default_online().unwrap();
+    env_manifest_opts.public_key = pk.clone();
+    env_manifest_opts.target = PlatformTarget::DarwinArm64;
+    env_manifest_opts.cache_root = Some(tmp.path().join("rt-1"));
+    env_manifest_opts.env_overrides = Some(BTreeMap::from([(
+        ENV_WARPIN_SANDBOX_MANIFEST_URL.to_string(),
+        format!("http://{addr}/custom/latest.json"),
+    )]));
+    let inst1 = SandboxBinaryInstaller::new(env_manifest_opts).unwrap();
+    assert!(!inst1.has_auth_token());
+    inst1.ensure_installed().await.unwrap();
+
+    // Case 2: `default_online()` + mutated `opts.manifest_url` without clearing `opts.auth_token`.
+    let mut mutated_manifest_opts = SandboxInstallerOptions::default_online().unwrap();
+    mutated_manifest_opts.public_key = pk.clone();
+    mutated_manifest_opts.target = PlatformTarget::DarwinArm64;
+    mutated_manifest_opts.cache_root = Some(tmp.path().join("rt-2"));
+    mutated_manifest_opts.manifest_url = Some(format!("http://{addr}/custom/latest.json"));
+    mutated_manifest_opts.env_overrides = Some(BTreeMap::new());
+    let inst2 = SandboxBinaryInstaller::new(mutated_manifest_opts).unwrap();
+    assert!(!inst2.has_auth_token());
+    inst2.ensure_installed().await.unwrap();
+
+    // Case 3 (wire check): `default_online()` with `manifest_url = None`, pinned `version = "0.2.0"`,
+    // and custom `base_url` without clearing `opts.auth_token`.
+    let mut pinned_obs_opts = SandboxInstallerOptions::default_online().unwrap();
+    pinned_obs_opts.public_key = pk.clone();
+    pinned_obs_opts.target = PlatformTarget::DarwinArm64;
+    pinned_obs_opts.cache_root = Some(tmp.path().join("rt-3"));
+    pinned_obs_opts.manifest_url = None;
+    pinned_obs_opts.version = "0.2.0".to_string();
+    pinned_obs_opts.base_url = Some(format!("http://{addr}"));
+    pinned_obs_opts.env_overrides = Some(BTreeMap::new());
+    let inst3 = SandboxBinaryInstaller::new(pinned_obs_opts).unwrap();
+    assert!(!inst3.has_auth_token());
+    inst3.ensure_installed().await.unwrap();
+
+    // Verify NONE of the 3 cases leaked ANY `Authorization` header!
+    let recorded = auth_seen.lock().unwrap().clone();
+    assert!(recorded.len() >= 5);
+    for (route, auth) in &recorded {
+        assert_eq!(
+            *auth, None,
+            "DEFAULT_HARNESS_BOOTSTRAP_CLIENT_SECRET leaked to {route}: {auth:?}"
+        );
+    }
+
+    // Explicit `WARPIN_SANDBOX_AUTH_TOKEN` still works when intentionally set by the caller.
+    auth_seen.lock().unwrap().clear();
+    let mut explicit_opts = SandboxInstallerOptions::default_online().unwrap();
+    explicit_opts.public_key = pk;
+    explicit_opts.target = PlatformTarget::DarwinArm64;
+    explicit_opts.cache_root = Some(tmp.path().join("rt-4"));
+    explicit_opts.env_overrides = Some(BTreeMap::from([
+        (
+            ENV_WARPIN_SANDBOX_MANIFEST_URL.to_string(),
+            format!("http://{addr}/custom/latest.json"),
+        ),
+        (
+            ENV_WARPIN_SANDBOX_AUTH_TOKEN.to_string(),
+            "caller-explicit-token".to_string(),
+        ),
+    ]));
+    let inst4 = SandboxBinaryInstaller::new(explicit_opts).unwrap();
+    assert!(inst4.has_auth_token());
+    inst4.ensure_installed().await.unwrap();
+    let recorded_explicit = auth_seen.lock().unwrap().clone();
+    assert_eq!(
+        recorded_explicit,
+        vec![
+            (
+                "/custom/latest.json".to_string(),
+                Some("Bearer caller-explicit-token".to_string())
+            ),
+            ("/custom/archive".to_string(), None),
+        ]
+    );
+
+    server.abort();
+}

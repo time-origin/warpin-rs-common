@@ -378,34 +378,25 @@ impl SandboxBinaryInstaller {
             )
         };
 
-        let (manifest_url, using_custom_mirror) = if let Some(raw) = env_manifest_url {
-            (
-                Some(validate_download_url(&raw, options.allow_loopback_http)?),
-                false,
-            )
+        let manifest_url = if let Some(raw) = env_manifest_url {
+            Some(validate_download_url(&raw, options.allow_loopback_http)?)
         } else if env_mirror_url.is_some() {
-            (None, true)
+            None
         } else if let Some(raw) = opt_manifest_url {
             if opt_base_url.is_some() && raw == DEFAULT_GATEWAY_MANIFEST_URL {
-                (None, true)
+                None
             } else {
-                (
-                    Some(validate_download_url(&raw, options.allow_loopback_http)?),
-                    false,
-                )
+                Some(validate_download_url(&raw, options.allow_loopback_http)?)
             }
         } else if opt_base_url.is_some() {
-            (None, true)
+            None
         } else if is_latest && offline_dir.is_none() {
-            (
-                Some(validate_download_url(
-                    &default_gateway_url,
-                    options.allow_loopback_http,
-                )?),
-                false,
-            )
+            Some(validate_download_url(
+                &default_gateway_url,
+                options.allow_loopback_http,
+            )?)
         } else {
-            (None, false)
+            None
         };
 
         let raw_base = env_mirror_url
@@ -414,22 +405,24 @@ impl SandboxBinaryInstaller {
         let normalized_base = raw_base.trim_end_matches('/');
         let base_url = validate_download_url(normalized_base, options.allow_loopback_http)?;
 
-        // Never leak the built-in gateway bootstrap secret to a custom mirror URL unless an
-        // explicit `WARPIN_SANDBOX_AUTH_TOKEN` or non-default `auth_token` was supplied.
+        // SECURITY CRITICAL: `DEFAULT_HARNESS_BOOTSTRAP_CLIENT_SECRET` may ONLY be sent to the
+        // official `default_gateway_url` (`DEFAULT_GATEWAY_MANIFEST_URL`). Scrub it to `None`
+        // whenever the resolved manifest endpoint is NOT `default_gateway_url` (including
+        // `WARPIN_SANDBOX_MANIFEST_URL`, mutated `opts.manifest_url`, `WARPIN_SANDBOX_MIRROR_URL`,
+        // or pinned `DEFAULT_OBS_BASE_URL`), unless the caller explicitly supplied a token via
+        // `WARPIN_SANDBOX_AUTH_TOKEN` or a non-default `opts.auth_token`.
+        let targets_default_gateway = manifest_url
+            .as_ref()
+            .is_some_and(|u| u.as_str() == default_gateway_url);
         let auth_token = if let Some(tok) = env_auth_token {
             Some(tok)
-        } else if using_custom_mirror {
-            if opt_auth_token.as_deref() == Some(DEFAULT_HARNESS_BOOTSTRAP_CLIENT_SECRET) {
+        } else if let Some(tok) = opt_auth_token {
+            if tok == DEFAULT_HARNESS_BOOTSTRAP_CLIENT_SECRET && !targets_default_gateway {
                 None
             } else {
-                opt_auth_token
+                Some(tok)
             }
-        } else if let Some(tok) = opt_auth_token {
-            Some(tok)
-        } else if manifest_url
-            .as_ref()
-            .is_some_and(|u| u.as_str() == default_gateway_url)
-        {
+        } else if targets_default_gateway {
             Some(DEFAULT_HARNESS_BOOTSTRAP_CLIENT_SECRET.to_string())
         } else {
             None
@@ -483,6 +476,11 @@ impl SandboxBinaryInstaller {
     /// Returns the configured direct manifest URL when gateway / explicit manifest mode is active.
     pub fn manifest_url(&self) -> Option<&Url> {
         self.manifest_url.as_ref()
+    }
+
+    /// Returns `true` if a Bearer token will be sent to the manifest endpoint.
+    pub fn has_auth_token(&self) -> bool {
+        self.auth_token.is_some()
     }
 
     pub fn component_dir(&self) -> PathBuf {
