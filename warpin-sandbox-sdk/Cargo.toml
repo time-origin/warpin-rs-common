@@ -1,0 +1,55 @@
+[package]
+name = "warpin-sandbox-sdk"
+version = "0.1.0"
+edition.workspace = true
+license.workspace = true
+authors.workspace = true
+repository.workspace = true
+description = "Ultra-thin Rust silent-install and loopback HTTP/SSE communication SDK for the standalone Warpin Sandbox runtime"
+readme = "README.md"
+keywords = ["sandbox", "sdk", "installer", "ed25519", "sse"]
+categories = ["development-tools", "api-bindings", "asynchronous"]
+include = ["src/**", "tests/**", "Cargo.toml", "LICENSE", "README.md"]
+
+[dependencies]
+base64.workspace = true
+bytes.workspace = true
+chrono.workspace = true
+dirs = "6"
+ed25519-dalek.workspace = true
+flate2 = "1.1"
+futures.workspace = true
+hex.workspace = true
+reqwest = { version = "0.13", default-features = false, features = ["json", "stream"] }
+serde.workspace = true
+serde_json.workspace = true
+sha2.workspace = true
+thiserror.workspace = true
+tokio = { workspace = true, features = [
+    "fs",
+    "io-util",
+    "macros",
+    "net",
+    "process",
+    "rt",
+    "rt-multi-thread",
+    "sync",
+    "time",
+] }
+tracing.workspace = true
+url.workspace = true
+uuid.workspace = true
+
+[target.'cfg(not(windows))'.dependencies]
+reqwest = { version = "0.13", default-features = false, features = ["rustls"] }
+
+[target.'cfg(windows)'.dependencies]
+reqwest = { version = "0.13", default-features = false, features = ["native-tls"] }
+
+[target.'cfg(unix)'.dependencies]
+libc = "0.2"
+
+[dev-dependencies]
+axum.workspace = true
+tempfile.workspace = true
+tokio-stream = "0.1"
