@@ -135,7 +135,13 @@ fn collect_normal_components(path: &Path) -> Result<Vec<&OsStr>, SelfUpdateError
     Ok(normals)
 }
 
-fn check_not_protected_os_path(
+/// Verify `path` is neither `/` nor located at/under a forbidden OS root
+/// (`/System`, `/usr`, `/bin`, `/sbin`, `/Library`, `/private`, `/etc`, `/var`,
+/// `/dev`, `/cores`, or any top-level dot-entry like `/.vol`).
+/// Unlike [`check_not_protected_os_path`], this permits exact top-level containers
+/// (`/Applications`, `/Users`, `/Volumes`) when validating the already-existing parent
+/// of a validated child destination path.
+fn check_not_protected_top_level_root(
     path: &Path,
     normals: &[&OsStr],
 ) -> Result<(), SelfUpdateError> {
@@ -156,12 +162,26 @@ fn check_not_protected_os_path(
     {
         return Err(SelfUpdateError::ProtectedPath(path.to_path_buf()));
     }
+    Ok(())
+}
+
+fn check_not_protected_os_path(
+    path: &Path,
+    normals: &[&OsStr],
+) -> Result<(), SelfUpdateError> {
+    check_not_protected_top_level_root(path, normals)?;
     if normals.len() == 1
-        && PROTECTED_EXACT_CONTAINERS
+        && let Some(first) = normals.first()
+    {
+        let first_str = first.to_string_lossy();
+        let folded = unicode_case_fold(&first_str);
+        let lowered = first_str.to_lowercase();
+        if PROTECTED_EXACT_CONTAINERS
             .iter()
             .any(|root| folded == *root || lowered == *root)
-    {
-        return Err(SelfUpdateError::ProtectedPath(path.to_path_buf()));
+        {
+            return Err(SelfUpdateError::ProtectedPath(path.to_path_buf()));
+        }
     }
     Ok(())
 }
@@ -610,6 +630,69 @@ pub fn ensure_dir_secure(dir: &Path) -> Result<(), SelfUpdateError> {
         }
     }
     Ok(())
+}
+
+/// Ensure the parent directory of a validated child destination path (`dst`) exists and is safe.
+///
+/// Unlike [`ensure_dir_secure`], this helper allows `dst.parent()` to be an **already-existing**
+/// top-level container directory such as `/Applications`, `/Users`, or `/Volumes` — ONLY because
+/// `dst` itself is first strictly validated via [`validate_strict_path`].
+///
+/// Security invariants:
+/// - `dst` itself MUST pass `validate_strict_path(dst, false)` (rejecting exact `/Applications`,
+///   `/Users`, `/Volumes`, `/`, forbidden OS roots, APFS Unicode case-folding bypasses, volfs,
+///   traversal, and any symlink ancestor).
+/// - `dst.parent()` MUST exist as `Some(parent)` and MUST NOT be `/` or under any forbidden OS
+///   root (`/System`, `/usr`, `/bin`, `/sbin`, `/Library`, `/private`, `/etc`, `/var`, `/dev`,
+///   `/cores`, `/.vol`, etc.) — verified both syntactically and on macOS via `(dev, ino)` + `F_GETPATH`.
+/// - If `parent` ALREADY exists, it MUST be a real non-symlink directory.
+/// - If `parent` does NOT exist (`ErrorKind::NotFound`), falls back to [`ensure_dir_secure`],
+///   which still refuses to create protected container roots or paths under forbidden OS roots.
+pub fn ensure_parent_dir_for_validated_child(dst: &Path) -> Result<(), SelfUpdateError> {
+    validate_strict_path(dst, false)?;
+
+    let parent = dst.parent().ok_or_else(|| SelfUpdateError::InvalidPath {
+        path: dst.to_path_buf(),
+        reason: "destination path has no parent directory".to_string(),
+    })?;
+
+    let parent_normals = collect_normal_components(parent)?;
+    check_not_protected_top_level_root(parent, &parent_normals)?;
+
+    match fs::symlink_metadata(parent) {
+        Ok(meta) => {
+            if meta.file_type().is_symlink() {
+                return Err(SelfUpdateError::SymlinkNotAllowed(parent.to_path_buf()));
+            }
+            if !meta.is_dir() {
+                return Err(SelfUpdateError::InvalidPath {
+                    path: parent.to_path_buf(),
+                    reason: "parent path exists and is not a directory".to_string(),
+                });
+            }
+
+            #[cfg(target_os = "macos")]
+            {
+                use std::os::unix::fs::MetadataExt;
+                let dev_ino = (meta.dev(), meta.ino());
+                let protected = macos_protected_inodes();
+                if protected.protected_roots.contains(&dev_ino) {
+                    return Err(SelfUpdateError::ProtectedPath(parent.to_path_buf()));
+                }
+                if let Some(real_path) = macos_kernel_getpath_nofollow(parent) {
+                    let real_normals = collect_normal_components(&real_path)?;
+                    check_not_protected_top_level_root(parent, &real_normals)?;
+                }
+            }
+
+            Ok(())
+        }
+        Err(e) if e.kind() == ErrorKind::NotFound => ensure_dir_secure(parent),
+        Err(e) => Err(SelfUpdateError::io(
+            format!("inspect parent directory '{}'", parent.display()),
+            e,
+        )),
+    }
 }
 
 /// Atomically write bytes to `target` using a `0600` temp file in the same directory + `fsync` + `rename`.
@@ -1267,5 +1350,85 @@ mod tests {
         drop(guard);
         assert!(!StateLockGuard::is_locked(dir.path()).unwrap());
         let _guard2 = StateLockGuard::try_acquire(dir.path()).unwrap();
+    }
+
+    #[test]
+    #[cfg(target_os = "macos")]
+    fn ensure_parent_dir_for_validated_child_allows_applications_child_and_siblings() {
+        assert!(
+            ensure_parent_dir_for_validated_child(Path::new(
+                "/Applications/Astro Nexus Client.app"
+            ))
+            .is_ok()
+        );
+        // EXDEV move temp bundle and rollback sibling-aside bundle inside /Applications must also succeed.
+        assert!(
+            ensure_parent_dir_for_validated_child(Path::new(
+                "/Applications/.warpin-move-1234-abcd.app"
+            ))
+            .is_ok()
+        );
+        assert!(
+            ensure_parent_dir_for_validated_child(Path::new(
+                "/Applications/.warpin-failed-tx1-deadbeef.app"
+            ))
+            .is_ok()
+        );
+    }
+
+    #[test]
+    fn ensure_parent_dir_for_validated_child_rejects_containers_os_roots_unicode_and_root_children()
+    {
+        for protected in [
+            "/",
+            "/Applications",
+            "/Users",
+            "/Volumes",
+            "/Application\u{017f}",
+            "/Foo.app",
+            "/System/Foo.app",
+            "/\u{017f}ystem/Foo.app",
+            "/usr/local/Foo.app",
+            "/Library/Foo.app",
+            "/private/tmp/Foo.app",
+            "/.vol/16777220/2/Foo.app",
+        ] {
+            let res = ensure_parent_dir_for_validated_child(Path::new(protected));
+            assert!(
+                matches!(res, Err(SelfUpdateError::ProtectedPath(_))),
+                "expected ProtectedPath for {protected}, got {res:?}"
+            );
+        }
+    }
+
+    #[test]
+    #[cfg(unix)]
+    fn ensure_parent_dir_for_validated_child_rejects_symlink_and_creates_missing_nested_parent() {
+        let dir = test_workspace_tmp();
+
+        // Symlinked parent dir must fail with SymlinkNotAllowed.
+        let real_dir = dir.path().join("real-parent");
+        fs::create_dir_all(&real_dir).unwrap();
+        let link_dir = dir.path().join("link-parent");
+        std::os::unix::fs::symlink(&real_dir, &link_dir).unwrap();
+        assert!(matches!(
+            ensure_parent_dir_for_validated_child(&link_dir.join("MyApp.app")),
+            Err(SelfUpdateError::SymlinkNotAllowed(_))
+        ));
+
+        // Regular file as parent must fail with InvalidPath.
+        let file_parent = dir.path().join("not-a-dir");
+        fs::write(&file_parent, b"file").unwrap();
+        assert!(matches!(
+            ensure_parent_dir_for_validated_child(&file_parent.join("MyApp.app")),
+            Err(SelfUpdateError::InvalidPath { .. })
+        ));
+
+        // Missing nested non-protected parent falls back to ensure_dir_secure and creates it (0700).
+        let nested_dst = dir.path().join("nested/a/b/MyApp.app");
+        ensure_parent_dir_for_validated_child(&nested_dst).unwrap();
+        let created_parent = nested_dst.parent().unwrap();
+        assert!(created_parent.is_dir());
+        assert!(!nested_dst.exists());
     }
 }

@@ -37,7 +37,10 @@ pub use engine::{
     write_boot_ack,
 };
 pub use error::SelfUpdateError;
-pub use fs_utils::{StateLockGuard, read_bounded_tail_utf8, validate_strict_path};
+pub use fs_utils::{
+    StateLockGuard, ensure_parent_dir_for_validated_child, read_bounded_tail_utf8,
+    validate_strict_path,
+};
 pub use preflight::prepare_update;
 pub use process::is_pid_alive;
 pub use types::{

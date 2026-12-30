@@ -9,7 +9,8 @@ use uuid::Uuid;
 
 use crate::error::SelfUpdateError;
 use crate::fs_utils::{
-    MAX_PLIST_FILE_BYTES, ensure_dir_secure, read_file_bounded_nofollow, validate_strict_path,
+    MAX_PLIST_FILE_BYTES, ensure_parent_dir_for_validated_child, read_file_bounded_nofollow,
+    validate_strict_path,
 };
 
 const MH_MAGIC_64: u32 = 0xfeed_facf;
@@ -607,9 +608,7 @@ pub fn stage_copy_bundle(src: &Path, dst: &Path) -> Result<(), SelfUpdateError> 
             reason: "staging destination already exists".to_string(),
         });
     }
-    if let Some(parent) = dst.parent() {
-        ensure_dir_secure(parent)?;
-    }
+    ensure_parent_dir_for_validated_child(dst)?;
 
     #[cfg(target_os = "macos")]
     {
@@ -700,11 +699,11 @@ pub fn atomic_move_bundle(src: &Path, dst: &Path) -> Result<(), SelfUpdateError>
         });
     }
 
+    ensure_parent_dir_for_validated_child(dst)?;
     let parent = dst.parent().ok_or_else(|| SelfUpdateError::InvalidPath {
         path: dst.to_path_buf(),
         reason: "destination has no parent directory".to_string(),
     })?;
-    ensure_dir_secure(parent)?;
 
     match fs::rename(src, dst) {
         Ok(()) => Ok(()),
@@ -963,5 +962,48 @@ mod tests {
         assert_eq!(output.stdout.len(), 204_800);
         assert_eq!(output.stderr.len(), 204_800);
         assert!(started.elapsed() < Duration::from_secs(4));
+    }
+
+    #[test]
+    #[cfg(unix)]
+    fn stage_copy_and_atomic_move_reject_containers_and_symlinks_and_create_nested_parent() {
+        let dir = test_workspace_tmp();
+        let src = dir.path().join("Src.app");
+        fs::create_dir_all(src.join("Contents/MacOS")).unwrap();
+        fs::write(src.join("Contents/Info.plist"), b"<plist/>").unwrap();
+
+        // Exact container `/Applications` must still be rejected by both helpers.
+        assert!(matches!(
+            stage_copy_bundle(&src, Path::new("/Applications")),
+            Err(SelfUpdateError::ProtectedPath(_))
+        ));
+        assert!(matches!(
+            atomic_move_bundle(&src, Path::new("/Applications")),
+            Err(SelfUpdateError::ProtectedPath(_))
+        ));
+
+        // Symlinked parent directory must be rejected by both helpers.
+        let real_parent = dir.path().join("real-parent");
+        fs::create_dir_all(&real_parent).unwrap();
+        let link_parent = dir.path().join("link-parent");
+        std::os::unix::fs::symlink(&real_parent, &link_parent).unwrap();
+        assert!(matches!(
+            stage_copy_bundle(&src, &link_parent.join("Dst.app")),
+            Err(SelfUpdateError::SymlinkNotAllowed(_))
+        ));
+        assert!(matches!(
+            atomic_move_bundle(&src, &link_parent.join("Dst.app")),
+            Err(SelfUpdateError::SymlinkNotAllowed(_))
+        ));
+
+        // Missing nested non-protected parent is created via ensure_parent_dir_for_validated_child.
+        let staged = dir.path().join("nested-stage/sub/Staged.app");
+        stage_copy_bundle(&src, &staged).unwrap();
+        assert!(staged.join("Contents/Info.plist").is_file());
+
+        let moved = dir.path().join("nested-dest/sub/Moved.app");
+        atomic_move_bundle(&staged, &moved).unwrap();
+        assert!(!staged.exists());
+        assert!(moved.join("Contents/Info.plist").is_file());
     }
 }

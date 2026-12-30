@@ -12,10 +12,11 @@ use crate::bundle::{
 };
 use crate::error::SelfUpdateError;
 use crate::fs_utils::{
-    MAX_METADATA_FILE_BYTES, StateLockGuard, ensure_dir_secure, path_is_strictly_within,
-    paths_are_same_entity, paths_canonically_equal, paths_overlap, read_bounded_tail_utf8,
-    read_file_bounded_nofollow, remove_file_if_exists_nofollow, validate_binary_path,
-    validate_strict_path, write_file_atomic_0600,
+    MAX_METADATA_FILE_BYTES, StateLockGuard, ensure_dir_secure,
+    ensure_parent_dir_for_validated_child, path_is_strictly_within, paths_are_same_entity,
+    paths_canonically_equal, paths_overlap, read_bounded_tail_utf8, read_file_bounded_nofollow,
+    remove_file_if_exists_nofollow, validate_binary_path, validate_strict_path,
+    write_file_atomic_0600,
 };
 use crate::process::{
     MAX_VALID_PID, capture_matching_host_started_at_us, cleanup_stray_process_group,
@@ -554,6 +555,7 @@ fn move_broken_target_aside(
                 ".warpin-failed-{tx_id}-{}.app",
                 &Uuid::new_v4().simple().to_string()[..8]
             ));
+            ensure_parent_dir_for_validated_child(&sibling_aside)?;
             fs::rename(target_app_path, &sibling_aside).map_err(|e| {
                 SelfUpdateError::io(
                     format!(
@@ -1718,5 +1720,20 @@ int main(void) {{
         assert!(matches!(outcome, ApplyUpdateOutcome::RolledBack { .. }));
         assert!(!fs::symlink_metadata(&target).unwrap().file_type().is_symlink());
         assert_eq!(inspect_app_bundle(&target, false).unwrap().executable_sha256, v1_sha);
+
+        // 3. When Failed/ directory is blocked (cannot be created), move_broken_target_aside
+        //    falls back cleanly to validated sibling rename next to target_app_path.
+        let backup_root = state_dir.join("backups");
+        let failed_blocker = backup_root.join("Failed");
+        if failed_blocker.exists() {
+            fs::remove_dir_all(&failed_blocker).unwrap();
+        }
+        fs::write(&failed_blocker, b"blocker-file").unwrap();
+        let aside = move_broken_target_aside(&target, &backup_root, "tx-sibling", "Resilient")
+            .unwrap()
+            .expect("sibling fallback path");
+        assert!(aside.is_dir());
+        assert_eq!(aside.parent(), target.parent());
+        assert!(!target.exists());
     }
 }
