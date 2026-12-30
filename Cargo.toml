@@ -33,6 +33,7 @@ members = [
     "warpin-process-sandbox",
     "warpin-ui-observer",
     "warpin-sandbox-sdk",
+    "warpin-self-updater",
 ]
 
 [workspace.package]
@@ -123,6 +124,7 @@ warpin-code-tools = { path = "warpin-code-tools", version = "0.2.0" }
 warpin-process-sandbox = { path = "warpin-process-sandbox", version = "0.1.0" }
 warpin-ui-observer = { path = "warpin-ui-observer", version = "0.1.0" }
 warpin-sandbox-sdk = { path = "warpin-sandbox-sdk", version = "0.1.0" }
+warpin-self-updater = { path = "warpin-self-updater", version = "0.1.0" }
 
 # Protocol adapters retain their distinct delivery semantics.
 rumqttc = { version = "0.25.1", default-features = false, features = ["use-native-tls"] }

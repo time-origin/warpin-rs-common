@@ -1,0 +1,38 @@
+[package]
+name = "warpin-self-updater"
+version = "0.1.0"
+edition.workspace = true
+license.workspace = true
+authors.workspace = true
+repository.workspace = true
+description = "macOS-first anti-brick atomic self-updater library and detached warpin-updater CLI with pre-flight codesign/Mach-O/SHA-256 verification, LastKnownGood backup slot, 20s boot_ack watchdog, and automatic crash rollback"
+readme = "README.md"
+keywords = ["updater", "self-update", "macos", "rollback", "watchdog"]
+categories = ["os", "command-line-utilities", "development-tools"]
+include = ["src/**", "tests/**", "Cargo.toml", "LICENSE", "README.md"]
+
+[lib]
+name = "warpin_self_updater"
+path = "src/lib.rs"
+
+[[bin]]
+name = "warpin-updater"
+path = "src/bin/warpin-updater.rs"
+
+[dependencies]
+chrono.workspace = true
+hex.workspace = true
+plist = "1.11"
+serde.workspace = true
+serde_json.workspace = true
+sha2.workspace = true
+thiserror.workspace = true
+tracing.workspace = true
+tracing-subscriber.workspace = true
+uuid.workspace = true
+
+[target.'cfg(unix)'.dependencies]
+libc = "0.2"
+
+[dev-dependencies]
+tempfile.workspace = true
