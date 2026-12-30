@@ -1,7 +1,9 @@
 //! Silent OBS downloader, Ed25519/SHA-256 verifier, and atomic cache installer for the
 //! standalone `warpin-sandbox` binary bundle (`Warpin Sandbox.app`).
 
+use std::cmp::Ordering;
 use std::collections::BTreeMap;
+use std::fmt;
 use std::fs::{self, OpenOptions};
 use std::io::Write;
 use std::net::IpAddr;
@@ -9,7 +11,7 @@ use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant, SystemTime};
 
 use chrono::Utc;
-use reqwest::header::LOCATION;
+use reqwest::header::{AUTHORIZATION, HeaderValue, LOCATION};
 use reqwest::redirect::Policy;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
@@ -22,10 +24,10 @@ use crate::archive::{
 };
 use crate::error::SandboxSdkError;
 use crate::manifest::{
-    Ed25519PublicKey, MAX_ARCHIVE_DOWNLOAD_BYTES, MAX_DECOMPRESSED_BYTES, ManifestArtifactEntry,
-    PlatformTarget, ReleaseManifest, SANDBOX_COMPONENT_NAME, is_valid_component_name,
-    is_valid_sha256_hex, is_valid_version, parse_and_validate_manifest_value,
-    verify_archive_integrity, verify_manifest_signature_value,
+    DEFAULT_WARPIN_SANDBOX_PUBLIC_KEY_HEX, Ed25519PublicKey, MAX_ARCHIVE_DOWNLOAD_BYTES,
+    MAX_DECOMPRESSED_BYTES, ManifestArtifactEntry, PlatformTarget, ReleaseManifest,
+    SANDBOX_COMPONENT_NAME, is_valid_component_name, is_valid_sha256_hex, is_valid_version,
+    parse_and_validate_manifest_value, verify_archive_integrity, verify_manifest_signature_value,
 };
 
 /// Environment variable overriding the installed binary with a direct local executable path.
@@ -34,10 +36,26 @@ pub const ENV_WARPIN_SANDBOX_BIN: &str = "WARPIN_SANDBOX_BIN";
 pub const ENV_WARPIN_SANDBOX_OFFLINE_DIR: &str = "WARPIN_SANDBOX_OFFLINE_DIR";
 /// Environment variable overriding the default OBS HTTPS release mirror base URL.
 pub const ENV_WARPIN_SANDBOX_MIRROR_URL: &str = "WARPIN_SANDBOX_MIRROR_URL";
-/// Default production OBS release base URL.
+/// Environment variable overriding the authenticated cloud gateway manifest JSON URL.
+pub const ENV_WARPIN_SANDBOX_MANIFEST_URL: &str = "WARPIN_SANDBOX_MANIFEST_URL";
+/// Environment variable supplying a Bearer token for fetching the authenticated manifest endpoint
+/// (NEVER forwarded to presigned OBS archive URLs or cross-origin redirects).
+pub const ENV_WARPIN_SANDBOX_AUTH_TOKEN: &str = "WARPIN_SANDBOX_AUTH_TOKEN";
+/// Default production OBS release base URL (mirror layout `<base>/<component>/v<ver>/manifest.json`).
 pub const DEFAULT_OBS_BASE_URL: &str = "https://releases.warpin.ai/harness-sdk/releases";
+/// Default authenticated cloud gateway manifest endpoint serving signed `latest.json` with
+/// short-lived presigned OBS `downloadUrl` entries.
+pub const DEFAULT_GATEWAY_MANIFEST_URL: &str =
+    "https://www.tinyverses.com/v1/open/harness-runtime/warpin-sandbox/latest.json";
+/// Built-in bootstrap client secret for fetching the authenticated `latest.json` gateway manifest
+/// when no caller-specific Bearer token is supplied.
+pub const DEFAULT_HARNESS_BOOTSTRAP_CLIENT_SECRET: &str =
+    "anc_ade_bootstrap_v1_7f4c9e2a8b1d6f3059c4a7e2d1b8f063";
+/// Special version selector instructing the installer to resolve the latest signed manifest version.
+pub const LATEST_VERSION_TAG: &str = "latest";
 
 const MAX_MANIFEST_DOWNLOAD_BYTES: u64 = 2 * 1024 * 1024;
+const MAX_ERROR_BODY_BYTES: usize = 16 * 1024;
 const MAX_REDIRECT_HOPS: usize = 5;
 const INSTALL_RECEIPT_FILENAME: &str = ".install-receipt.json";
 
@@ -80,13 +98,19 @@ pub struct InstallResult {
 }
 
 /// Configuration for [`SandboxBinaryInstaller`].
-#[derive(Clone, Debug)]
+#[derive(Clone)]
 pub struct SandboxInstallerOptions {
     pub component: String,
+    /// Concrete semver (e.g. `"0.2.0"`) or `"latest"` ([`LATEST_VERSION_TAG`]).
     pub version: String,
     pub public_key: Ed25519PublicKey,
     pub target: PlatformTarget,
     pub base_url: Option<String>,
+    /// Direct authenticated manifest JSON endpoint (e.g. [`DEFAULT_GATEWAY_MANIFEST_URL`]).
+    pub manifest_url: Option<String>,
+    /// Optional Bearer token sent ONLY when fetching `manifest_url` (never on cross-origin
+    /// redirects or presigned OBS archive downloads).
+    pub auth_token: Option<String>,
     pub offline_dir: Option<PathBuf>,
     pub bin_override: Option<PathBuf>,
     pub cache_root: Option<PathBuf>,
@@ -103,6 +127,40 @@ pub struct SandboxInstallerOptions {
     pub env_overrides: Option<BTreeMap<String, String>>,
 }
 
+impl fmt::Debug for SandboxInstallerOptions {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        let redacted_env = self.env_overrides.as_ref().map(|map| {
+            map.iter()
+                .map(|(k, v)| {
+                    if k == ENV_WARPIN_SANDBOX_AUTH_TOKEN {
+                        (k.as_str(), "[REDACTED]")
+                    } else {
+                        (k.as_str(), v.as_str())
+                    }
+                })
+                .collect::<BTreeMap<_, _>>()
+        });
+        f.debug_struct("SandboxInstallerOptions")
+            .field("component", &self.component)
+            .field("version", &self.version)
+            .field("target", &self.target)
+            .field("base_url", &self.base_url)
+            .field("manifest_url", &self.manifest_url)
+            .field("auth_token", &self.auth_token.as_ref().map(|_| "[REDACTED]"))
+            .field("offline_dir", &self.offline_dir)
+            .field("bin_override", &self.bin_override)
+            .field("cache_root", &self.cache_root)
+            .field("allow_loopback_http", &self.allow_loopback_http)
+            .field("max_download_bytes", &self.max_download_bytes)
+            .field("max_decompressed_bytes", &self.max_decompressed_bytes)
+            .field("lock_timeout", &self.lock_timeout)
+            .field("lock_stale", &self.lock_stale)
+            .field("http_timeout", &self.http_timeout)
+            .field("env_overrides", &redacted_env)
+            .finish()
+    }
+}
+
 impl SandboxInstallerOptions {
     /// Creates default installer options for `warpin-sandbox` targeting the current host platform.
     pub fn new(
@@ -115,6 +173,8 @@ impl SandboxInstallerOptions {
             public_key,
             target: PlatformTarget::detect_current()?,
             base_url: None,
+            manifest_url: None,
+            auth_token: None,
             offline_dir: None,
             bin_override: None,
             cache_root: None,
@@ -126,6 +186,19 @@ impl SandboxInstallerOptions {
             http_timeout: Duration::from_secs(120),
             env_overrides: None,
         })
+    }
+
+    /// Creates zero-config online installer options targeting `version = "latest"` via the
+    /// authenticated cloud gateway ([`DEFAULT_GATEWAY_MANIFEST_URL`]), verified with the pinned
+    /// production Ed25519 public key ([`DEFAULT_WARPIN_SANDBOX_PUBLIC_KEY_HEX`]), and using
+    /// [`DEFAULT_HARNESS_BOOTSTRAP_CLIENT_SECRET`] unless overridden by `WARPIN_SANDBOX_AUTH_TOKEN`
+    /// or `auth_token`.
+    pub fn default_online() -> Result<Self, SandboxSdkError> {
+        let public_key = Ed25519PublicKey::parse(DEFAULT_WARPIN_SANDBOX_PUBLIC_KEY_HEX)?;
+        let mut opts = Self::new(LATEST_VERSION_TAG, public_key)?;
+        opts.manifest_url = Some(DEFAULT_GATEWAY_MANIFEST_URL.to_string());
+        opts.auth_token = Some(DEFAULT_HARNESS_BOOTSTRAP_CLIENT_SECRET.to_string());
+        Ok(opts)
     }
 }
 
@@ -204,13 +277,15 @@ pub fn validate_redirect_transition(
 }
 
 /// Silent downloader, Ed25519/SHA-256 verifier, and atomic installer for `warpin-sandbox`.
-#[derive(Clone, Debug)]
+#[derive(Clone)]
 pub struct SandboxBinaryInstaller {
     component: String,
     version: String,
     target: PlatformTarget,
     public_key: Ed25519PublicKey,
     base_url: Url,
+    manifest_url: Option<Url>,
+    auth_token: Option<String>,
     offline_dir: Option<PathBuf>,
     bin_override: Option<PathBuf>,
     cache_root: PathBuf,
@@ -222,6 +297,23 @@ pub struct SandboxBinaryInstaller {
     http_timeout: Duration,
 }
 
+impl fmt::Debug for SandboxBinaryInstaller {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("SandboxBinaryInstaller")
+            .field("component", &self.component)
+            .field("version", &self.version)
+            .field("target", &self.target)
+            .field("base_url", &self.base_url.as_str())
+            .field("manifest_url", &self.manifest_url.as_ref().map(Url::as_str))
+            .field("auth_token", &self.auth_token.as_ref().map(|_| "[REDACTED]"))
+            .field("offline_dir", &self.offline_dir)
+            .field("bin_override", &self.bin_override)
+            .field("cache_root", &self.cache_root)
+            .field("allow_loopback_http", &self.allow_loopback_http)
+            .finish()
+    }
+}
+
 impl SandboxBinaryInstaller {
     /// Creates and validates a new [`SandboxBinaryInstaller`].
     pub fn new(options: SandboxInstallerOptions) -> Result<Self, SandboxSdkError> {
@@ -231,7 +323,8 @@ impl SandboxBinaryInstaller {
                 options.component
             )));
         }
-        if !is_valid_version(&options.version) {
+        let is_latest = options.version == LATEST_VERSION_TAG;
+        if !is_latest && !is_valid_version(&options.version) {
             return Err(SandboxSdkError::ManifestInvalid(format!(
                 "invalid version string (traversal rejected): {:?}",
                 options.version
@@ -253,12 +346,94 @@ impl SandboxBinaryInstaller {
         let offline_dir = options
             .offline_dir
             .or_else(|| env_lookup(ENV_WARPIN_SANDBOX_OFFLINE_DIR).map(PathBuf::from));
-        let mirror_env = env_lookup(ENV_WARPIN_SANDBOX_MIRROR_URL);
-        let raw_base = mirror_env
-            .or(options.base_url)
+        let env_manifest_url = env_lookup(ENV_WARPIN_SANDBOX_MANIFEST_URL);
+        let env_mirror_url = env_lookup(ENV_WARPIN_SANDBOX_MIRROR_URL);
+        let env_auth_token = env_lookup(ENV_WARPIN_SANDBOX_AUTH_TOKEN);
+
+        let opt_manifest_url = options
+            .manifest_url
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(ToOwned::to_owned);
+        let opt_base_url = options
+            .base_url
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(ToOwned::to_owned);
+        let opt_auth_token = options
+            .auth_token
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(ToOwned::to_owned);
+
+        let default_gateway_url = if options.component == SANDBOX_COMPONENT_NAME {
+            DEFAULT_GATEWAY_MANIFEST_URL.to_string()
+        } else {
+            format!(
+                "https://www.tinyverses.com/v1/open/harness-runtime/{}/latest.json",
+                options.component
+            )
+        };
+
+        let (manifest_url, using_custom_mirror) = if let Some(raw) = env_manifest_url {
+            (
+                Some(validate_download_url(&raw, options.allow_loopback_http)?),
+                false,
+            )
+        } else if env_mirror_url.is_some() {
+            (None, true)
+        } else if let Some(raw) = opt_manifest_url {
+            if opt_base_url.is_some() && raw == DEFAULT_GATEWAY_MANIFEST_URL {
+                (None, true)
+            } else {
+                (
+                    Some(validate_download_url(&raw, options.allow_loopback_http)?),
+                    false,
+                )
+            }
+        } else if opt_base_url.is_some() {
+            (None, true)
+        } else if is_latest && offline_dir.is_none() {
+            (
+                Some(validate_download_url(
+                    &default_gateway_url,
+                    options.allow_loopback_http,
+                )?),
+                false,
+            )
+        } else {
+            (None, false)
+        };
+
+        let raw_base = env_mirror_url
+            .or(opt_base_url)
             .unwrap_or_else(|| DEFAULT_OBS_BASE_URL.to_string());
         let normalized_base = raw_base.trim_end_matches('/');
         let base_url = validate_download_url(normalized_base, options.allow_loopback_http)?;
+
+        // Never leak the built-in gateway bootstrap secret to a custom mirror URL unless an
+        // explicit `WARPIN_SANDBOX_AUTH_TOKEN` or non-default `auth_token` was supplied.
+        let auth_token = if let Some(tok) = env_auth_token {
+            Some(tok)
+        } else if using_custom_mirror {
+            if opt_auth_token.as_deref() == Some(DEFAULT_HARNESS_BOOTSTRAP_CLIENT_SECRET) {
+                None
+            } else {
+                opt_auth_token
+            }
+        } else if let Some(tok) = opt_auth_token {
+            Some(tok)
+        } else if manifest_url
+            .as_ref()
+            .is_some_and(|u| u.as_str() == default_gateway_url)
+        {
+            Some(DEFAULT_HARNESS_BOOTSTRAP_CLIENT_SECRET.to_string())
+        } else {
+            None
+        };
 
         let cache_root = match options.cache_root {
             Some(path) => path,
@@ -271,6 +446,8 @@ impl SandboxBinaryInstaller {
             target: options.target,
             public_key: options.public_key,
             base_url,
+            manifest_url,
+            auth_token,
             offline_dir,
             bin_override,
             cache_root,
@@ -295,36 +472,61 @@ impl SandboxBinaryInstaller {
         &self.version
     }
 
+    pub fn is_latest(&self) -> bool {
+        self.version == LATEST_VERSION_TAG
+    }
+
     pub fn target(&self) -> PlatformTarget {
         self.target
+    }
+
+    /// Returns the configured direct manifest URL when gateway / explicit manifest mode is active.
+    pub fn manifest_url(&self) -> Option<&Url> {
+        self.manifest_url.as_ref()
     }
 
     pub fn component_dir(&self) -> PathBuf {
         self.cache_root.join(&self.component)
     }
 
-    /// Atomic installation slot: `~/.warpin/runtime/warpin-sandbox/<version>/<target>/`.
-    pub fn install_dir(&self) -> PathBuf {
+    /// Atomic installation slot for a concrete semver `version`:
+    /// `<cache_root>/<component>/<version>/<target>/`.
+    pub fn install_dir_for_version(&self, version: &str) -> PathBuf {
         self.component_dir()
-            .join(&self.version)
+            .join(version)
             .join(self.target.as_str())
     }
 
-    pub fn receipt_path(&self) -> PathBuf {
-        self.install_dir().join(INSTALL_RECEIPT_FILENAME)
+    /// Receipt path for a concrete semver `version`.
+    pub fn receipt_path_for_version(&self, version: &str) -> PathBuf {
+        self.install_dir_for_version(version)
+            .join(INSTALL_RECEIPT_FILENAME)
     }
 
-    /// Fast-path verification of an already-installed slot via `.install-receipt.json`.
+    /// Atomic installation slot: `~/.warpin/runtime/warpin-sandbox/<version>/<target>/`.
+    pub fn install_dir(&self) -> PathBuf {
+        self.install_dir_for_version(&self.version)
+    }
+
+    pub fn receipt_path(&self) -> PathBuf {
+        self.receipt_path_for_version(&self.version)
+    }
+
+    /// Fast-path verification of a concrete installed `version` slot via `.install-receipt.json`.
     /// Returns `Some(InstallResult)` (0 network bytes) only when all bound receipt fields
     /// `(component, version, target, sha256, publicKeyFingerprint, executableRelPath)` match and
-    /// the executable exists strictly inside [`Self::install_dir`].
-    pub fn check_cached(&self) -> Option<InstallResult> {
-        let receipt_path = self.receipt_path();
+    /// the executable exists strictly inside the slot directory.
+    pub fn check_cached_version(&self, version: &str) -> Option<InstallResult> {
+        if !is_valid_version(version) {
+            return None;
+        }
+        let install_dir = self.install_dir_for_version(version);
+        let receipt_path = install_dir.join(INSTALL_RECEIPT_FILENAME);
         let raw = fs::read_to_string(&receipt_path).ok()?;
         let receipt: InstallReceipt = serde_json::from_str(&raw).ok()?;
 
         if receipt.component != self.component
-            || receipt.version != self.version
+            || receipt.version != version
             || PlatformTarget::parse(&receipt.target).ok() != Some(self.target)
             || !is_valid_sha256_hex(&receipt.sha256)
             || receipt.public_key_fingerprint != self.public_key.fingerprint()
@@ -336,7 +538,7 @@ impl SandboxBinaryInstaller {
         if safe_rel.is_empty() {
             return None;
         }
-        let binary_path = assert_path_within_root(&self.install_dir(), &safe_rel).ok()?;
+        let binary_path = assert_path_within_root(&install_dir, &safe_rel).ok()?;
         let meta = fs::metadata(&binary_path).ok()?;
         if !meta.is_file() {
             return None;
@@ -344,9 +546,9 @@ impl SandboxBinaryInstaller {
 
         Some(InstallResult {
             component: self.component.clone(),
-            version: self.version.clone(),
+            version: version.to_string(),
             target: self.target,
-            install_dir: self.install_dir(),
+            install_dir,
             binary_path,
             sha256: Some(receipt.sha256.to_ascii_lowercase()),
             public_key_fingerprint: receipt.public_key_fingerprint,
@@ -356,14 +558,69 @@ impl SandboxBinaryInstaller {
         })
     }
 
+    /// Scans `<cache_root>/<component>/*/<target>/.install-receipt.json` and returns the newest
+    /// valid cached version (ordered by SemVer 2.0.0 descending) bound to this installer's
+    /// component, target, and Ed25519 public key fingerprint.
+    pub fn find_newest_cached(&self) -> Option<InstallResult> {
+        let entries = fs::read_dir(self.component_dir()).ok()?;
+        let mut best: Option<InstallResult> = None;
+
+        for entry in entries.flatten() {
+            let Ok(file_type) = entry.file_type() else {
+                continue;
+            };
+            if !file_type.is_dir() {
+                continue;
+            }
+            let Some(name) = entry.file_name().to_str().map(ToOwned::to_owned) else {
+                continue;
+            };
+            if !is_valid_version(&name) {
+                continue;
+            }
+            let Some(candidate) = self.check_cached_version(&name) else {
+                continue;
+            };
+            let replace = match &best {
+                None => true,
+                Some(current) => compare_semver(&candidate.version, &current.version) == Ordering::Greater,
+            };
+            if replace {
+                best = Some(candidate);
+            }
+        }
+
+        best
+    }
+
+    /// Fast-path verification of an already-installed slot via `.install-receipt.json`.
+    /// For pinned versions, checks that exact version slot; for `version == "latest"`, returns
+    /// the newest valid cached version matching this installer's public key.
+    pub fn check_cached(&self) -> Option<InstallResult> {
+        if self.is_latest() {
+            self.find_newest_cached()
+        } else {
+            self.check_cached_version(&self.version)
+        }
+    }
+
     /// Ensures the verified `warpin-sandbox` executable is available locally.
     ///
     /// Resolution order:
     /// 1. `WARPIN_SANDBOX_BIN` direct path override (verified file on disk, zero download).
-    /// 2. Valid `.install-receipt.json` cache hit (0-byte skip).
-    /// 3. Cross-process lockfile + offline dir (`WARPIN_SANDBOX_OFFLINE_DIR`) or HTTPS OBS fetch,
-    ///    strict Ed25519 manifest + artifact signature & SHA-256 verification, safe bounded `.tar.gz`
-    ///    extraction into a temporary staging dir, and atomic rename into the version/target slot.
+    /// 2. For pinned versions: valid `.install-receipt.json` cache hit (0-byte skip).
+    /// 3. Offline directory (`WARPIN_SANDBOX_OFFLINE_DIR`) OR remote manifest (`manifest_url` /
+    ///    mirror `base_url`) fetch with strict Ed25519 signature verification (stripping ONLY
+    ///    transient `downloadUrl`).
+    ///    - For `version == "latest"`: resolves concrete `manifest.version`, checks
+    ///      `<cache_root>/<component>/<manifest.version>/<target>/.install-receipt.json` (0-byte
+    ///      archive skip when version + sha256 match!), and on network error (NEVER on `401`/`403`
+    ///      auth failure or `SignatureInvalid`!) gracefully falls back to the newest valid local
+    ///      cached receipt if one exists.
+    /// 4. Cross-process lockfile + archive download from `downloadUrl ?? url` (with NO
+    ///    `Authorization` header ever sent!), strict size + SHA-256 + Ed25519 archive verification,
+    ///    safe bounded `.tar.gz` extraction into staging dir, and atomic rename into the version
+    ///    slot.
     pub async fn ensure_installed(&self) -> Result<InstallResult, SandboxSdkError> {
         if let Some(bin_path) = &self.bin_override {
             let meta = fs::metadata(bin_path).map_err(|err| {
@@ -401,17 +658,24 @@ impl SandboxBinaryInstaller {
             });
         }
 
-        if let Some(cached) = self.check_cached() {
-            return Ok(cached);
+        if !self.is_latest() {
+            if let Some(cached) = self.check_cached_version(&self.version) {
+                return Ok(cached);
+            }
+            return self.install_pinned_version().await;
         }
 
+        self.install_latest_version().await
+    }
+
+    async fn install_pinned_version(&self) -> Result<InstallResult, SandboxSdkError> {
         fs::create_dir_all(self.component_dir())?;
         let lock_path = self
             .component_dir()
             .join(format!(".{}-{}.lock", self.version, self.target.as_str()));
         let _lock = acquire_lockfile(&lock_path, self.lock_timeout, self.lock_stale).await?;
 
-        if let Some(cached) = self.check_cached() {
+        if let Some(cached) = self.check_cached_version(&self.version) {
             return Ok(cached);
         }
 
@@ -420,10 +684,128 @@ impl SandboxBinaryInstaller {
             None => self.download_remote_bundle().await?,
         };
 
+        self.verify_and_commit_bundle(&fetched)
+    }
+
+    async fn install_latest_version(&self) -> Result<InstallResult, SandboxSdkError> {
+        if let Some(dir) = &self.offline_dir {
+            let (resolved_dir, manifest, artifact) = self.load_offline_manifest(dir)?;
+            let resolved_version = manifest.version.clone();
+            if let Some(cached) = self.check_cached_matching_artifact(&resolved_version, &artifact)
+            {
+                return Ok(cached);
+            }
+
+            fs::create_dir_all(self.component_dir())?;
+            let lock_path = self
+                .component_dir()
+                .join(format!(".{resolved_version}-{}.lock", self.target.as_str()));
+            let _lock = acquire_lockfile(&lock_path, self.lock_timeout, self.lock_stale).await?;
+
+            if let Some(cached) = self.check_cached_matching_artifact(&resolved_version, &artifact)
+            {
+                return Ok(cached);
+            }
+
+            let safe_file_name = assert_safe_file_name(&artifact.file_name)?;
+            let archive_path = assert_path_within_root(&resolved_dir, safe_file_name)?;
+            let archive_bytes = read_file_bounded(&archive_path, self.max_download_bytes)?;
+            return self.verify_and_commit_bundle(&FetchedBundle {
+                version: resolved_version,
+                artifact,
+                archive_bytes,
+                source: InstallSource::Offline,
+            });
+        }
+
+        // Fetch and verify the remote manifest first (with auth token ONLY for manifest_url).
+        let manifest_url = self.effective_manifest_url()?;
+        let (final_manifest_url, manifest_bytes) = match self
+            .fetch_bytes_bounded(
+                &manifest_url,
+                MAX_MANIFEST_DOWNLOAD_BYTES,
+                self.auth_token.as_deref(),
+            )
+            .await
+        {
+            Ok(ok) => ok,
+            Err(err) => {
+                // Gracefully fall back to newest valid cached version ONLY on transient network
+                // errors — NEVER on 401/403 auth failure, 404, insecure URL, or redirect downgrade!
+                if is_network_fallback_error(&err)
+                    && let Some(cached) = self.find_newest_cached()
+                {
+                    return Ok(cached);
+                }
+                return Err(err);
+            }
+        };
+
+        // Fail closed on malformed JSON, invalid manifest fields, or invalid Ed25519 signature!
+        let raw_manifest: Value = serde_json::from_slice(&manifest_bytes)?;
+        let (manifest, artifact) = self.resolve_manifest_artifact(&raw_manifest)?;
+        let resolved_version = manifest.version.clone();
+
+        // 0-byte archive skip when the latest signed version + sha256 is already cached locally!
+        if let Some(cached) = self.check_cached_matching_artifact(&resolved_version, &artifact) {
+            return Ok(cached);
+        }
+
+        fs::create_dir_all(self.component_dir())?;
+        let lock_path = self
+            .component_dir()
+            .join(format!(".{resolved_version}-{}.lock", self.target.as_str()));
+        let _lock = acquire_lockfile(&lock_path, self.lock_timeout, self.lock_stale).await?;
+
+        if let Some(cached) = self.check_cached_matching_artifact(&resolved_version, &artifact) {
+            return Ok(cached);
+        }
+
+        let archive_bytes = match self
+            .download_artifact_archive(&final_manifest_url, &artifact)
+            .await
+        {
+            Ok(bytes) => bytes,
+            Err(err) => {
+                if is_network_fallback_error(&err)
+                    && let Some(cached) = self.find_newest_cached()
+                {
+                    return Ok(cached);
+                }
+                return Err(err);
+            }
+        };
+
+        self.verify_and_commit_bundle(&FetchedBundle {
+            version: resolved_version,
+            artifact,
+            archive_bytes,
+            source: InstallSource::Remote,
+        })
+    }
+
+    fn check_cached_matching_artifact(
+        &self,
+        version: &str,
+        artifact: &ManifestArtifactEntry,
+    ) -> Option<InstallResult> {
+        let cached = self.check_cached_version(version)?;
+        let expected_sha = artifact.sha256.to_ascii_lowercase();
+        if cached.sha256.as_deref() == Some(expected_sha.as_str()) {
+            Some(cached)
+        } else {
+            None
+        }
+    }
+
+    fn verify_and_commit_bundle(
+        &self,
+        fetched: &FetchedBundle,
+    ) -> Result<InstallResult, SandboxSdkError> {
         // Fail closed in memory BEFORE creating any staging or target directories.
         verify_archive_integrity(&fetched.archive_bytes, &fetched.artifact, &self.public_key)?;
 
-        let version_parent = self.component_dir().join(&self.version);
+        let version_parent = self.component_dir().join(&fetched.version);
         fs::create_dir_all(&version_parent)?;
 
         let staging_dir = version_parent.join(format!(
@@ -464,7 +846,7 @@ impl SandboxBinaryInstaller {
 
         let receipt = InstallReceipt {
             component: self.component.clone(),
-            version: self.version.clone(),
+            version: fetched.version.clone(),
             target: self.target.as_str().to_string(),
             sha256: fetched.artifact.sha256.to_ascii_lowercase(),
             public_key_fingerprint: self.public_key.fingerprint(),
@@ -474,9 +856,9 @@ impl SandboxBinaryInstaller {
         let receipt_json = format!("{}\n", serde_json::to_string_pretty(&receipt)?);
         fs::write(staging_dir.join(INSTALL_RECEIPT_FILENAME), receipt_json)?;
 
-        let install_dir = self.install_dir();
+        let install_dir = self.install_dir_for_version(&fetched.version);
         if install_dir.exists() {
-            // An earlier interrupted or key-rotated slot exists without a valid receipt; replace atomically.
+            // An earlier interrupted, republished, or key-rotated slot exists; replace atomically.
             let stale_backup = version_parent.join(format!(
                 ".stale-{}-{}",
                 self.target.as_str(),
@@ -499,7 +881,7 @@ impl SandboxBinaryInstaller {
                     staging_guard.commit();
                 }
                 Err(err) => {
-                    if let Some(raced) = self.check_cached() {
+                    if let Some(raced) = self.check_cached_version(&fetched.version) {
                         return Ok(raced);
                     }
                     return Err(SandboxSdkError::Io(err));
@@ -510,7 +892,7 @@ impl SandboxBinaryInstaller {
         let final_binary = assert_path_within_root(&install_dir, &executable_rel_path)?;
         Ok(InstallResult {
             component: self.component.clone(),
-            version: self.version.clone(),
+            version: fetched.version.clone(),
             target: self.target,
             install_dir,
             binary_path: final_binary,
@@ -522,45 +904,87 @@ impl SandboxBinaryInstaller {
         })
     }
 
+    fn effective_manifest_url(&self) -> Result<Url, SandboxSdkError> {
+        if let Some(url) = &self.manifest_url {
+            return Ok(url.clone());
+        }
+        let manifest_url_str = if self.is_latest() {
+            format!(
+                "{}/{}/latest.json",
+                self.base_url.as_str().trim_end_matches('/'),
+                self.component
+            )
+        } else {
+            format!(
+                "{}/{}/v{}/manifest.json",
+                self.base_url.as_str().trim_end_matches('/'),
+                self.component,
+                self.version
+            )
+        };
+        validate_download_url(&manifest_url_str, self.allow_loopback_http)
+    }
+
     fn resolve_manifest_artifact(
         &self,
         raw_manifest: &Value,
     ) -> Result<(ReleaseManifest, ManifestArtifactEntry), SandboxSdkError> {
         let manifest = parse_and_validate_manifest_value(raw_manifest)?;
-        if manifest.component != self.component || manifest.version != self.version {
+        if manifest.component != self.component
+            || (!self.is_latest() && manifest.version != self.version)
+        {
             return Err(SandboxSdkError::ManifestInvalid(format!(
                 "manifest identity mismatch: expected {}@{}, got {}@{}",
                 self.component, self.version, manifest.component, manifest.version
             )));
         }
 
-        // Verify top-level Ed25519 manifest signature BEFORE trusting artifact URLs or metadata.
+        // Verify top-level Ed25519 manifest signature BEFORE trusting artifact URLs, downloadUrl,
+        // version resolution, or metadata.
         verify_manifest_signature_value(raw_manifest, &self.public_key)?;
 
         let artifact = manifest.artifact_for(self.target).cloned().ok_or_else(|| {
             SandboxSdkError::ManifestInvalid(format!(
                 "manifest for {}@{} has no artifact for target {}",
-                self.component, self.version, self.target
+                manifest.component, manifest.version, self.target
             ))
         })?;
         Ok((manifest, artifact))
     }
 
-    fn load_offline_bundle(&self, offline_dir: &Path) -> Result<FetchedBundle, SandboxSdkError> {
-        let candidates = [
-            offline_dir.join(&self.component).join(&self.version),
-            offline_dir
-                .join(&self.component)
-                .join(format!("v{}", self.version)),
-            offline_dir.to_path_buf(),
-        ];
+    fn load_offline_manifest(
+        &self,
+        offline_dir: &Path,
+    ) -> Result<(PathBuf, ReleaseManifest, ManifestArtifactEntry), SandboxSdkError> {
+        let candidates: Vec<(PathBuf, &'static str)> = if self.is_latest() {
+            vec![
+                (offline_dir.join(&self.component), "latest.json"),
+                (offline_dir.to_path_buf(), "latest.json"),
+                (offline_dir.join(&self.component), "manifest.json"),
+                (offline_dir.to_path_buf(), "manifest.json"),
+            ]
+        } else {
+            vec![
+                (
+                    offline_dir.join(&self.component).join(&self.version),
+                    "manifest.json",
+                ),
+                (
+                    offline_dir
+                        .join(&self.component)
+                        .join(format!("v{}", self.version)),
+                    "manifest.json",
+                ),
+                (offline_dir.to_path_buf(), "manifest.json"),
+            ]
+        };
 
-        let resolved_dir = candidates
+        let (resolved_dir, manifest_file) = candidates
             .into_iter()
-            .find(|dir| dir.join("manifest.json").is_file())
+            .find(|(dir, fname)| dir.join(fname).is_file())
             .ok_or_else(|| {
                 SandboxSdkError::ManifestInvalid(format!(
-                    "offline manifest.json not found for {}@{} under '{}'",
+                    "offline manifest not found for {}@{} under '{}'",
                     self.component,
                     self.version,
                     offline_dir.display()
@@ -568,17 +992,22 @@ impl SandboxBinaryInstaller {
             })?;
 
         let manifest_bytes = read_file_bounded(
-            &resolved_dir.join("manifest.json"),
+            &resolved_dir.join(manifest_file),
             MAX_MANIFEST_DOWNLOAD_BYTES,
         )?;
         let raw_manifest: Value = serde_json::from_slice(&manifest_bytes)?;
-        let (_manifest, artifact) = self.resolve_manifest_artifact(&raw_manifest)?;
+        let (manifest, artifact) = self.resolve_manifest_artifact(&raw_manifest)?;
+        Ok((resolved_dir, manifest, artifact))
+    }
 
+    fn load_offline_bundle(&self, offline_dir: &Path) -> Result<FetchedBundle, SandboxSdkError> {
+        let (resolved_dir, manifest, artifact) = self.load_offline_manifest(offline_dir)?;
         let safe_file_name = assert_safe_file_name(&artifact.file_name)?;
         let archive_path = assert_path_within_root(&resolved_dir, safe_file_name)?;
         let archive_bytes = read_file_bounded(&archive_path, self.max_download_bytes)?;
 
         Ok(FetchedBundle {
+            version: manifest.version,
             artifact,
             archive_bytes,
             source: InstallSource::Offline,
@@ -586,59 +1015,82 @@ impl SandboxBinaryInstaller {
     }
 
     async fn download_remote_bundle(&self) -> Result<FetchedBundle, SandboxSdkError> {
-        let manifest_url_str = format!(
-            "{}/{}/v{}/manifest.json",
-            self.base_url.as_str().trim_end_matches('/'),
-            self.component,
-            self.version
-        );
-        let manifest_url = validate_download_url(&manifest_url_str, self.allow_loopback_http)?;
-
+        let manifest_url = self.effective_manifest_url()?;
         let (final_manifest_url, manifest_bytes) = self
-            .fetch_bytes_bounded(&manifest_url, MAX_MANIFEST_DOWNLOAD_BYTES)
+            .fetch_bytes_bounded(
+                &manifest_url,
+                MAX_MANIFEST_DOWNLOAD_BYTES,
+                self.auth_token.as_deref(),
+            )
             .await?;
         let raw_manifest: Value = serde_json::from_slice(&manifest_bytes)?;
-        let (_manifest, artifact) = self.resolve_manifest_artifact(&raw_manifest)?;
+        let (manifest, artifact) = self.resolve_manifest_artifact(&raw_manifest)?;
 
-        let archive_url = final_manifest_url.join(&artifact.url).map_err(|err| {
-            SandboxSdkError::ManifestInvalid(format!(
-                "invalid artifact url '{}': {err}",
-                artifact.url
-            ))
-        })?;
-        // Prevent a manifest served over HTTPS from pointing to an HTTP archive URL.
-        validate_redirect_transition(&final_manifest_url, &archive_url, self.allow_loopback_http)?;
-
-        let (_final_archive_url, archive_bytes) = self
-            .fetch_bytes_bounded(&archive_url, self.max_download_bytes)
+        let archive_bytes = self
+            .download_artifact_archive(&final_manifest_url, &artifact)
             .await?;
 
         Ok(FetchedBundle {
+            version: manifest.version,
             artifact,
             archive_bytes,
             source: InstallSource::Remote,
         })
     }
 
+    async fn download_artifact_archive(
+        &self,
+        final_manifest_url: &Url,
+        artifact: &ManifestArtifactEntry,
+    ) -> Result<Vec<u8>, SandboxSdkError> {
+        let raw_archive_url = artifact.preferred_download_url();
+        let archive_url = final_manifest_url.join(raw_archive_url).map_err(|err| {
+            SandboxSdkError::ManifestInvalid(format!(
+                "invalid artifact download URL '{}': {err}",
+                raw_archive_url
+            ))
+        })?;
+        // Enforce HTTPS / loopback policy AND block HTTPS -> HTTP downgrade from manifest URL.
+        validate_redirect_transition(final_manifest_url, &archive_url, self.allow_loopback_http)?;
+
+        // SECURITY CRITICAL: NEVER attach `Authorization` when downloading the archive from
+        // `downloadUrl` (OBS presigned URL) or `artifact.url`!
+        let (_final_archive_url, archive_bytes) = self
+            .fetch_bytes_bounded(&archive_url, self.max_download_bytes, None)
+            .await?;
+        Ok(archive_bytes)
+    }
+
     async fn fetch_bytes_bounded(
         &self,
         initial_url: &Url,
         max_bytes: u64,
+        auth_token: Option<&str>,
     ) -> Result<(Url, Vec<u8>), SandboxSdkError> {
         let mut current_url = initial_url.clone();
+        // SECURITY CRITICAL: `Authorization: Bearer <token>` is ONLY attached to `initial_url`
+        // (and same-origin redirects), and permanently stripped on any cross-origin redirect.
+        let mut send_auth = auth_token
+            .map(str::trim)
+            .filter(|t| !t.is_empty());
 
         for hop in 0..=MAX_REDIRECT_HOPS {
             let client = build_download_client(&current_url, self.http_timeout)?;
-            let mut response = client
-                .get(current_url.clone())
-                .send()
-                .await
-                .map_err(|err| {
-                    SandboxSdkError::HttpTransport(format!(
-                        "download request to '{}' failed: {err}",
-                        current_url
+            let mut req = client.get(current_url.clone());
+            if let Some(token) = send_auth {
+                let auth_val = HeaderValue::from_str(&format!("Bearer {token}")).map_err(|err| {
+                    SandboxSdkError::InvalidArgument(format!(
+                        "invalid manifest Bearer token header value: {err}"
                     ))
                 })?;
+                req = req.header(AUTHORIZATION, auth_val);
+            }
+            let mut response = req.send().await.map_err(|err| {
+                SandboxSdkError::HttpTransport(format!(
+                    "download request to '{}' failed: {err}",
+                    current_url
+                ))
+            })?;
 
             let status = response.status();
             if status.is_redirection() {
@@ -664,15 +1116,22 @@ impl SandboxBinaryInstaller {
                     ))
                 })?;
                 validate_redirect_transition(&current_url, &next_url, self.allow_loopback_http)?;
+                if !is_same_origin(initial_url, &next_url) {
+                    send_auth = None;
+                }
                 current_url = next_url;
                 continue;
             }
 
             if !status.is_success() {
+                let code = status.as_u16();
+                if status.is_client_error() {
+                    let body_text = read_bounded_error_body(&mut response).await;
+                    return Err(SandboxSdkError::from_daemon_response(code, &body_text));
+                }
                 return Err(SandboxSdkError::HttpTransport(format!(
-                    "download failed for '{}': HTTP {}",
-                    current_url,
-                    status.as_u16()
+                    "download failed for '{}': HTTP {code}",
+                    current_url
                 )));
             }
 
@@ -755,9 +1214,86 @@ impl SandboxBinaryInstaller {
 }
 
 struct FetchedBundle {
+    version: String,
     artifact: ManifestArtifactEntry,
     archive_bytes: Vec<u8>,
     source: InstallSource,
+}
+
+fn is_same_origin(a: &Url, b: &Url) -> bool {
+    let oa = a.origin();
+    let ob = b.origin();
+    oa.is_tuple() && oa == ob
+}
+
+fn is_network_fallback_error(err: &SandboxSdkError) -> bool {
+    matches!(err, SandboxSdkError::HttpTransport(_))
+}
+
+async fn read_bounded_error_body(response: &mut reqwest::Response) -> String {
+    let mut buf = Vec::new();
+    while let Ok(Some(chunk)) = response.chunk().await {
+        let remaining = MAX_ERROR_BODY_BYTES.saturating_sub(buf.len());
+        if remaining == 0 {
+            break;
+        }
+        let take = chunk.len().min(remaining);
+        buf.extend_from_slice(&chunk[..take]);
+        if buf.len() >= MAX_ERROR_BODY_BYTES {
+            break;
+        }
+    }
+    String::from_utf8_lossy(&buf).into_owned()
+}
+
+fn parse_semver_parts(v: &str) -> ((u64, u64, u64), Option<&str>) {
+    let no_build = v.split('+').next().unwrap_or(v);
+    let (core, pre) = match no_build.find('-') {
+        Some(idx) => (&no_build[..idx], Some(&no_build[idx + 1..])),
+        None => (no_build, None),
+    };
+    let mut nums = core.split('.').map(|p| p.parse::<u64>().unwrap_or(0));
+    let triple = (
+        nums.next().unwrap_or(0),
+        nums.next().unwrap_or(0),
+        nums.next().unwrap_or(0),
+    );
+    (triple, pre)
+}
+
+fn compare_semver(a: &str, b: &str) -> Ordering {
+    let (core_a, pre_a) = parse_semver_parts(a);
+    let (core_b, pre_b) = parse_semver_parts(b);
+    match core_a.cmp(&core_b) {
+        Ordering::Equal => match (pre_a, pre_b) {
+            (None, None) => Ordering::Equal,
+            (None, Some(_)) => Ordering::Greater,
+            (Some(_), None) => Ordering::Less,
+            (Some(pa), Some(pb)) => {
+                let mut ia = pa.split('.');
+                let mut ib = pb.split('.');
+                loop {
+                    match (ia.next(), ib.next()) {
+                        (None, None) => return Ordering::Equal,
+                        (None, Some(_)) => return Ordering::Less,
+                        (Some(_), None) => return Ordering::Greater,
+                        (Some(sa), Some(sb)) => {
+                            let ord = match (sa.parse::<u64>(), sb.parse::<u64>()) {
+                                (Ok(na), Ok(nb)) => na.cmp(&nb),
+                                (Ok(_), Err(_)) => Ordering::Less,
+                                (Err(_), Ok(_)) => Ordering::Greater,
+                                (Err(_), Err(_)) => sa.cmp(sb),
+                            };
+                            if ord != Ordering::Equal {
+                                return ord;
+                            }
+                        }
+                    }
+                }
+            }
+        },
+        other => other,
+    }
 }
 
 fn default_runtime_cache_root() -> Result<PathBuf, SandboxSdkError> {

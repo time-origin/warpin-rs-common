@@ -18,17 +18,21 @@ use tokio_stream::wrappers::UnboundedReceiverStream;
 
 use warpin_sandbox_sdk::{
     AxNode, ConsoleMessage, DomElementSummary, DomSummary, ERR_NON_LOOPBACK_URL_FORBIDDEN,
-    ERR_OS_PERMISSION_REQUIRED, ERR_PATH_OUTSIDE_PROJECT, IsolationMode, LogEntry, LogStream,
-    LogStreamFilter, NetworkFailure, OsPermissionGuide, ProcessListResult, ProcessLogSlice,
-    ProcessLogsQuery, ProcessStartRequest, ProcessStartResult, ProcessState, ProcessStopRequest,
-    ProcessStopResult, ProcessSummary, ProcessWaitReadyRequest, ProcessWaitReadyResult, Rect,
-    ResolutionTier, SandboxClient, SandboxEventKind, SandboxHealth, SandboxSdkError,
-    SessionCleanupResult, SessionDiagnostics, SimulatorTab, SnapshotListResult, SnapshotRecord,
-    SnapshotRecordRequest, SnapshotRecordResult, SnapshotVerdict, SpawnDaemonOptions, UiAction,
-    UiActionRequest, UiActionResult, UiActionTarget, UiAxTreeRequest, UiAxTreeResult,
+    ERR_OS_PERMISSION_REQUIRED, ERR_PATH_OUTSIDE_PROJECT, EffectiveResourceLimitsView,
+    IsolationMode, LogEntry, LogStream, LogStreamFilter, NetworkFailure, OsPermissionGuide,
+    ProcessListResult, ProcessLogSlice, ProcessLogsQuery, ProcessMetricsResponse,
+    ProcessResourceUsageView, ProcessStartRequest, ProcessStartResult, ProcessState,
+    ProcessStopRequest, ProcessStopResult, ProcessSummary, ProcessWaitReadyRequest,
+    ProcessWaitReadyResult, Rect, ResizePtyRequest, ResizePtyResponse, ResolutionTier,
+    SANDBOX_PROTOCOL_VERSION, SandboxClient, SandboxEventKind, SandboxHealth, SandboxProcessView,
+    SandboxSdkError, SessionCleanupResult, SessionDiagnostics, SimulatorTab, SnapshotListResult,
+    SnapshotRecord, SnapshotRecordRequest, SnapshotRecordResult, SnapshotVerdict,
+    SpawnDaemonOptions, StartProcessRequest, TerminalScreenResponse, TerminationReasonView,
+    UiAction, UiActionRequest, UiActionResult, UiActionTarget, UiAxTreeRequest, UiAxTreeResult,
     UiWebProbeRequest, UiWebProbeResult, UiWindowCaptureRequest, UiWindowCaptureResult, Viewport,
     WebPageMetrics, WindowCloseRequest, WindowCloseResult, WindowFocus, WindowOpenRequest,
-    WindowOpenResult, validate_loopback_bind_addr, validate_loopback_url,
+    WindowOpenResult, WriteStdinRequest, WriteStdinResponse, validate_loopback_bind_addr,
+    validate_loopback_url,
 };
 
 const TEST_TOKEN: &str = "warpin-test-bearer-token-256bit";
@@ -145,6 +149,10 @@ async fn spawn_mock_daemon(
                         started_at_ms: 1_700_000_000_000,
                         state: ProcessState::Running,
                         isolation_mode: req.isolation_mode,
+                        terminal_mode: req.terminal_mode.or_else(|| Some("pipe".to_string())),
+                        stdin_open: req.enable_stdin.or(Some(false)),
+                        termination_reason: None,
+                        resource_usage: None,
                     })
                     .into_response()
                 },
@@ -175,6 +183,17 @@ async fn spawn_mock_daemon(
                             state: ProcessState::Running,
                             exit_code: None,
                             isolation_mode: Some(IsolationMode::StandardProcessGroup),
+                            terminal_mode: Some("pty".to_string()),
+                            stdin_open: Some(true),
+                            termination_reason: None,
+                            resource_usage: Some(ProcessResourceUsageView {
+                                rss_bytes: 12 * 1024 * 1024,
+                                peak_rss_bytes: 16 * 1024 * 1024,
+                                cpu_percent: 3.25,
+                                cpu_time_ms: 140,
+                                process_count: 1,
+                                sampled_at_ms: 1_700_000_000_500,
+                            }),
                         }],
                     })
                     .into_response()
@@ -261,6 +280,158 @@ async fn spawn_mock_daemon(
                         killed_pids_count: 2,
                         forced_sigkill: req.force.unwrap_or(false),
                         duration_ms: 85,
+                    })
+                    .into_response()
+                },
+            ),
+        )
+        .route(
+            "/v1/sessions/{sid}/processes/{pid}/stdin",
+            post(
+                |State(st): State<MockDaemonState>,
+                 headers: HeaderMap,
+                 Path((sid, pid)): Path<(String, String)>,
+                 Json(req): Json<WriteStdinRequest>| async move {
+                    if let Err(resp) = check_auth(&headers, &st.expected_token) {
+                        return resp;
+                    }
+                    if let Err(resp) = check_session(&sid, &st.session_owner) {
+                        return resp;
+                    }
+                    let closed = req.close_stdin.unwrap_or(false);
+                    let bytes = req
+                        .data
+                        .as_ref()
+                        .map(|d| d.len())
+                        .or_else(|| req.key.as_ref().map(|_| 3))
+                        .unwrap_or(0);
+                    Json(WriteStdinResponse {
+                        process_id: pid,
+                        bytes_written: bytes,
+                        stdin_open: !closed,
+                        closed_stdin: closed,
+                    })
+                    .into_response()
+                },
+            ),
+        )
+        .route(
+            "/v1/sessions/{sid}/processes/{pid}/resize",
+            post(
+                |State(st): State<MockDaemonState>,
+                 headers: HeaderMap,
+                 Path((sid, pid)): Path<(String, String)>,
+                 Json(req): Json<ResizePtyRequest>| async move {
+                    if let Err(resp) = check_auth(&headers, &st.expected_token) {
+                        return resp;
+                    }
+                    if let Err(resp) = check_session(&sid, &st.session_owner) {
+                        return resp;
+                    }
+                    if pid == "proc-pipe" {
+                        return (
+                            StatusCode::BAD_REQUEST,
+                            Json(json!({
+                                "error": {
+                                    "code": "UNSUPPORTED_FOR_PIPE",
+                                    "message": "resize is only supported for PTY processes"
+                                }
+                            })),
+                        )
+                            .into_response();
+                    }
+                    Json(ResizePtyResponse {
+                        process_id: pid,
+                        cols: req.cols,
+                        rows: req.rows,
+                    })
+                    .into_response()
+                },
+            ),
+        )
+        .route(
+            "/v1/sessions/{sid}/processes/{pid}/terminal",
+            get(
+                |State(st): State<MockDaemonState>,
+                 headers: HeaderMap,
+                 Path((sid, pid)): Path<(String, String)>| async move {
+                    if let Err(resp) = check_auth(&headers, &st.expected_token) {
+                        return resp;
+                    }
+                    if let Err(resp) = check_session(&sid, &st.session_owner) {
+                        return resp;
+                    }
+                    Json(TerminalScreenResponse {
+                        process_id: pid,
+                        terminal_mode: "pty".to_string(),
+                        cols: 100,
+                        rows: 30,
+                        cursor_row: 2,
+                        cursor_col: 14,
+                        alternate_screen: true,
+                        plain_text: "Score: 42\nSnake >>>".to_string(),
+                        lines: vec!["Score: 42".to_string(), "Snake >>>".to_string()],
+                        ansi_lines: vec![
+                            "\u{1b}[32mScore: 42\u{1b}[0m".to_string(),
+                            "Snake >>>".to_string(),
+                        ],
+                        state: ProcessState::Running,
+                        exit_code: None,
+                        updated_at_ms: 1_700_000_001_234,
+                        resource_usage: Some(ProcessResourceUsageView {
+                            rss_bytes: 20 * 1024 * 1024,
+                            peak_rss_bytes: 24 * 1024 * 1024,
+                            cpu_percent: 12.5,
+                            cpu_time_ms: 350,
+                            process_count: 2,
+                            sampled_at_ms: 1_700_000_001_200,
+                        }),
+                        termination_reason: None,
+                    })
+                    .into_response()
+                },
+            ),
+        )
+        .route(
+            "/v1/sessions/{sid}/processes/{pid}/metrics",
+            get(
+                |State(st): State<MockDaemonState>,
+                 headers: HeaderMap,
+                 Path((sid, pid)): Path<(String, String)>| async move {
+                    if let Err(resp) = check_auth(&headers, &st.expected_token) {
+                        return resp;
+                    }
+                    if let Err(resp) = check_session(&sid, &st.session_owner) {
+                        return resp;
+                    }
+                    Json(ProcessMetricsResponse {
+                        process_id: pid,
+                        session_id: sid,
+                        pid: 4242,
+                        pgid: 4242,
+                        state: ProcessState::ResourceLimitExceeded,
+                        exit_code: Some(137),
+                        uptime_ms: 1250,
+                        limits: EffectiveResourceLimitsView {
+                            max_memory_mb: 64,
+                            max_cpu_time_secs: 30,
+                            max_tree_processes: 16,
+                            max_lifetime_secs: 300,
+                        },
+                        usage: ProcessResourceUsageView {
+                            rss_bytes: 70 * 1024 * 1024,
+                            peak_rss_bytes: 72 * 1024 * 1024,
+                            cpu_percent: 88.4,
+                            cpu_time_ms: 910,
+                            process_count: 1,
+                            sampled_at_ms: 1_700_000_001_500,
+                        },
+                        termination_reason: Some(TerminationReasonView {
+                            kind: "memory_limit_exceeded".to_string(),
+                            limit_value: 64 * 1024 * 1024,
+                            observed_value: 70 * 1024 * 1024,
+                            message: "process tree RSS exceeded 64 MiB limit".to_string(),
+                        }),
                     })
                     .into_response()
                 },
@@ -777,17 +948,36 @@ async fn client_exercises_all_v1_endpoints_auth_401_403_404_and_sse() {
                 isolation_mode: Some(IsolationMode::StandardProcessGroup),
                 isolated_home: Some(true),
                 max_lifetime_secs: Some(300),
+                terminal_mode: Some("pty".to_string()),
+                pty_cols: Some(100),
+                pty_rows: Some(30),
+                enable_stdin: Some(true),
+                max_memory_mb: Some(256),
+                max_cpu_time_secs: Some(120),
+                max_tree_processes: Some(16),
             },
         )
         .await
         .unwrap();
     assert_eq!(started.process_id, "proc-1");
     assert_eq!(started.allocated_port, Some(43123));
+    assert_eq!(started.terminal_mode.as_deref(), Some("pty"));
+    assert_eq!(started.stdin_open, Some(true));
 
     // 3. GET /v1/sessions/{sid}/processes
     let listed = client.list_processes("sess-alpha").await.unwrap();
     assert_eq!(listed.processes.len(), 1);
     assert_eq!(listed.processes[0].command, "node");
+    assert_eq!(listed.processes[0].terminal_mode.as_deref(), Some("pty"));
+    assert_eq!(listed.processes[0].stdin_open, Some(true));
+    assert_eq!(
+        listed.processes[0]
+            .resource_usage
+            .as_ref()
+            .unwrap()
+            .process_count,
+        1
+    );
 
     // 4. POST /v1/sessions/{sid}/processes/{pid}/wait-ready
     let ready = client
@@ -1040,12 +1230,20 @@ async fn client_exercises_all_v1_endpoints_auth_401_403_404_and_sse() {
     assert_eq!(evt2.id.as_deref(), Some("evt-2"));
     assert_eq!(evt2.kind(), SandboxEventKind::SnapshotAdded);
 
-    // Push a live runtime event while connected.
+    // Push live runtime events while connected (including Protocol 1.1.0 SSE kinds).
     if let Some(tx) = state.sse_tx.lock().unwrap().as_ref() {
         let _ = tx.send(Ok(Event::default()
             .id("evt-3")
             .event("window_focus")
             .data(r#"{"tab":"compare"}"#)));
+        let _ = tx.send(Ok(Event::default()
+            .id("evt-4")
+            .event("process_metrics")
+            .data(r#"{"processId":"proc-1","usage":{"rssBytes":1048576,"cpuPercent":5.5}}"#)));
+        let _ = tx.send(Ok(Event::default()
+            .id("evt-5")
+            .event("terminal_update")
+            .data(r#"{"processId":"proc-1","cols":80,"rows":24}"#)));
     }
     let evt3 = tokio::time::timeout(Duration::from_secs(3), events.next_event())
         .await
@@ -1054,9 +1252,124 @@ async fn client_exercises_all_v1_endpoints_auth_401_403_404_and_sse() {
         .unwrap();
     assert_eq!(evt3.kind(), SandboxEventKind::WindowFocus);
     assert_eq!(evt3.data["tab"], "compare");
+
+    let evt4 = tokio::time::timeout(Duration::from_secs(3), events.next_event())
+        .await
+        .unwrap()
+        .unwrap()
+        .unwrap();
+    assert_eq!(evt4.id.as_deref(), Some("evt-4"));
+    assert_eq!(evt4.kind(), SandboxEventKind::ProcessMetrics);
+    assert_eq!(evt4.data["processId"], "proc-1");
+
+    let evt5 = tokio::time::timeout(Duration::from_secs(3), events.next_event())
+        .await
+        .unwrap()
+        .unwrap()
+        .unwrap();
+    assert_eq!(evt5.id.as_deref(), Some("evt-5"));
+    assert_eq!(evt5.kind(), SandboxEventKind::TerminalUpdate);
+    assert_eq!(evt5.data["cols"], 80);
     events.close();
 
-    // 6. POST /v1/sessions/{sid}/processes/{pid}/stop
+    // 6. POST /v1/sessions/{sid}/processes/{pid}/stdin, /resize, /terminal, /metrics (Protocol 1.1.0)
+    let stdin_res = client
+        .write_stdin("sess-alpha", "proc-1", &WriteStdinRequest::utf8("hello\n", false))
+        .await
+        .unwrap();
+    assert_eq!(stdin_res.process_id, "proc-1");
+    assert_eq!(stdin_res.bytes_written, 6);
+    assert!(stdin_res.stdin_open);
+    assert!(!stdin_res.closed_stdin);
+
+    let key_res = client
+        .write_stdin("sess-alpha", "proc-1", &WriteStdinRequest::key("up"))
+        .await
+        .unwrap();
+    assert_eq!(key_res.bytes_written, 3);
+
+    let eof_res = client
+        .write_stdin("sess-alpha", "proc-1", &WriteStdinRequest::close_only())
+        .await
+        .unwrap();
+    assert!(!eof_res.stdin_open);
+    assert!(eof_res.closed_stdin);
+
+    let resized = client
+        .resize_pty("sess-alpha", "proc-1", 120, 40)
+        .await
+        .unwrap();
+    assert_eq!(resized.process_id, "proc-1");
+    assert_eq!(resized.cols, 120);
+    assert_eq!(resized.rows, 40);
+
+    let pipe_resize_err = client
+        .resize_pty("sess-alpha", "proc-pipe", 120, 40)
+        .await
+        .unwrap_err();
+    assert_eq!(pipe_resize_err.http_status(), Some(400));
+    assert_eq!(pipe_resize_err.code(), "UNSUPPORTED_FOR_PIPE");
+
+    let term = client.read_terminal("sess-alpha", "proc-1").await.unwrap();
+    assert_eq!(term.process_id, "proc-1");
+    assert_eq!(term.terminal_mode, "pty");
+    assert_eq!((term.cols, term.rows), (100, 30));
+    assert_eq!((term.cursor_row, term.cursor_col), (2, 14));
+    assert!(term.alternate_screen);
+    assert!(term.plain_text.contains("Score: 42"));
+    assert_eq!(term.lines.len(), 2);
+    assert_eq!(term.ansi_lines.len(), 2);
+    assert_eq!(term.resource_usage.as_ref().unwrap().process_count, 2);
+
+    let metrics = client.read_metrics("sess-alpha", "proc-1").await.unwrap();
+    assert_eq!(metrics.process_id, "proc-1");
+    assert_eq!(metrics.session_id, "sess-alpha");
+    assert_eq!(metrics.state, ProcessState::ResourceLimitExceeded);
+    assert_eq!(metrics.exit_code, Some(137));
+    assert_eq!(metrics.limits.max_memory_mb, 64);
+    assert_eq!(metrics.limits.max_cpu_time_secs, 30);
+    assert_eq!(metrics.limits.max_tree_processes, 16);
+    assert_eq!(metrics.usage.rss_bytes, 70 * 1024 * 1024);
+    assert_eq!(
+        metrics.termination_reason.as_ref().unwrap().kind,
+        "memory_limit_exceeded"
+    );
+
+    // Path traversal guard enforced on all 4 new endpoints.
+    assert_eq!(
+        client
+            .write_stdin("../bad", "proc-1", &WriteStdinRequest::close_only())
+            .await
+            .unwrap_err()
+            .code(),
+        "INVALID_ARGUMENT"
+    );
+    assert_eq!(
+        client
+            .resize_pty("sess-alpha", "../bad", 80, 24)
+            .await
+            .unwrap_err()
+            .code(),
+        "INVALID_ARGUMENT"
+    );
+    assert_eq!(
+        client
+            .read_terminal("sess-alpha", "a/b")
+            .await
+            .unwrap_err()
+            .code(),
+        "INVALID_ARGUMENT"
+    );
+    assert_eq!(
+        client
+            .read_metrics("sess-alpha", "a?b")
+            .await
+            .unwrap_err()
+            .code(),
+        "INVALID_ARGUMENT"
+    );
+
+    // 6f. POST /v1/sessions/{sid}/processes/{pid}/stop
     let stopped = client
         .stop_process(
             "sess-alpha",
@@ -1378,4 +1691,213 @@ fn wire_compatibility_with_warpin_sandbox_serve_payloads() {
         let parsed: IsolationMode = serde_json::from_value(json!(strict_variant)).unwrap();
         assert_eq!(parsed, IsolationMode::StrictSeatbeltMacOs);
     }
+}
+
+#[test]
+fn protocol_1_1_0_dtos_backward_compatibility_and_aliases() {
+    assert_eq!(SANDBOX_PROTOCOL_VERSION, "1.1.0");
+
+    // 1. Minimal 1.0.0 StartProcessRequest omits all new 1.1.0 optional fields on wire.
+    let v1_0_req = StartProcessRequest {
+        command: "python3".to_string(),
+        args: vec!["app.py".to_string()],
+        ..Default::default()
+    };
+    let v1_0_json = serde_json::to_value(&v1_0_req).unwrap();
+    for field in [
+        "terminalMode",
+        "ptyCols",
+        "ptyRows",
+        "enableStdin",
+        "maxMemoryMb",
+        "maxCpuTimeSecs",
+        "maxTreeProcesses",
+    ] {
+        assert!(
+            v1_0_json.get(field).is_none(),
+            "1.0.0 minimal request must omit optional field {field}"
+        );
+    }
+
+    // 2. Full 1.1.0 StartProcessRequest accepts both camelCase and snake_case inputs cleanly.
+    let snake_req: StartProcessRequest = serde_json::from_value(json!({
+        "command": "snake-cli",
+        "terminal_mode": "pty",
+        "pty_cols": 90,
+        "pty_rows": 28,
+        "enable_stdin": true,
+        "max_memory_mb": 128,
+        "max_cpu_time_secs": 45,
+        "max_tree_processes": 8
+    }))
+    .unwrap();
+    assert_eq!(snake_req.terminal_mode.as_deref(), Some("pty"));
+    assert_eq!(snake_req.pty_cols, Some(90));
+    assert_eq!(snake_req.pty_rows, Some(28));
+    assert_eq!(snake_req.enable_stdin, Some(true));
+    assert_eq!(snake_req.max_memory_mb, Some(128));
+    assert_eq!(snake_req.max_cpu_time_secs, Some(45));
+    assert_eq!(snake_req.max_tree_processes, Some(8));
+
+    let camel_out = serde_json::to_value(&snake_req).unwrap();
+    assert_eq!(camel_out["terminalMode"], "pty");
+    assert_eq!(camel_out["ptyCols"], 90);
+    assert_eq!(camel_out["ptyRows"], 28);
+    assert_eq!(camel_out["enableStdin"], true);
+    assert_eq!(camel_out["maxMemoryMb"], 128);
+    assert_eq!(camel_out["maxCpuTimeSecs"], 45);
+    assert_eq!(camel_out["maxTreeProcesses"], 8);
+
+    // 3. SandboxProcessView (ProcessSummary) deserializes both 1.0.0 responses (missing new fields)
+    //    and 1.1.0 responses (with tagged-object or string terminalMode, usage, and terminationReason).
+    let legacy_view: SandboxProcessView = serde_json::from_value(json!({
+        "processId": "p-legacy",
+        "sessionId": "s-1",
+        "command": "node",
+        "args": [],
+        "cwd": "/ws",
+        "pid": 111,
+        "pgid": 111,
+        "startedAtMs": 1000,
+        "uptimeMs": 50,
+        "state": "running"
+    }))
+    .unwrap();
+    assert_eq!(legacy_view.terminal_mode, None);
+    assert_eq!(legacy_view.stdin_open, None);
+    assert_eq!(legacy_view.termination_reason, None);
+    assert_eq!(legacy_view.resource_usage, None);
+
+    let v1_1_view: SandboxProcessView = serde_json::from_value(json!({
+        "processId": "p-new",
+        "sessionId": "s-1",
+        "command": "snake-cli",
+        "pid": 222,
+        "state": "resource_limit_exceeded",
+        "terminalMode": { "kind": "pty", "cols": 80, "rows": 24 },
+        "stdinOpen": false,
+        "terminationReason": {
+            "kind": "tree_process_limit_exceeded",
+            "limitValue": 32,
+            "observedValue": 33,
+            "message": "fork bomb stopped"
+        },
+        "resourceUsage": {
+            "rssBytes": 4096,
+            "peakRssBytes": 8192,
+            "cpuPercent": 99.5,
+            "cpuTimeMs": 500,
+            "processCount": 33,
+            "sampledAtMs": 1700000000123_i64
+        }
+    }))
+    .unwrap();
+    assert_eq!(v1_1_view.state, ProcessState::ResourceLimitExceeded);
+    assert_eq!(v1_1_view.terminal_mode.as_deref(), Some("pty"));
+    assert_eq!(v1_1_view.stdin_open, Some(false));
+    assert_eq!(
+        v1_1_view.termination_reason.as_ref().unwrap().limit_value,
+        32
+    );
+    assert_eq!(
+        v1_1_view.resource_usage.as_ref().unwrap().peak_rss_bytes,
+        8192
+    );
+
+    // 4. ProcessMetricsResponse handles both sessionId and sessionKey simultaneously without
+    //    duplicate-field serde collision.
+    let dual_metrics: ProcessMetricsResponse = serde_json::from_value(json!({
+        "processId": "p-m",
+        "sessionId": "sess-1",
+        "sessionKey": "sess-1",
+        "pid": 55,
+        "pgid": 55,
+        "state": "running",
+        "uptimeMs": 200,
+        "limits": {
+            "maxMemoryMb": 2048,
+            "maxCpuTimeSecs": 900,
+            "maxTreeProcesses": 32,
+            "maxLifetimeSecs": 1800
+        },
+        "usage": {
+            "rssBytes": 1000,
+            "peakRssBytes": 2000,
+            "cpuPercent": 1.5,
+            "cpuTimeMs": 10,
+            "processCount": 1,
+            "sampledAtMs": 1700000000999_i64
+        }
+    }))
+    .unwrap();
+    assert_eq!(dual_metrics.session_id, "sess-1");
+    assert_eq!(dual_metrics.limits.max_lifetime_secs, 1800);
+
+    // 5. LogStream::Pty, LogStreamFilter::Pty, SimulatorTab::Terminal, and SSE variants.
+    assert_eq!(
+        serde_json::from_value::<LogStream>(json!("pty")).unwrap(),
+        LogStream::Pty
+    );
+    assert_eq!(LogStreamFilter::Pty.as_str(), "pty");
+    assert_eq!(
+        serde_json::to_value(SimulatorTab::Terminal).unwrap(),
+        json!("terminal")
+    );
+    assert_eq!(
+        SandboxEventKind::parse("process_metrics"),
+        SandboxEventKind::ProcessMetrics
+    );
+    assert_eq!(
+        SandboxEventKind::parse("terminal_update"),
+        SandboxEventKind::TerminalUpdate
+    );
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn spawn_accepts_protocol_1_0_0_and_1_1_0_and_rejects_2_0_0() {
+    use std::os::unix::fs::PermissionsExt;
+
+    let state = MockDaemonState {
+        expected_token: TEST_TOKEN.to_string(),
+        session_owner: "sess-v11".to_string(),
+        last_log_query: Arc::new(Mutex::new(None)),
+        permission_denied_for_window: Arc::new(Mutex::new(false)),
+        sse_tx: Arc::new(Mutex::new(None)),
+    };
+    let (addr, server) = spawn_mock_daemon(state).await;
+    let tmp = tempfile::TempDir::new().unwrap();
+
+    // 1.1.0 handshake succeeds.
+    let v11_script = tmp.path().join("fake-v11.sh");
+    std::fs::write(
+        &v11_script,
+        format!(
+            "#!/bin/sh\nprintf '{{\"protocolVersion\":\"1.1.0\",\"url\":\"http://{addr}\",\"token\":\"{TEST_TOKEN}\",\"pid\":%d,\"appVersion\":\"0.2.0\",\"windowAvailable\":true}}\\n' \"$$\"\ntrap 'exit 0' TERM INT\nwhile true; do sleep 0.2; done\n"
+        ),
+    )
+    .unwrap();
+    std::fs::set_permissions(&v11_script, std::fs::Permissions::from_mode(0o755)).unwrap();
+    let client = SandboxClient::spawn(SpawnDaemonOptions::new(&v11_script))
+        .await
+        .unwrap();
+    assert_eq!(client.handshake().unwrap().protocol_version, "1.1.0");
+    client.shutdown().await.unwrap();
+
+    // 2.0.0 handshake rejected cleanly.
+    let v20_script = tmp.path().join("fake-v20.sh");
+    std::fs::write(
+        &v20_script,
+        format!(
+            "#!/bin/sh\nprintf '{{\"protocolVersion\":\"2.0.0\",\"url\":\"http://{addr}\",\"token\":\"{TEST_TOKEN}\",\"pid\":%d,\"appVersion\":\"1.0.0\",\"windowAvailable\":true}}\\n' \"$$\"\nwhile true; do sleep 0.2; done\n"
+        ),
+    )
+    .unwrap();
+    std::fs::set_permissions(&v20_script, std::fs::Permissions::from_mode(0o755)).unwrap();
+    let err = SandboxClient::spawn(SpawnDaemonOptions::new(&v20_script))
+        .await
+        .unwrap_err();
+    assert_eq!(err.code(), "HANDSHAKE_INVALID");
+
+    server.abort();
 }

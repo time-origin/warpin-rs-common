@@ -13,6 +13,46 @@ where
     Ok(Option::<T>::deserialize(deserializer)?.unwrap_or_default())
 }
 
+fn extract_terminal_mode_value<E: serde::de::Error>(value: Value) -> Result<Option<String>, E> {
+    match value {
+        Value::Null => Ok(None),
+        Value::String(s) => Ok(Some(s)),
+        Value::Object(map) => {
+            if let Some(kind) = map.get("kind").and_then(Value::as_str) {
+                Ok(Some(kind.to_owned()))
+            } else {
+                Err(E::custom(
+                    "terminalMode object must contain a string 'kind' field",
+                ))
+            }
+        }
+        other => Err(E::custom(format!(
+            "expected terminalMode string or object, got {other}"
+        ))),
+    }
+}
+
+fn deserialize_opt_terminal_mode<'de, D>(deserializer: D) -> Result<Option<String>, D::Error>
+where
+    D: Deserializer<'de>,
+{
+    let value = Option::<Value>::deserialize(deserializer)?;
+    match value {
+        None => Ok(None),
+        Some(v) => extract_terminal_mode_value(v),
+    }
+}
+
+fn deserialize_terminal_mode<'de, D>(deserializer: D) -> Result<String, D::Error>
+where
+    D: Deserializer<'de>,
+{
+    let value = Value::deserialize(deserializer)?;
+    extract_terminal_mode_value(value)?.ok_or_else(|| {
+        serde::de::Error::custom("terminalMode cannot be null")
+    })
+}
+
 /// Single-line JSON readiness handshake emitted on stdout by `warpin-sandbox serve`.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -84,6 +124,7 @@ pub enum ProcessState {
     Exited,
     Stopped,
     TimedOut,
+    ResourceLimitExceeded,
     Failed,
 }
 
@@ -93,6 +134,7 @@ pub enum ProcessState {
 pub enum LogStream {
     Stdout,
     Stderr,
+    Pty,
 }
 
 /// Filter for reading process logs or matching `log_regex` readiness probes.
@@ -104,6 +146,7 @@ pub enum LogStreamFilter {
     All,
     Stdout,
     Stderr,
+    Pty,
 }
 
 impl LogStreamFilter {
@@ -112,8 +155,55 @@ impl LogStreamFilter {
             Self::All => "all",
             Self::Stdout => "stdout",
             Self::Stderr => "stderr",
+            Self::Pty => "pty",
         }
     }
+}
+
+/// Structured termination metadata recorded when a process exits, is stopped, times out,
+/// or trips a hard resource circuit breaker (Protocol `1.1.0`).
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct TerminationReasonView {
+    pub kind: String,
+    #[serde(default, alias = "limit_value")]
+    pub limit_value: u64,
+    #[serde(default, alias = "observed_value")]
+    pub observed_value: u64,
+    #[serde(default)]
+    pub message: String,
+}
+
+/// Aggregated resource usage snapshot across an entire managed process tree (Protocol `1.1.0`).
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ProcessResourceUsageView {
+    #[serde(default, alias = "rss_bytes")]
+    pub rss_bytes: u64,
+    #[serde(default, alias = "peak_rss_bytes")]
+    pub peak_rss_bytes: u64,
+    #[serde(default, alias = "cpu_percent")]
+    pub cpu_percent: f64,
+    #[serde(default, alias = "cpu_time_ms")]
+    pub cpu_time_ms: u64,
+    #[serde(default, alias = "process_count")]
+    pub process_count: usize,
+    #[serde(default, alias = "sampled_at_ms")]
+    pub sampled_at_ms: i64,
+}
+
+/// Effective per-process resource caps enforced by the sandbox daemon (Protocol `1.1.0`).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct EffectiveResourceLimitsView {
+    #[serde(default, alias = "max_memory_mb")]
+    pub max_memory_mb: u64,
+    #[serde(default, alias = "max_cpu_time_secs")]
+    pub max_cpu_time_secs: u64,
+    #[serde(default, alias = "max_tree_processes")]
+    pub max_tree_processes: usize,
+    #[serde(default, alias = "max_lifetime_secs")]
+    pub max_lifetime_secs: u64,
 }
 
 /// Request payload for `POST /v1/sessions/{sid}/processes`.
@@ -153,10 +243,63 @@ pub struct ProcessStartRequest {
         skip_serializing_if = "Option::is_none"
     )]
     pub max_lifetime_secs: Option<u64>,
+    /// Terminal mode (`"pipe"` or `"pty"`). Omitted for `1.0.0` compatibility when `None`.
+    #[serde(
+        default,
+        alias = "terminal_mode",
+        deserialize_with = "deserialize_opt_terminal_mode",
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub terminal_mode: Option<String>,
+    /// Requested PTY column width (clamped server-side).
+    #[serde(
+        default,
+        alias = "pty_cols",
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub pty_cols: Option<u16>,
+    /// Requested PTY row height (clamped server-side).
+    #[serde(
+        default,
+        alias = "pty_rows",
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub pty_rows: Option<u16>,
+    /// Enables writable stdin pipe in `"pipe"` terminal mode.
+    #[serde(
+        default,
+        alias = "enable_stdin",
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub enable_stdin: Option<bool>,
+    /// Optional per-process resident memory hard limit in MiB.
+    #[serde(
+        default,
+        alias = "max_memory_mb",
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub max_memory_mb: Option<u64>,
+    /// Optional per-process cumulative CPU time hard limit in seconds.
+    #[serde(
+        default,
+        alias = "max_cpu_time_secs",
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub max_cpu_time_secs: Option<u64>,
+    /// Optional per-process tree descendant process count hard limit.
+    #[serde(
+        default,
+        alias = "max_tree_processes",
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub max_tree_processes: Option<usize>,
 }
 
+/// Alias matching `warpin-sandbox` daemon wire naming (`StartProcessRequest`).
+pub type StartProcessRequest = ProcessStartRequest;
+
 /// Response payload for `POST /v1/sessions/{sid}/processes`.
-#[derive(Clone, Debug, PartialEq, Eq, Serialize)]
+#[derive(Clone, Debug, PartialEq, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct ProcessStartResult {
     pub process_id: String,
@@ -172,6 +315,14 @@ pub struct ProcessStartResult {
     pub state: ProcessState,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub isolation_mode: Option<IsolationMode>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub terminal_mode: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub stdin_open: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub termination_reason: Option<TerminationReasonView>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub resource_usage: Option<ProcessResourceUsageView>,
 }
 
 impl<'de> Deserialize<'de> for ProcessStartResult {
@@ -198,6 +349,18 @@ impl<'de> Deserialize<'de> for ProcessStartResult {
             state: ProcessState,
             #[serde(default, alias = "isolation_mode")]
             isolation_mode: Option<IsolationMode>,
+            #[serde(
+                default,
+                alias = "terminal_mode",
+                deserialize_with = "deserialize_opt_terminal_mode"
+            )]
+            terminal_mode: Option<String>,
+            #[serde(default, alias = "stdin_open")]
+            stdin_open: Option<bool>,
+            #[serde(default, alias = "termination_reason")]
+            termination_reason: Option<TerminationReasonView>,
+            #[serde(default, alias = "resource_usage")]
+            resource_usage: Option<ProcessResourceUsageView>,
         }
 
         let raw = RawStart::deserialize(deserializer)?;
@@ -210,12 +373,16 @@ impl<'de> Deserialize<'de> for ProcessStartResult {
             started_at_ms: raw.started_at_ms,
             state: raw.state,
             isolation_mode: raw.isolation_mode,
+            terminal_mode: raw.terminal_mode,
+            stdin_open: raw.stdin_open,
+            termination_reason: raw.termination_reason,
+            resource_usage: raw.resource_usage,
         })
     }
 }
 
 /// Process summary item returned inside `GET /v1/sessions/{sid}/processes`.
-#[derive(Clone, Debug, PartialEq, Eq, Serialize)]
+#[derive(Clone, Debug, PartialEq, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct ProcessSummary {
     pub process_id: String,
@@ -242,7 +409,18 @@ pub struct ProcessSummary {
     pub exit_code: Option<i32>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub isolation_mode: Option<IsolationMode>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub terminal_mode: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub stdin_open: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub termination_reason: Option<TerminationReasonView>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub resource_usage: Option<ProcessResourceUsageView>,
 }
+
+/// Alias matching `warpin-sandbox` daemon wire naming (`SandboxProcessView`).
+pub type SandboxProcessView = ProcessSummary;
 
 impl<'de> Deserialize<'de> for ProcessSummary {
     fn deserialize<D>(deserializer: D) -> Result<Self, D::Error>
@@ -284,6 +462,18 @@ impl<'de> Deserialize<'de> for ProcessSummary {
             exit_code: Option<i32>,
             #[serde(default, alias = "isolation_mode")]
             isolation_mode: Option<IsolationMode>,
+            #[serde(
+                default,
+                alias = "terminal_mode",
+                deserialize_with = "deserialize_opt_terminal_mode"
+            )]
+            terminal_mode: Option<String>,
+            #[serde(default, alias = "stdin_open")]
+            stdin_open: Option<bool>,
+            #[serde(default, alias = "termination_reason")]
+            termination_reason: Option<TerminationReasonView>,
+            #[serde(default, alias = "resource_usage")]
+            resource_usage: Option<ProcessResourceUsageView>,
         }
 
         let raw = RawSummary::deserialize(deserializer)?;
@@ -306,16 +496,226 @@ impl<'de> Deserialize<'de> for ProcessSummary {
             state: raw.state,
             exit_code: raw.exit_code,
             isolation_mode: raw.isolation_mode,
+            terminal_mode: raw.terminal_mode,
+            stdin_open: raw.stdin_open,
+            termination_reason: raw.termination_reason,
+            resource_usage: raw.resource_usage,
         })
     }
 }
 
 /// Response payload for `GET /v1/sessions/{sid}/processes`.
-#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct ProcessListResult {
     #[serde(default)]
     pub processes: Vec<ProcessSummary>,
+}
+
+/// Request payload for `POST /v1/sessions/{sid}/processes/{pid}/stdin` (Protocol `1.1.0`).
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct WriteStdinRequest {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub data: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub key: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub encoding: Option<String>,
+    #[serde(
+        default,
+        alias = "close_stdin",
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub close_stdin: Option<bool>,
+}
+
+impl WriteStdinRequest {
+    /// Creates a UTF-8 text stdin write request.
+    pub fn utf8(data: impl Into<String>, close_stdin: bool) -> Self {
+        Self {
+            data: Some(data.into()),
+            key: None,
+            encoding: Some("utf8".to_string()),
+            close_stdin: if close_stdin { Some(true) } else { None },
+        }
+    }
+
+    /// Creates a named control/navigation key request (e.g. `"enter"`, `"up"`, `"ctrl_c"`).
+    pub fn key(key: impl Into<String>) -> Self {
+        Self {
+            data: None,
+            key: Some(key.into()),
+            encoding: None,
+            close_stdin: None,
+        }
+    }
+
+    /// Creates an EOF-only request closing stdin (or sending EOT in PTY mode).
+    pub fn close_only() -> Self {
+        Self {
+            data: None,
+            key: None,
+            encoding: None,
+            close_stdin: Some(true),
+        }
+    }
+}
+
+/// Response payload for `POST /v1/sessions/{sid}/processes/{pid}/stdin` (Protocol `1.1.0`).
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct WriteStdinResponse {
+    #[serde(alias = "process_id")]
+    pub process_id: String,
+    #[serde(default, alias = "bytes_written")]
+    pub bytes_written: usize,
+    #[serde(default, alias = "stdin_open")]
+    pub stdin_open: bool,
+    #[serde(default, alias = "closed_stdin")]
+    pub closed_stdin: bool,
+}
+
+/// Request payload for `POST /v1/sessions/{sid}/processes/{pid}/resize` (Protocol `1.1.0`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ResizePtyRequest {
+    pub cols: u16,
+    pub rows: u16,
+}
+
+/// Response payload for `POST /v1/sessions/{sid}/processes/{pid}/resize` (Protocol `1.1.0`).
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ResizePtyResponse {
+    #[serde(alias = "process_id")]
+    pub process_id: String,
+    pub cols: u16,
+    pub rows: u16,
+}
+
+/// Response payload for `GET /v1/sessions/{sid}/processes/{pid}/terminal` (Protocol `1.1.0`).
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct TerminalScreenResponse {
+    #[serde(alias = "process_id")]
+    pub process_id: String,
+    #[serde(
+        alias = "terminal_mode",
+        deserialize_with = "deserialize_terminal_mode"
+    )]
+    pub terminal_mode: String,
+    pub cols: u16,
+    pub rows: u16,
+    #[serde(default, alias = "cursor_row")]
+    pub cursor_row: u16,
+    #[serde(default, alias = "cursor_col")]
+    pub cursor_col: u16,
+    #[serde(default, alias = "alternate_screen")]
+    pub alternate_screen: bool,
+    #[serde(
+        default,
+        alias = "plain_text",
+        deserialize_with = "deserialize_null_default"
+    )]
+    pub plain_text: String,
+    #[serde(default, deserialize_with = "deserialize_null_default")]
+    pub lines: Vec<String>,
+    #[serde(
+        default,
+        alias = "ansi_lines",
+        deserialize_with = "deserialize_null_default"
+    )]
+    pub ansi_lines: Vec<String>,
+    pub state: ProcessState,
+    #[serde(
+        default,
+        alias = "exit_code",
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub exit_code: Option<i32>,
+    #[serde(default, alias = "updated_at_ms")]
+    pub updated_at_ms: i64,
+    #[serde(
+        default,
+        alias = "resource_usage",
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub resource_usage: Option<ProcessResourceUsageView>,
+    #[serde(
+        default,
+        alias = "termination_reason",
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub termination_reason: Option<TerminationReasonView>,
+}
+
+/// Response payload for `GET /v1/sessions/{sid}/processes/{pid}/metrics` (Protocol `1.1.0`).
+#[derive(Clone, Debug, PartialEq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ProcessMetricsResponse {
+    pub process_id: String,
+    pub session_id: String,
+    pub pid: u32,
+    pub pgid: u32,
+    pub state: ProcessState,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub exit_code: Option<i32>,
+    pub uptime_ms: u64,
+    pub limits: EffectiveResourceLimitsView,
+    pub usage: ProcessResourceUsageView,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub termination_reason: Option<TerminationReasonView>,
+}
+
+impl<'de> Deserialize<'de> for ProcessMetricsResponse {
+    fn deserialize<D>(deserializer: D) -> Result<Self, D::Error>
+    where
+        D: Deserializer<'de>,
+    {
+        #[derive(Deserialize)]
+        #[serde(rename_all = "camelCase")]
+        struct RawProcessMetrics {
+            #[serde(alias = "process_id")]
+            process_id: String,
+            #[serde(default, alias = "session_id")]
+            session_id: Option<String>,
+            #[serde(default, alias = "session_key")]
+            session_key: Option<String>,
+            pid: u32,
+            #[serde(default)]
+            pgid: u32,
+            state: ProcessState,
+            #[serde(default, alias = "exit_code")]
+            exit_code: Option<i32>,
+            #[serde(default, alias = "uptime_ms")]
+            uptime_ms: u64,
+            #[serde(default)]
+            limits: EffectiveResourceLimitsView,
+            #[serde(default)]
+            usage: ProcessResourceUsageView,
+            #[serde(default, alias = "termination_reason")]
+            termination_reason: Option<TerminationReasonView>,
+        }
+
+        let raw = RawProcessMetrics::deserialize(deserializer)?;
+        let session_id = raw
+            .session_id
+            .or(raw.session_key)
+            .ok_or_else(|| serde::de::Error::missing_field("sessionId"))?;
+        Ok(Self {
+            process_id: raw.process_id,
+            session_id,
+            pid: raw.pid,
+            pgid: raw.pgid,
+            state: raw.state,
+            exit_code: raw.exit_code,
+            uptime_ms: raw.uptime_ms,
+            limits: raw.limits,
+            usage: raw.usage,
+            termination_reason: raw.termination_reason,
+        })
+    }
 }
 
 /// Readiness probe kind supported by `POST /v1/sessions/{sid}/processes/{pid}/wait-ready`.
@@ -1818,6 +2218,7 @@ pub enum SimulatorTab {
     Live,
     Compare,
     Diagnostics,
+    Terminal,
 }
 
 /// Active focus descriptor returned by `POST /v1/sessions/{sid}/window/open`.
@@ -1974,6 +2375,8 @@ pub enum SandboxEventKind {
     ProcessStarted,
     ProcessStopped,
     ProcessLog,
+    ProcessMetrics,
+    TerminalUpdate,
     SnapshotAdded,
     SnapshotUpdated,
     DiagnosticsUpdated,
@@ -1988,6 +2391,8 @@ impl SandboxEventKind {
             "process_started" => Self::ProcessStarted,
             "process_stopped" => Self::ProcessStopped,
             "process_log" => Self::ProcessLog,
+            "process_metrics" => Self::ProcessMetrics,
+            "terminal_update" => Self::TerminalUpdate,
             "snapshot_added" => Self::SnapshotAdded,
             "snapshot_updated" => Self::SnapshotUpdated,
             "diagnostics_updated" => Self::DiagnosticsUpdated,

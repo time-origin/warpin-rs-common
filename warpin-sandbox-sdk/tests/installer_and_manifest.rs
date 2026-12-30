@@ -1,13 +1,13 @@
 use std::collections::BTreeMap;
 use std::fs;
 use std::net::SocketAddr;
-use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::{Arc, Mutex};
 
 use axum::Router;
 use axum::body::Body;
 use axum::extract::State;
-use axum::http::{HeaderValue, StatusCode, header};
+use axum::http::{HeaderMap, HeaderValue, StatusCode, header};
 use axum::response::{IntoResponse, Response};
 use axum::routing::get;
 use serde_json::json;
@@ -15,13 +15,16 @@ use tempfile::TempDir;
 use tokio::net::TcpListener;
 
 use warpin_sandbox_sdk::{
-    DEFAULT_MACOS_EXECUTABLE_REL_PATH, ENV_WARPIN_SANDBOX_BIN, ENV_WARPIN_SANDBOX_MIRROR_URL,
-    ENV_WARPIN_SANDBOX_OFFLINE_DIR, Ed25519PublicKey, Ed25519SigningKey,
-    HARNESS_MANIFEST_SCHEMA_VERSION, InstallReceipt, InstallSource, ManifestArtifactEntry,
-    PlatformTarget, ReleaseManifest, SANDBOX_COMPONENT_NAME, SANDBOX_PROTOCOL_VERSION,
-    SandboxBinaryInstaller, SandboxInstallerOptions, SandboxSdkError, TarInputEntry,
-    canonicalize_json, create_tar_gz, extract_tar_gz_safe, sha256_hex, sign_manifest,
-    validate_download_url, validate_redirect_transition, verify_manifest_signature_value,
+    DEFAULT_GATEWAY_MANIFEST_URL, DEFAULT_HARNESS_BOOTSTRAP_CLIENT_SECRET,
+    DEFAULT_MACOS_EXECUTABLE_REL_PATH, DEFAULT_WARPIN_SANDBOX_PUBLIC_KEY_HEX,
+    ENV_WARPIN_SANDBOX_AUTH_TOKEN, ENV_WARPIN_SANDBOX_BIN, ENV_WARPIN_SANDBOX_MANIFEST_URL,
+    ENV_WARPIN_SANDBOX_MIRROR_URL, ENV_WARPIN_SANDBOX_OFFLINE_DIR, Ed25519PublicKey,
+    Ed25519SigningKey, HARNESS_MANIFEST_SCHEMA_VERSION, InstallReceipt, InstallSource,
+    LATEST_VERSION_TAG, ManifestArtifactEntry, PlatformTarget, ReleaseManifest,
+    SANDBOX_COMPONENT_NAME, SANDBOX_PROTOCOL_VERSION, SandboxBinaryInstaller,
+    SandboxInstallerOptions, SandboxSdkError, TarInputEntry, canonicalize_json, create_tar_gz,
+    extract_tar_gz_safe, sha256_hex, sign_manifest, validate_download_url,
+    validate_redirect_transition, verify_manifest_signature_value,
 };
 
 #[derive(Clone)]
@@ -122,13 +125,15 @@ fn build_valid_macos_bundle_tarball() -> Vec<u8> {
     .unwrap()
 }
 
-fn build_signed_manifest(
+fn build_signed_manifest_for_version(
+    version: &str,
     archive_bytes: &[u8],
     signing_key: &Ed25519SigningKey,
     target: PlatformTarget,
     artifact_url: &str,
+    object_key: Option<String>,
 ) -> ReleaseManifest {
-    let file_name = format!("warpin-sandbox-0.1.0-{}.tar.gz", target.as_str());
+    let file_name = format!("warpin-sandbox-{version}-{}.tar.gz", target.as_str());
     let mut artifacts = BTreeMap::new();
     artifacts.insert(
         target.as_str().to_string(),
@@ -136,6 +141,8 @@ fn build_signed_manifest(
             target: target.as_str().to_string(),
             file_name,
             url: artifact_url.to_string(),
+            object_key,
+            download_url: None,
             size: archive_bytes.len() as u64,
             sha256: sha256_hex(archive_bytes),
             ed25519_signature: signing_key.sign_base64(archive_bytes),
@@ -145,7 +152,7 @@ fn build_signed_manifest(
     let mut manifest = ReleaseManifest {
         schema_version: HARNESS_MANIFEST_SCHEMA_VERSION.to_string(),
         component: SANDBOX_COMPONENT_NAME.to_string(),
-        version: "0.1.0".to_string(),
+        version: version.to_string(),
         protocol_version: SANDBOX_PROTOCOL_VERSION.to_string(),
         published_at: "2026-12-30T00:00:00Z".to_string(),
         artifacts,
@@ -153,6 +160,15 @@ fn build_signed_manifest(
     };
     sign_manifest(&mut manifest, signing_key).unwrap();
     manifest
+}
+
+fn build_signed_manifest(
+    archive_bytes: &[u8],
+    signing_key: &Ed25519SigningKey,
+    target: PlatformTarget,
+    artifact_url: &str,
+) -> ReleaseManifest {
+    build_signed_manifest_for_version("0.1.0", archive_bytes, signing_key, target, artifact_url, None)
 }
 
 #[test]
@@ -980,4 +996,726 @@ async fn rejects_size_mismatch_non_https_mirror_and_missing_bin_override() {
         .unwrap_err();
     assert_eq!(err.code(), "SIZE_MISMATCH");
     server.abort();
+}
+
+#[test]
+fn default_online_options_use_pinned_public_key_gateway_url_and_redact_secret() {
+    let pk = Ed25519PublicKey::parse(DEFAULT_WARPIN_SANDBOX_PUBLIC_KEY_HEX).unwrap();
+    assert_eq!(
+        hex::encode(pk.to_bytes()),
+        DEFAULT_WARPIN_SANDBOX_PUBLIC_KEY_HEX
+    );
+
+    let opts = SandboxInstallerOptions::default_online().unwrap();
+    assert_eq!(opts.component, SANDBOX_COMPONENT_NAME);
+    assert_eq!(opts.version, LATEST_VERSION_TAG);
+    assert_eq!(opts.public_key, pk);
+    assert_eq!(
+        opts.manifest_url.as_deref(),
+        Some(DEFAULT_GATEWAY_MANIFEST_URL)
+    );
+    assert_eq!(
+        opts.auth_token.as_deref(),
+        Some(DEFAULT_HARNESS_BOOTSTRAP_CLIENT_SECRET)
+    );
+
+    // Ensure auth_token is redacted in Debug output.
+    let debug_opts = format!("{opts:?}");
+    assert!(!debug_opts.contains(DEFAULT_HARNESS_BOOTSTRAP_CLIENT_SECRET));
+    assert!(debug_opts.contains("[REDACTED]"));
+
+    let mut clean_opts = opts;
+    clean_opts.env_overrides = Some(BTreeMap::new());
+    let installer = SandboxBinaryInstaller::new(clean_opts).unwrap();
+    assert!(installer.is_latest());
+    assert_eq!(
+        installer.manifest_url().map(url::Url::as_str),
+        Some(DEFAULT_GATEWAY_MANIFEST_URL)
+    );
+    let debug_inst = format!("{installer:?}");
+    assert!(!debug_inst.contains(DEFAULT_HARNESS_BOOTSTRAP_CLIENT_SECRET));
+    assert!(debug_inst.contains("[REDACTED]"));
+}
+
+#[test]
+fn transient_download_url_is_excluded_from_manifest_signature_while_all_other_fields_remain_signed()
+{
+    let (sk, pk) = test_keypair(77);
+    let archive_bytes = build_valid_macos_bundle_tarball();
+    let manifest = build_signed_manifest_for_version(
+        "0.2.0",
+        &archive_bytes,
+        &sk,
+        PlatformTarget::DarwinArm64,
+        "https://anc-bucket.obs.cn-southwest-2.myhuaweicloud.com/system-releases/harness-runtime/warpin-sandbox/warpin-sandbox-0.2.0-darwin-arm64.tar.gz",
+        Some(
+            "system-releases/harness-runtime/warpin-sandbox/warpin-sandbox-0.2.0-darwin-arm64.tar.gz"
+                .to_string(),
+        ),
+    );
+
+    let signed_val = serde_json::to_value(&manifest).unwrap();
+    verify_manifest_signature_value(&signed_val, &pk).unwrap();
+
+    // 1. Dynamically injecting and rotating transient `downloadUrl` preserves signature validity!
+    let mut with_presigned = signed_val.clone();
+    with_presigned["artifacts"]["darwin-arm64"]["downloadUrl"] = json!(
+        "https://anc-bucket.obs.cn-southwest-2.myhuaweicloud.com/system-releases/harness-runtime/warpin-sandbox/warpin-sandbox-0.2.0-darwin-arm64.tar.gz?AccessKeyId=AK1&Expires=999999&Signature=sig1"
+    );
+    verify_manifest_signature_value(&with_presigned, &pk).unwrap();
+
+    with_presigned["artifacts"]["darwin-arm64"]["downloadUrl"] = json!(
+        "https://anc-bucket.obs.cn-southwest-2.myhuaweicloud.com/system-releases/harness-runtime/warpin-sandbox/warpin-sandbox-0.2.0-darwin-arm64.tar.gz?AccessKeyId=AK2&Expires=999999&Signature=sig2"
+    );
+    verify_manifest_signature_value(&with_presigned, &pk).unwrap();
+
+    // 2. Mutating ANY other field inside artifacts[*] or root MUST fail signature verification!
+    let artifact_mutations: &[(&str, serde_json::Value)] = &[
+        ("objectKey", json!("system-releases/harness-runtime/warpin-sandbox/other.tar.gz")),
+        ("url", json!("https://evil.example.com/warpin-sandbox.tar.gz")),
+        ("size", json!(archive_bytes.len() as u64 + 1)),
+        ("sha256", json!("00".repeat(32))),
+        ("ed25519Signature", json!("AAAA")),
+        ("executableRelPath", json!("Warpin Sandbox.app/Contents/MacOS/other")),
+        ("fileName", json!("other.tar.gz")),
+        ("target", json!("darwin-x64")),
+        // Non-canonical snake_case `download_url` must NEVER be silently stripped.
+        ("download_url", json!("https://evil.example.com/x.tar.gz")),
+        ("extraField", json!("injected")),
+    ];
+    for (field, bad_val) in artifact_mutations {
+        let mut mutated = with_presigned.clone();
+        mutated["artifacts"]["darwin-arm64"][*field] = bad_val.clone();
+        let err = verify_manifest_signature_value(&mutated, &pk).unwrap_err();
+        assert_eq!(
+            err.code(),
+            "SIGNATURE_INVALID",
+            "mutating artifact.{field} must fail Ed25519 verification"
+        );
+    }
+
+    let root_mutations: &[(&str, serde_json::Value)] = &[
+        ("version", json!("0.2.1")),
+        ("component", json!("other-component")),
+        ("protocolVersion", json!("1.0.0")),
+        ("publishedAt", json!("2026-12-31T00:00:00Z")),
+        ("downloadUrl", json!("https://evil.example.com/top-level")),
+    ];
+    for (field, bad_val) in root_mutations {
+        let mut mutated = with_presigned.clone();
+        mutated[*field] = bad_val.clone();
+        let err = verify_manifest_signature_value(&mutated, &pk).unwrap_err();
+        assert_eq!(
+            err.code(),
+            "SIGNATURE_INVALID",
+            "mutating root.{field} must fail Ed25519 verification"
+        );
+    }
+}
+
+#[derive(Clone)]
+struct MockObsPresignedState {
+    archive_bytes: Vec<u8>,
+    archive_hits: Arc<AtomicUsize>,
+    saw_auth_header: Arc<Mutex<Vec<Option<String>>>>,
+    redirected_manifest_json: Option<String>,
+    redirected_manifest_saw_auth: Arc<Mutex<Vec<Option<String>>>>,
+}
+
+async fn spawn_mock_presigned_obs(
+    state: MockObsPresignedState,
+) -> (SocketAddr, tokio::task::JoinHandle<()>) {
+    let app = Router::new()
+        .route(
+            "/presigned/warpin-sandbox-0.2.0-darwin-arm64.tar.gz",
+            get(|State(st): State<MockObsPresignedState>, headers: HeaderMap| async move {
+                st.archive_hits.fetch_add(1, Ordering::SeqCst);
+                let auth = headers
+                    .get(header::AUTHORIZATION)
+                    .and_then(|v| v.to_str().ok())
+                    .map(ToOwned::to_owned);
+                let leaked = auth.is_some();
+                st.saw_auth_header.lock().unwrap().push(auth);
+                if leaked {
+                    return (
+                        StatusCode::BAD_REQUEST,
+                        "SECURITY VIOLATION: Authorization header leaked to OBS presigned URL!",
+                    )
+                        .into_response();
+                }
+                (
+                    StatusCode::OK,
+                    [(header::CONTENT_TYPE, "application/gzip")],
+                    st.archive_bytes.clone(),
+                )
+                    .into_response()
+            }),
+        )
+        .route(
+            "/cross-origin-latest.json",
+            get(|State(st): State<MockObsPresignedState>, headers: HeaderMap| async move {
+                let auth = headers
+                    .get(header::AUTHORIZATION)
+                    .and_then(|v| v.to_str().ok())
+                    .map(ToOwned::to_owned);
+                st.redirected_manifest_saw_auth.lock().unwrap().push(auth);
+                (
+                    StatusCode::OK,
+                    [(header::CONTENT_TYPE, "application/json")],
+                    st.redirected_manifest_json.clone().unwrap_or_default(),
+                )
+                    .into_response()
+            }),
+        )
+        .with_state(state);
+
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let handle = tokio::spawn(async move {
+        let _ = axum::serve(listener, app).await;
+    });
+    (addr, handle)
+}
+
+#[derive(Clone)]
+struct MockGatewayState {
+    expected_token: String,
+    manifest_json: Arc<Mutex<String>>,
+    manifest_hits: Arc<AtomicUsize>,
+    saw_auth_headers: Arc<Mutex<Vec<Option<String>>>>,
+    override_status: Arc<Mutex<Option<StatusCode>>>,
+    redirect_to: Arc<Mutex<Option<String>>>,
+}
+
+async fn spawn_mock_gateway(
+    state: MockGatewayState,
+) -> (SocketAddr, tokio::task::JoinHandle<()>) {
+    let app = Router::new()
+        .route(
+            "/v1/open/harness-runtime/warpin-sandbox/latest.json",
+            get(|State(st): State<MockGatewayState>, headers: HeaderMap| async move {
+                st.manifest_hits.fetch_add(1, Ordering::SeqCst);
+                let auth = headers
+                    .get(header::AUTHORIZATION)
+                    .and_then(|v| v.to_str().ok())
+                    .map(ToOwned::to_owned);
+                st.saw_auth_headers.lock().unwrap().push(auth.clone());
+
+                if let Some(target) = st.redirect_to.lock().unwrap().clone() {
+                    let mut resp = Response::new(Body::empty());
+                    *resp.status_mut() = StatusCode::FOUND;
+                    resp.headers_mut()
+                        .insert(header::LOCATION, HeaderValue::from_str(&target).unwrap());
+                    return resp;
+                }
+
+                if let Some(code) = *st.override_status.lock().unwrap() {
+                    return (
+                        code,
+                        [(header::CONTENT_TYPE, "application/json")],
+                        format!(r#"{{"code":"HTTP_{}","message":"forced status"}}"#, code.as_u16()),
+                    )
+                        .into_response();
+                }
+
+                if auth.as_deref() != Some(&format!("Bearer {}", st.expected_token)) {
+                    return (
+                        StatusCode::UNAUTHORIZED,
+                        [(header::CONTENT_TYPE, "application/json")],
+                        r#"{"code":"UNAUTHORIZED","message":"missing or invalid gateway bearer token"}"#,
+                    )
+                        .into_response();
+                }
+
+                (
+                    StatusCode::OK,
+                    [(header::CONTENT_TYPE, "application/json")],
+                    st.manifest_json.lock().unwrap().clone(),
+                )
+                    .into_response()
+            }),
+        )
+        .route(
+            "/v1/open/harness-runtime/warpin-sandbox/v0.2.0.json",
+            get(|State(st): State<MockGatewayState>, headers: HeaderMap| async move {
+                let auth = headers
+                    .get(header::AUTHORIZATION)
+                    .and_then(|v| v.to_str().ok())
+                    .map(ToOwned::to_owned);
+                st.saw_auth_headers.lock().unwrap().push(auth.clone());
+                if auth.as_deref() != Some(&format!("Bearer {}", st.expected_token)) {
+                    return StatusCode::UNAUTHORIZED.into_response();
+                }
+                (
+                    StatusCode::OK,
+                    [(header::CONTENT_TYPE, "application/json")],
+                    st.manifest_json.lock().unwrap().clone(),
+                )
+                    .into_response()
+            }),
+        )
+        .with_state(state);
+
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let handle = tokio::spawn(async move {
+        let _ = axum::serve(listener, app).await;
+    });
+    (addr, handle)
+}
+
+#[tokio::test]
+async fn gateway_latest_install_isolates_auth_header_uses_presigned_download_url_and_skips_archive_on_second_run()
+{
+    let (sk, pk) = test_keypair(88);
+    let archive_bytes = build_valid_macos_bundle_tarball();
+
+    // Server B: separate-origin presigned OBS host.
+    let obs_hits = Arc::new(AtomicUsize::new(0));
+    let obs_auth_seen = Arc::new(Mutex::new(Vec::new()));
+    let cross_origin_auth_seen = Arc::new(Mutex::new(Vec::new()));
+    let (obs_addr, obs_server) = spawn_mock_presigned_obs(MockObsPresignedState {
+        archive_bytes: archive_bytes.clone(),
+        archive_hits: Arc::clone(&obs_hits),
+        saw_auth_header: Arc::clone(&obs_auth_seen),
+        redirected_manifest_json: None,
+        redirected_manifest_saw_auth: Arc::clone(&cross_origin_auth_seen),
+    })
+    .await;
+
+    // Sign manifest with permanent private OBS `url` (unreachable if SDK ignored `downloadUrl`!)
+    // and `objectKey`, then let gateway dynamically inject transient presigned `downloadUrl` pointing to obs_addr.
+    let manifest = build_signed_manifest_for_version(
+        "0.2.0",
+        &archive_bytes,
+        &sk,
+        PlatformTarget::DarwinArm64,
+        "https://private-bucket-unreachable.invalid/system-releases/harness-runtime/warpin-sandbox/warpin-sandbox-0.2.0-darwin-arm64.tar.gz",
+        Some(
+            "system-releases/harness-runtime/warpin-sandbox/warpin-sandbox-0.2.0-darwin-arm64.tar.gz"
+                .to_string(),
+        ),
+    );
+    let mut gateway_manifest_val = serde_json::to_value(&manifest).unwrap();
+    gateway_manifest_val["artifacts"]["darwin-arm64"]["downloadUrl"] = json!(format!(
+        "http://{obs_addr}/presigned/warpin-sandbox-0.2.0-darwin-arm64.tar.gz?AccessKeyId=AK&Expires=1900000000&Signature=xyz"
+    ));
+
+    let gw_hits = Arc::new(AtomicUsize::new(0));
+    let gw_auth_seen = Arc::new(Mutex::new(Vec::new()));
+    let gw_token = "gateway-secret-token-xyz";
+    let gw_state = MockGatewayState {
+        expected_token: gw_token.to_string(),
+        manifest_json: Arc::new(Mutex::new(
+            serde_json::to_string(&gateway_manifest_val).unwrap(),
+        )),
+        manifest_hits: Arc::clone(&gw_hits),
+        saw_auth_headers: Arc::clone(&gw_auth_seen),
+        override_status: Arc::new(Mutex::new(None)),
+        redirect_to: Arc::new(Mutex::new(None)),
+    };
+    let (gw_addr, gw_server) = spawn_mock_gateway(gw_state.clone()).await;
+
+    let tmp = TempDir::new().unwrap();
+    let mut opts = SandboxInstallerOptions::new(LATEST_VERSION_TAG, pk.clone()).unwrap();
+    opts.target = PlatformTarget::DarwinArm64;
+    opts.cache_root = Some(tmp.path().join("runtime"));
+    opts.env_overrides = Some(BTreeMap::from([
+        (
+            ENV_WARPIN_SANDBOX_MANIFEST_URL.to_string(),
+            format!("http://{gw_addr}/v1/open/harness-runtime/warpin-sandbox/latest.json"),
+        ),
+        (
+            ENV_WARPIN_SANDBOX_AUTH_TOKEN.to_string(),
+            gw_token.to_string(),
+        ),
+    ]));
+
+    let installer = SandboxBinaryInstaller::new(opts.clone()).unwrap();
+
+    // Run 1: Downloads manifest from gateway WITH Authorization, downloads archive from OBS
+    // presigned `downloadUrl` WITHOUT Authorization, verifies Ed25519 + SHA-256, installs 0.2.0.
+    let first = installer.ensure_installed().await.unwrap();
+    assert!(!first.cached);
+    assert_eq!(first.source, InstallSource::Remote);
+    assert_eq!(first.version, "0.2.0");
+    assert!(first
+        .install_dir
+        .ends_with("warpin-sandbox/0.2.0/darwin-arm64"));
+    assert!(first.binary_path.is_file());
+    assert_eq!(gw_hits.load(Ordering::SeqCst), 1);
+    assert_eq!(obs_hits.load(Ordering::SeqCst), 1);
+    assert_eq!(
+        *gw_auth_seen.lock().unwrap(),
+        vec![Some(format!("Bearer {gw_token}"))]
+    );
+    assert_eq!(*obs_auth_seen.lock().unwrap(), vec![None]);
+
+    // Run 2: Fetches `latest.json` from gateway, resolves 0.2.0, matches receipt + sha256 ->
+    // 0-byte archive skip (OBS is NOT hit again!).
+    let second = installer.ensure_installed().await.unwrap();
+    assert!(second.cached);
+    assert_eq!(second.source, InstallSource::Cache);
+    assert_eq!(second.version, "0.2.0");
+    assert_eq!(second.binary_path, first.binary_path);
+    assert_eq!(gw_hits.load(Ordering::SeqCst), 2);
+    assert_eq!(obs_hits.load(Ordering::SeqCst), 1);
+
+    // Same-origin redirect on manifest endpoint preserves Authorization header.
+    *gw_state.redirect_to.lock().unwrap() =
+        Some("/v1/open/harness-runtime/warpin-sandbox/v0.2.0.json".to_string());
+    let third = installer.ensure_installed().await.unwrap();
+    assert!(third.cached);
+    assert_eq!(third.version, "0.2.0");
+    let gw_auths = gw_auth_seen.lock().unwrap().clone();
+    assert_eq!(
+        gw_auths.last().unwrap(),
+        &Some(format!("Bearer {gw_token}"))
+    );
+
+    // Cross-origin redirect on manifest endpoint MUST strip Authorization header!
+    let (obs2_addr, obs2_server) = spawn_mock_presigned_obs(MockObsPresignedState {
+        archive_bytes: archive_bytes.clone(),
+        archive_hits: Arc::new(AtomicUsize::new(0)),
+        saw_auth_header: Arc::new(Mutex::new(Vec::new())),
+        redirected_manifest_json: Some(serde_json::to_string(&gateway_manifest_val).unwrap()),
+        redirected_manifest_saw_auth: Arc::clone(&cross_origin_auth_seen),
+    })
+    .await;
+    *gw_state.redirect_to.lock().unwrap() =
+        Some(format!("http://{obs2_addr}/cross-origin-latest.json"));
+    let fourth = installer.ensure_installed().await.unwrap();
+    assert!(fourth.cached);
+    assert_eq!(fourth.version, "0.2.0");
+    assert_eq!(
+        *cross_origin_auth_seen.lock().unwrap(),
+        vec![None],
+        "Authorization header MUST NEVER be forwarded on cross-origin redirect!"
+    );
+
+    // Verify archive tamper via presigned downloadUrl still fails closed with SHA256_MISMATCH!
+    let mut tampered_bytes = archive_bytes.clone();
+    tampered_bytes[0] ^= 0xff;
+    let (bad_obs_addr, bad_obs_server) = spawn_mock_presigned_obs(MockObsPresignedState {
+        archive_bytes: tampered_bytes,
+        archive_hits: Arc::new(AtomicUsize::new(0)),
+        saw_auth_header: Arc::new(Mutex::new(Vec::new())),
+        redirected_manifest_json: None,
+        redirected_manifest_saw_auth: Arc::new(Mutex::new(Vec::new())),
+    })
+    .await;
+    let mut bad_dl_manifest = serde_json::to_value(&manifest).unwrap();
+    bad_dl_manifest["artifacts"]["darwin-arm64"]["downloadUrl"] = json!(format!(
+        "http://{bad_obs_addr}/presigned/warpin-sandbox-0.2.0-darwin-arm64.tar.gz?Signature=tampered"
+    ));
+    *gw_state.redirect_to.lock().unwrap() = None;
+    *gw_state.manifest_json.lock().unwrap() = serde_json::to_string(&bad_dl_manifest).unwrap();
+
+    let mut fresh_opts = opts;
+    fresh_opts.cache_root = Some(tmp.path().join("runtime-fresh"));
+    let err = SandboxBinaryInstaller::new(fresh_opts)
+        .unwrap()
+        .ensure_installed()
+        .await
+        .unwrap_err();
+    assert_eq!(err.code(), "SHA256_MISMATCH");
+
+    bad_obs_server.abort();
+    obs2_server.abort();
+    obs_server.abort();
+    gw_server.abort();
+}
+
+#[tokio::test]
+async fn latest_offline_fallback_uses_newest_valid_semver_cache_while_401_403_and_signature_invalid_fail_closed()
+{
+    let (sk, pk) = test_keypair(91);
+    let (sk_other, pk_other) = test_keypair(92);
+    let archive_bytes = build_valid_macos_bundle_tarball();
+
+    // Pre-seed cache with three local slots:
+    // - 0.2.0 (valid, signed by trusted pk)
+    // - 0.10.0 (valid, signed by trusted pk -> SemVer newest!)
+    // - 0.99.0 (signed by DIFFERENT key -> MUST be ignored during fallback!)
+    let tmp = TempDir::new().unwrap();
+    let cache_root = tmp.path().join("runtime");
+
+    for (ver, key_sk, key_pk) in [
+        ("0.2.0", &sk, &pk),
+        ("0.10.0", &sk, &pk),
+        ("0.99.0", &sk_other, &pk_other),
+    ] {
+        let offline_dir = tmp.path().join(format!("seed-{ver}"));
+        fs::create_dir_all(&offline_dir).unwrap();
+        let manifest = build_signed_manifest_for_version(
+            ver,
+            &archive_bytes,
+            key_sk,
+            PlatformTarget::DarwinArm64,
+            &format!("warpin-sandbox-{ver}-darwin-arm64.tar.gz"),
+            None,
+        );
+        fs::write(
+            offline_dir.join("manifest.json"),
+            serde_json::to_string_pretty(&manifest).unwrap(),
+        )
+        .unwrap();
+        fs::write(
+            offline_dir.join(format!("warpin-sandbox-{ver}-darwin-arm64.tar.gz")),
+            &archive_bytes,
+        )
+        .unwrap();
+
+        let mut seed_opts = SandboxInstallerOptions::new(ver, key_pk.clone()).unwrap();
+        seed_opts.target = PlatformTarget::DarwinArm64;
+        seed_opts.cache_root = Some(cache_root.clone());
+        seed_opts.offline_dir = Some(offline_dir);
+        seed_opts.env_overrides = Some(BTreeMap::new());
+        SandboxBinaryInstaller::new(seed_opts)
+            .unwrap()
+            .ensure_installed()
+            .await
+            .unwrap();
+    }
+
+    // 1. Network error (bind ephemeral port and drop listener immediately -> connection refused)
+    //    gracefully falls back to SemVer-newest valid cached version (0.10.0, NOT 0.2.0, NOT 0.99.0!).
+    let dead_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let dead_addr = dead_listener.local_addr().unwrap();
+    drop(dead_listener);
+
+    let mut offline_opts = SandboxInstallerOptions::new(LATEST_VERSION_TAG, pk.clone()).unwrap();
+    offline_opts.target = PlatformTarget::DarwinArm64;
+    offline_opts.cache_root = Some(cache_root.clone());
+    offline_opts.manifest_url = Some(format!(
+        "http://{dead_addr}/v1/open/harness-runtime/warpin-sandbox/latest.json"
+    ));
+    offline_opts.auth_token = Some("valid-token".to_string());
+    offline_opts.env_overrides = Some(BTreeMap::new());
+    let fallback = SandboxBinaryInstaller::new(offline_opts)
+        .unwrap()
+        .ensure_installed()
+        .await
+        .unwrap();
+    assert!(fallback.cached);
+    assert_eq!(fallback.source, InstallSource::Cache);
+    assert_eq!(fallback.version, "0.10.0");
+    assert!(fallback.binary_path.is_file());
+
+    // 2. Network error with EMPTY cache returns HttpTransport error (no panic).
+    let mut empty_opts = SandboxInstallerOptions::new(LATEST_VERSION_TAG, pk.clone()).unwrap();
+    empty_opts.target = PlatformTarget::DarwinArm64;
+    empty_opts.cache_root = Some(tmp.path().join("empty-runtime"));
+    empty_opts.manifest_url = Some(format!(
+        "http://{dead_addr}/v1/open/harness-runtime/warpin-sandbox/latest.json"
+    ));
+    empty_opts.env_overrides = Some(BTreeMap::new());
+    let empty_err = SandboxBinaryInstaller::new(empty_opts)
+        .unwrap()
+        .ensure_installed()
+        .await
+        .unwrap_err();
+    assert_eq!(empty_err.code(), "HTTP_TRANSPORT");
+
+    // 3. Spin up gateway to test 503 (fallback allowed) vs 401 / 403 / SignatureInvalid (MUST FAIL CLOSED!).
+    let forged_manifest = build_signed_manifest_for_version(
+        "0.11.0",
+        &archive_bytes,
+        &sk_other,
+        PlatformTarget::DarwinArm64,
+        "warpin-sandbox-0.11.0-darwin-arm64.tar.gz",
+        None,
+    );
+    let gw_state = MockGatewayState {
+        expected_token: "right-token".to_string(),
+        manifest_json: Arc::new(Mutex::new(serde_json::to_string(&forged_manifest).unwrap())),
+        manifest_hits: Arc::new(AtomicUsize::new(0)),
+        saw_auth_headers: Arc::new(Mutex::new(Vec::new())),
+        override_status: Arc::new(Mutex::new(None)),
+        redirect_to: Arc::new(Mutex::new(None)),
+    };
+    let (gw_addr, gw_server) = spawn_mock_gateway(gw_state.clone()).await;
+
+    let make_gw_installer = |token: &str| {
+        let mut opts = SandboxInstallerOptions::new(LATEST_VERSION_TAG, pk.clone()).unwrap();
+        opts.target = PlatformTarget::DarwinArm64;
+        opts.cache_root = Some(cache_root.clone());
+        opts.manifest_url = Some(format!(
+            "http://{gw_addr}/v1/open/harness-runtime/warpin-sandbox/latest.json"
+        ));
+        opts.auth_token = Some(token.to_string());
+        opts.env_overrides = Some(BTreeMap::new());
+        SandboxBinaryInstaller::new(opts).unwrap()
+    };
+
+    // 3a. HTTP 503 (transient server outage) falls back to newest valid cache 0.10.0.
+    *gw_state.override_status.lock().unwrap() = Some(StatusCode::SERVICE_UNAVAILABLE);
+    let fb_503 = make_gw_installer("right-token")
+        .ensure_installed()
+        .await
+        .unwrap();
+    assert!(fb_503.cached);
+    assert_eq!(fb_503.version, "0.10.0");
+
+    // 3b. HTTP 401 Unauthorized MUST FAIL CLOSED (NEVER fall back to local cache!).
+    *gw_state.override_status.lock().unwrap() = None;
+    let err_401 = make_gw_installer("wrong-token")
+        .ensure_installed()
+        .await
+        .unwrap_err();
+    assert!(err_401.is_unauthorized());
+    assert_eq!(err_401.http_status(), Some(401));
+
+    // 3c. HTTP 403 Forbidden MUST FAIL CLOSED (NEVER fall back to local cache!).
+    *gw_state.override_status.lock().unwrap() = Some(StatusCode::FORBIDDEN);
+    let err_403 = make_gw_installer("right-token")
+        .ensure_installed()
+        .await
+        .unwrap_err();
+    assert!(err_403.is_forbidden());
+    assert_eq!(err_403.http_status(), Some(403));
+
+    // 3d. Forged Ed25519 manifest signature MUST FAIL CLOSED (NEVER fall back to local cache!).
+    *gw_state.override_status.lock().unwrap() = None;
+    let err_sig = make_gw_installer("right-token")
+        .ensure_installed()
+        .await
+        .unwrap_err();
+    assert_eq!(err_sig.code(), "SIGNATURE_INVALID");
+
+    // 3e. Insecure non-HTTPS downloadUrl in a validly signed manifest MUST FAIL CLOSED!
+    let valid_v11 = build_signed_manifest_for_version(
+        "0.11.0",
+        &archive_bytes,
+        &sk,
+        PlatformTarget::DarwinArm64,
+        "https://anc-bucket.obs.cn-southwest-2.myhuaweicloud.com/system-releases/harness-runtime/warpin-sandbox/warpin-sandbox-0.11.0-darwin-arm64.tar.gz",
+        None,
+    );
+    let mut insecure_dl = serde_json::to_value(&valid_v11).unwrap();
+    insecure_dl["artifacts"]["darwin-arm64"]["downloadUrl"] =
+        json!("http://evil.example.com/warpin-sandbox-0.11.0-darwin-arm64.tar.gz");
+    *gw_state.manifest_json.lock().unwrap() = serde_json::to_string(&insecure_dl).unwrap();
+    let err_insecure = make_gw_installer("right-token")
+        .ensure_installed()
+        .await
+        .unwrap_err();
+    assert_eq!(err_insecure.code(), "INSECURE_URL");
+
+    gw_server.abort();
+}
+
+#[tokio::test]
+async fn default_online_with_mirror_override_never_leaks_bootstrap_secret_and_supports_latest_offline_dir()
+{
+    let (sk, pk) = test_keypair(95);
+    let archive_bytes = build_valid_macos_bundle_tarball();
+    let manifest = build_signed_manifest_for_version(
+        "0.2.0",
+        &archive_bytes,
+        &sk,
+        PlatformTarget::DarwinArm64,
+        "warpin-sandbox-0.2.0-darwin-arm64.tar.gz",
+        None,
+    );
+
+    // 1. Custom mirror with `default_online()` MUST NOT receive `DEFAULT_HARNESS_BOOTSTRAP_CLIENT_SECRET`!
+    let mirror_auth_seen = Arc::new(Mutex::new(Vec::<Option<String>>::new()));
+    let manifest_str = serde_json::to_string(&manifest).unwrap();
+    let archive_clone = archive_bytes.clone();
+    let mirror_auth_clone = Arc::clone(&mirror_auth_seen);
+    let mirror_app = Router::new()
+        .route(
+            "/warpin-sandbox/latest.json",
+            get(move |headers: HeaderMap| {
+                let manifest_str = manifest_str.clone();
+                let seen = Arc::clone(&mirror_auth_clone);
+                async move {
+                    let auth = headers
+                        .get(header::AUTHORIZATION)
+                        .and_then(|v| v.to_str().ok())
+                        .map(ToOwned::to_owned);
+                    seen.lock().unwrap().push(auth);
+                    (
+                        StatusCode::OK,
+                        [(header::CONTENT_TYPE, "application/json")],
+                        manifest_str,
+                    )
+                }
+            }),
+        )
+        .route(
+            "/warpin-sandbox/warpin-sandbox-0.2.0-darwin-arm64.tar.gz",
+            get(move || {
+                let bytes = archive_clone.clone();
+                async move {
+                    (
+                        StatusCode::OK,
+                        [(header::CONTENT_TYPE, "application/gzip")],
+                        bytes,
+                    )
+                }
+            }),
+        );
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let mirror_addr = listener.local_addr().unwrap();
+    let mirror_server = tokio::spawn(async move {
+        let _ = axum::serve(listener, mirror_app).await;
+    });
+
+    let tmp = TempDir::new().unwrap();
+    let mut opts = SandboxInstallerOptions::default_online().unwrap();
+    opts.public_key = pk.clone();
+    opts.target = PlatformTarget::DarwinArm64;
+    opts.cache_root = Some(tmp.path().join("rt-mirror"));
+    opts.env_overrides = Some(BTreeMap::from([(
+        ENV_WARPIN_SANDBOX_MIRROR_URL.to_string(),
+        format!("http://{mirror_addr}"),
+    )]));
+    let installed = SandboxBinaryInstaller::new(opts)
+        .unwrap()
+        .ensure_installed()
+        .await
+        .unwrap();
+    assert_eq!(installed.version, "0.2.0");
+    assert_eq!(installed.source, InstallSource::Remote);
+    assert_eq!(
+        *mirror_auth_seen.lock().unwrap(),
+        vec![None],
+        "bootstrap gateway secret must NEVER leak to a custom mirror!"
+    );
+    mirror_server.abort();
+
+    // 2. `version == "latest"` with `WARPIN_SANDBOX_OFFLINE_DIR` containing `latest.json` installs
+    //    into the concrete semver slot and hits cache on the second run.
+    let offline_dir = tmp.path().join("offline-latest");
+    fs::create_dir_all(&offline_dir).unwrap();
+    fs::write(
+        offline_dir.join("latest.json"),
+        serde_json::to_string_pretty(&manifest).unwrap(),
+    )
+    .unwrap();
+    fs::write(
+        offline_dir.join("warpin-sandbox-0.2.0-darwin-arm64.tar.gz"),
+        &archive_bytes,
+    )
+    .unwrap();
+
+    let mut off_opts = SandboxInstallerOptions::new(LATEST_VERSION_TAG, pk).unwrap();
+    off_opts.target = PlatformTarget::DarwinArm64;
+    off_opts.cache_root = Some(tmp.path().join("rt-offline-latest"));
+    off_opts.env_overrides = Some(BTreeMap::from([(
+        ENV_WARPIN_SANDBOX_OFFLINE_DIR.to_string(),
+        offline_dir.display().to_string(),
+    )]));
+    let off_installer = SandboxBinaryInstaller::new(off_opts).unwrap();
+    let r1 = off_installer.ensure_installed().await.unwrap();
+    assert!(!r1.cached);
+    assert_eq!(r1.source, InstallSource::Offline);
+    assert_eq!(r1.version, "0.2.0");
+
+    let r2 = off_installer.ensure_installed().await.unwrap();
+    assert!(r2.cached);
+    assert_eq!(r2.source, InstallSource::Cache);
+    assert_eq!(r2.version, "0.2.0");
 }

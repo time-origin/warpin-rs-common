@@ -19,8 +19,12 @@ use crate::error::SandboxSdkError;
 pub const HARNESS_MANIFEST_SCHEMA_VERSION: &str = "warpin-harness-manifest/v1";
 /// Component name for the standalone Warpin Sandbox runtime bundle.
 pub const SANDBOX_COMPONENT_NAME: &str = "warpin-sandbox";
-/// Frozen v1 local communication protocol version.
-pub const SANDBOX_PROTOCOL_VERSION: &str = "1.0.0";
+/// Local communication protocol version (1.1.0, 100% backward compatible with 1.0.0).
+pub const SANDBOX_PROTOCOL_VERSION: &str = "1.1.0";
+/// Default production Ed25519 verifying public key (64 lowercase hex chars = 32 bytes)
+/// for verifying official `warpin-sandbox` release manifests and archives.
+pub const DEFAULT_WARPIN_SANDBOX_PUBLIC_KEY_HEX: &str =
+    "056028dfa2b61f501f075925329c5e9c3c6109e78cef0bdbe885fe7e74983737";
 /// Default macOS `.app` bundle executable relative path inside the release tarball.
 pub const DEFAULT_MACOS_EXECUTABLE_REL_PATH: &str =
     "Warpin Sandbox.app/Contents/MacOS/warpin-sandbox";
@@ -131,11 +135,26 @@ pub struct ManifestArtifactEntry {
     pub target: String,
     pub file_name: String,
     pub url: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub object_key: Option<String>,
+    /// Transient short-lived presigned download URL dynamically injected by the cloud gateway.
+    /// Intentionally excluded from top-level manifest Ed25519 signature verification; archive
+    /// integrity is still enforced via signed `size`, `sha256`, and `ed25519_signature`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub download_url: Option<String>,
     pub size: u64,
     pub sha256: String,
     pub ed25519_signature: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub executable_rel_path: Option<String>,
+}
+
+impl ManifestArtifactEntry {
+    /// Returns the preferred archive download URL: transient presigned `downloadUrl` when present,
+    /// falling back to the signed `url`.
+    pub fn preferred_download_url(&self) -> &str {
+        self.download_url.as_deref().unwrap_or(&self.url)
+    }
 }
 
 /// Release manifest conforming to `warpin-harness-manifest/v1`.
@@ -633,12 +652,49 @@ pub fn parse_and_validate_manifest_value(raw: &Value) -> Result<ReleaseManifest,
             }
         };
 
+        let object_key = match entry_obj.get("objectKey") {
+            None | Some(Value::Null) => None,
+            Some(Value::String(key)) => {
+                if key.trim().is_empty() {
+                    return Err(SandboxSdkError::ManifestInvalid(format!(
+                        "artifact '{target_key}' has empty objectKey"
+                    )));
+                }
+                Some(key.clone())
+            }
+            Some(_) => {
+                return Err(SandboxSdkError::ManifestInvalid(format!(
+                    "artifact '{target_key}' objectKey must be a string"
+                )));
+            }
+        };
+
+        let download_url = match entry_obj.get("downloadUrl") {
+            None | Some(Value::Null) => None,
+            Some(Value::String(dl)) => {
+                let trimmed = dl.trim();
+                if trimmed.is_empty() {
+                    return Err(SandboxSdkError::ManifestInvalid(format!(
+                        "artifact '{target_key}' has empty downloadUrl"
+                    )));
+                }
+                Some(trimmed.to_string())
+            }
+            Some(_) => {
+                return Err(SandboxSdkError::ManifestInvalid(format!(
+                    "artifact '{target_key}' downloadUrl must be a string"
+                )));
+            }
+        };
+
         artifacts.insert(
             target_key.clone(),
             ManifestArtifactEntry {
                 target: target.to_string(),
                 file_name: file_name.to_string(),
                 url: url.to_string(),
+                object_key,
+                download_url,
                 size,
                 sha256: sha256.to_ascii_lowercase(),
                 ed25519_signature: ed25519_signature.trim().to_string(),
@@ -674,8 +730,28 @@ pub fn parse_and_validate_manifest_value(raw: &Value) -> Result<ReleaseManifest,
     })
 }
 
+/// Produces the canonical sorted-key JSON string covered by the top-level Ed25519 manifest
+/// signature, stripping ONLY top-level `signature` and the transient `downloadUrl` field inside
+/// each `artifacts[*]` entry so cloud gateways can dynamically inject short-lived presigned OBS
+/// URLs without invalidating the offline Ed25519 signature.
+fn canonical_signed_manifest_json(obj: &serde_json::Map<String, Value>) -> String {
+    let mut unsigned = obj.clone();
+    unsigned.remove("signature");
+    if let Some(Value::Object(artifacts)) = unsigned.get_mut("artifacts") {
+        for entry in artifacts.values_mut() {
+            if let Value::Object(entry_obj) = entry {
+                entry_obj.remove("downloadUrl");
+            }
+        }
+    }
+    canonicalize_json(&Value::Object(unsigned))
+}
+
 /// Verifies the top-level Ed25519 `signature` on a raw manifest JSON [`Value`] using canonical
-/// sorted-key JSON with `"signature"` omitted. Fails closed when `signature` is absent or invalid.
+/// sorted-key JSON with top-level `"signature"` and transient `"artifacts[*].downloadUrl"` omitted.
+/// Every other field (including `objectKey`, `url`, `size`, `sha256`, `ed25519Signature`,
+/// `executableRelPath`, `fileName`, `target`) remains strictly signed. Fails closed when
+/// `signature` is absent or invalid.
 pub fn verify_manifest_signature_value(
     raw: &Value,
     public_key: &Ed25519PublicKey,
@@ -694,9 +770,7 @@ pub fn verify_manifest_signature_value(
             )
         })?;
 
-    let mut unsigned = obj.clone();
-    unsigned.remove("signature");
-    let canonical = canonicalize_json(&Value::Object(unsigned));
+    let canonical = canonical_signed_manifest_json(obj);
     public_key.verify_strict(canonical.as_bytes(), sig)
 }
 
@@ -709,15 +783,19 @@ pub fn verify_manifest_signature(
     verify_manifest_signature_value(&value, public_key)
 }
 
-/// Signs `manifest` in-place using canonical sorted-key JSON (omitting `signature`) and writes
-/// the base64 Ed25519 signature to `manifest.signature`.
+/// Signs `manifest` in-place using canonical sorted-key JSON (omitting top-level `signature` and
+/// transient `artifacts[*].downloadUrl`) and writes the base64 Ed25519 signature to
+/// `manifest.signature`.
 pub fn sign_manifest(
     manifest: &mut ReleaseManifest,
     signing_key: &Ed25519SigningKey,
 ) -> Result<String, SandboxSdkError> {
     manifest.signature = None;
     let value = serde_json::to_value(&*manifest)?;
-    let canonical = canonicalize_json(&value);
+    let obj = value.as_object().ok_or_else(|| {
+        SandboxSdkError::ManifestInvalid("manifest did not serialize to JSON object".to_string())
+    })?;
+    let canonical = canonical_signed_manifest_json(obj);
     let sig = signing_key.sign_base64(canonical.as_bytes());
     manifest.signature = Some(sig.clone());
     Ok(sig)

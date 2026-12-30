@@ -22,14 +22,16 @@ use tokio::task::JoinHandle;
 use url::{Host, Url};
 
 use crate::error::SandboxSdkError;
+use crate::manifest::is_valid_version;
 use crate::protocol::{
-    DaemonHandshake, ProcessListResult, ProcessLogSlice, ProcessLogsQuery, ProcessStartRequest,
-    ProcessStartResult, ProcessStopRequest, ProcessStopResult, ProcessWaitReadyRequest,
-    ProcessWaitReadyResult, SandboxEvent, SandboxHealth, SessionCleanupResult, SnapshotListResult,
-    SnapshotRecordRequest, SnapshotRecordResult, UiActionRequest, UiActionResult, UiAxTreeRequest,
+    DaemonHandshake, ProcessListResult, ProcessLogSlice, ProcessLogsQuery, ProcessMetricsResponse,
+    ProcessStartRequest, ProcessStartResult, ProcessStopRequest, ProcessStopResult,
+    ProcessWaitReadyRequest, ProcessWaitReadyResult, ResizePtyRequest, ResizePtyResponse,
+    SandboxEvent, SandboxHealth, SessionCleanupResult, SnapshotListResult, SnapshotRecordRequest,
+    SnapshotRecordResult, TerminalScreenResponse, UiActionRequest, UiActionResult, UiAxTreeRequest,
     UiAxTreeResult, UiWebProbeRequest, UiWebProbeResult, UiWindowCaptureRequest,
     UiWindowCaptureResult, WindowCloseRequest, WindowCloseResult, WindowOpenRequest,
-    WindowOpenResult,
+    WindowOpenResult, WriteStdinRequest, WriteStdinResponse,
 };
 
 const DEFAULT_REQUEST_TIMEOUT: Duration = Duration::from_secs(60);
@@ -536,6 +538,58 @@ impl SandboxClient {
             .await
     }
 
+    /// 6b. `POST /v1/sessions/{sid}/processes/{pid}/stdin` (Protocol `1.1.0`)
+    pub async fn write_stdin(
+        &self,
+        session_id: &str,
+        process_id: &str,
+        req: &WriteStdinRequest,
+    ) -> Result<WriteStdinResponse, SandboxSdkError> {
+        let sid = validate_path_segment("session_id", session_id)?;
+        let pid = validate_path_segment("process_id", process_id)?;
+        self.post_json(&format!("/v1/sessions/{sid}/processes/{pid}/stdin"), req)
+            .await
+    }
+
+    /// 6c. `POST /v1/sessions/{sid}/processes/{pid}/resize` (Protocol `1.1.0`)
+    pub async fn resize_pty(
+        &self,
+        session_id: &str,
+        process_id: &str,
+        cols: u16,
+        rows: u16,
+    ) -> Result<ResizePtyResponse, SandboxSdkError> {
+        let sid = validate_path_segment("session_id", session_id)?;
+        let pid = validate_path_segment("process_id", process_id)?;
+        let req = ResizePtyRequest { cols, rows };
+        self.post_json(&format!("/v1/sessions/{sid}/processes/{pid}/resize"), &req)
+            .await
+    }
+
+    /// 6d. `GET /v1/sessions/{sid}/processes/{pid}/terminal` (Protocol `1.1.0`)
+    pub async fn read_terminal(
+        &self,
+        session_id: &str,
+        process_id: &str,
+    ) -> Result<TerminalScreenResponse, SandboxSdkError> {
+        let sid = validate_path_segment("session_id", session_id)?;
+        let pid = validate_path_segment("process_id", process_id)?;
+        self.get_json(&format!("/v1/sessions/{sid}/processes/{pid}/terminal"), &[])
+            .await
+    }
+
+    /// 6e. `GET /v1/sessions/{sid}/processes/{pid}/metrics` (Protocol `1.1.0`)
+    pub async fn read_metrics(
+        &self,
+        session_id: &str,
+        process_id: &str,
+    ) -> Result<ProcessMetricsResponse, SandboxSdkError> {
+        let sid = validate_path_segment("session_id", session_id)?;
+        let pid = validate_path_segment("process_id", process_id)?;
+        self.get_json(&format!("/v1/sessions/{sid}/processes/{pid}/metrics"), &[])
+            .await
+    }
+
     /// 7. `POST /v1/sessions/{sid}/ui/web-probe`
     pub async fn web_probe(
         &self,
@@ -851,9 +905,11 @@ async fn read_handshake_line<R: tokio::io::AsyncBufRead + Unpin>(
 }
 
 fn validate_handshake(handshake: &DaemonHandshake) -> Result<(), SandboxSdkError> {
-    if !handshake.protocol_version.starts_with("1.") {
+    if !handshake.protocol_version.starts_with("1.")
+        || !is_valid_version(&handshake.protocol_version)
+    {
         return Err(SandboxSdkError::HandshakeInvalid(format!(
-            "unsupported daemon protocolVersion '{}' (expected 1.x)",
+            "unsupported daemon protocolVersion '{}' (expected 1.x semver, e.g. 1.0.0 or 1.1.0)",
             handshake.protocol_version
         )));
     }
