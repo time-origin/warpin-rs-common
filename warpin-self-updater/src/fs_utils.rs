@@ -2,14 +2,17 @@ use std::ffi::OsStr;
 use std::fs::{self, File, OpenOptions};
 use std::io::{ErrorKind, Read, Seek, SeekFrom, Write};
 use std::path::{Component, Path, PathBuf};
+#[cfg(target_os = "macos")]
+use std::sync::OnceLock;
 
 use uuid::Uuid;
 
 use crate::error::SelfUpdateError;
 
-/// Top-level protected OS root directory names (matched ASCII case-insensitively).
+/// Top-level protected OS root directory names (matched with Unicode case-folding and macOS `(dev, ino)` + `F_GETPATH`).
 const PROTECTED_TOP_LEVEL_ROOTS: &[&str] = &[
-    "system", "usr", "bin", "sbin", "library", "private", "etc", "var", "dev", "cores",
+    "system", "usr", "bin", "sbin", "library", "private", "etc", "var", "dev", "cores", ".vol",
+    ".nofollow", ".resolve", ".file",
 ];
 
 /// Exact top-level container directories that must never be targeted directly as a bundle or state root.
@@ -21,12 +24,19 @@ pub const MAX_METADATA_FILE_BYTES: usize = 256 * 1024;
 /// Maximum allowed size for `Info.plist` files (4 MiB).
 pub const MAX_PLIST_FILE_BYTES: usize = 4 * 1024 * 1024;
 
+/// Perform Unicode full case-folding (handles APFS case-folding such as `U+017F` `ſ` -> `S` -> `s`).
+fn unicode_case_fold(s: &str) -> String {
+    // Uppercasing then lowercasing folds codepoints like U+017F (ſ -> S -> s) and U+212A (K -> k).
+    s.to_uppercase().to_lowercase()
+}
+
 /// Validate an updater-managed path strictly (fail-closed):
 /// - Must be absolute
 /// - Must contain no NUL / CR / LF characters
 /// - Must contain no `.` or `..` components
-/// - Must not be `/` or under protected OS paths (`/System`, `/usr`, `/bin`, `/sbin`, `/Library`, `/private`, `/etc`, `/var`, `/dev`, `/cores`)
+/// - Must not be `/` or under protected OS paths (`/System`, `/usr`, `/bin`, `/sbin`, `/Library`, `/private`, `/etc`, `/var`, `/dev`, `/cores`, `/.vol`, `/.nofollow`, `/.resolve`, `/.file`, or any root dot-entry)
 /// - Must not be exact `/Applications`, `/Users`, `/Volumes`
+/// - On macOS, verifies `(dev, ino)` and kernel `F_GETPATH` on every existing non-symlink prefix to defeat APFS Unicode case-folding/NFD and volfs bypasses
 /// - Must have NO symlink ancestors and must NOT itself be a symlink
 /// - If `must_exist` is true, the path must exist; otherwise all existing ancestors must be real non-symlink directories
 pub fn validate_strict_path(path: &Path, must_exist: bool) -> Result<(), SelfUpdateError> {
@@ -34,7 +44,7 @@ pub fn validate_strict_path(path: &Path, must_exist: bool) -> Result<(), SelfUpd
 
     let normal_components = collect_normal_components(path)?;
     check_not_protected_os_path(path, &normal_components)?;
-    check_no_symlinks_along_path(path, must_exist)
+    check_no_symlinks_and_kernel_protected(path, must_exist, normal_components.len())
 }
 
 /// Validate an executable binary path (such as `warpin-updater` installed in `/usr/local/bin` or `target/`).
@@ -42,7 +52,7 @@ pub fn validate_strict_path(path: &Path, must_exist: bool) -> Result<(), SelfUpd
 pub fn validate_binary_path(path: &Path) -> Result<(), SelfUpdateError> {
     validate_path_syntax(path)?;
     let _ = collect_normal_components(path)?;
-    check_no_symlinks_along_path(path, true)?;
+    check_no_symlinks_only(path, true)?;
 
     let meta = fs::symlink_metadata(path)
         .map_err(|e| SelfUpdateError::io(format!("stat binary '{}'", path.display()), e))?;
@@ -133,23 +143,127 @@ fn check_not_protected_os_path(
         return Err(SelfUpdateError::ProtectedPath(path.to_path_buf()));
     };
     let first_str = first.to_string_lossy();
+    // Reject all top-level hidden/pseudo-filesystem roots (`/.vol`, `/.nofollow`, `/.resolve`, `/.file`, etc.).
+    if first_str.starts_with('.') {
+        return Err(SelfUpdateError::ProtectedPath(path.to_path_buf()));
+    }
+    let folded = unicode_case_fold(&first_str);
+    let lowered = first_str.to_lowercase();
+
     if PROTECTED_TOP_LEVEL_ROOTS
         .iter()
-        .any(|root| first_str.eq_ignore_ascii_case(root))
+        .any(|root| folded == *root || lowered == *root)
     {
         return Err(SelfUpdateError::ProtectedPath(path.to_path_buf()));
     }
     if normals.len() == 1
         && PROTECTED_EXACT_CONTAINERS
             .iter()
-            .any(|root| first_str.eq_ignore_ascii_case(root))
+            .any(|root| folded == *root || lowered == *root)
     {
         return Err(SelfUpdateError::ProtectedPath(path.to_path_buf()));
     }
     Ok(())
 }
 
-fn check_no_symlinks_along_path(path: &Path, must_exist: bool) -> Result<(), SelfUpdateError> {
+#[cfg(target_os = "macos")]
+struct MacosProtectedInodes {
+    protected_roots: Vec<(u64, u64)>,
+    protected_exact_containers: Vec<(u64, u64)>,
+}
+
+#[cfg(target_os = "macos")]
+fn macos_protected_inodes() -> &'static MacosProtectedInodes {
+    use std::os::unix::fs::MetadataExt;
+
+    static CACHE: OnceLock<MacosProtectedInodes> = OnceLock::new();
+    CACHE.get_or_init(|| {
+        let mut protected_roots = Vec::new();
+        for p in [
+            "/System",
+            "/usr",
+            "/bin",
+            "/sbin",
+            "/Library",
+            "/private",
+            "/etc",
+            "/var",
+            "/dev",
+            "/cores",
+            "/.vol",
+            "/.nofollow",
+            "/.resolve",
+            "/.file",
+            "/private/etc",
+            "/private/var",
+            "/private/tmp",
+        ] {
+            if let Ok(m) = fs::symlink_metadata(p) {
+                protected_roots.push((m.dev(), m.ino()));
+            }
+            if let Ok(m) = fs::metadata(p) {
+                let pair = (m.dev(), m.ino());
+                if !protected_roots.contains(&pair) {
+                    protected_roots.push(pair);
+                }
+            }
+        }
+
+        let mut protected_exact_containers = Vec::new();
+        for p in ["/Applications", "/Users", "/Volumes"] {
+            if let Ok(m) = fs::symlink_metadata(p) {
+                protected_exact_containers.push((m.dev(), m.ino()));
+            }
+        }
+
+        MacosProtectedInodes {
+            protected_roots,
+            protected_exact_containers,
+        }
+    })
+}
+
+/// Ask the macOS kernel for the real canonical path of an existing non-symlink filesystem entry via `F_GETPATH`.
+#[cfg(target_os = "macos")]
+pub(crate) fn macos_kernel_getpath_nofollow(path: &Path) -> Option<PathBuf> {
+    use std::ffi::CString;
+    use std::os::unix::ffi::{OsStrExt, OsStringExt};
+
+    let c_path = CString::new(path.as_os_str().as_bytes()).ok()?;
+    // `O_EVTONLY | O_NOFOLLOW | O_CLOEXEC` opens a vnode reference without following symlinks
+    // and without requiring directory read permission on restricted OS entries.
+    // SAFETY: `c_path` is a valid NUL-terminated path pointer.
+    let fd = unsafe {
+        libc::open(
+            c_path.as_ptr(),
+            libc::O_EVTONLY | libc::O_NOFOLLOW | libc::O_CLOEXEC,
+        )
+    };
+    if fd < 0 {
+        return None;
+    }
+
+    let mut buf = [0u8; 4096];
+    // SAFETY: `fd` is a valid open descriptor and `buf` is at least `MAXPATHLEN` (1024) bytes.
+    let rc = unsafe { libc::fcntl(fd, libc::F_GETPATH, buf.as_mut_ptr()) };
+    // SAFETY: closing our owned file descriptor.
+    unsafe {
+        libc::close(fd);
+    }
+    if rc == -1 {
+        return None;
+    }
+
+    let nul_pos = buf.iter().position(|b| *b == 0)?;
+    if nul_pos == 0 {
+        return None;
+    }
+    Some(PathBuf::from(std::ffi::OsString::from_vec(
+        buf[..nul_pos].to_vec(),
+    )))
+}
+
+fn check_no_symlinks_only(path: &Path, must_exist: bool) -> Result<(), SelfUpdateError> {
     let components: Vec<Component<'_>> = path.components().collect();
     let total = components.len();
     let mut current = PathBuf::new();
@@ -165,10 +279,7 @@ fn check_no_symlinks_along_path(path: &Path, must_exist: bool) -> Result<(), Sel
                 if !is_last && !meta.is_dir() {
                     return Err(SelfUpdateError::InvalidPath {
                         path: path.to_path_buf(),
-                        reason: format!(
-                            "ancestor '{}' is not a directory",
-                            current.display()
-                        ),
+                        reason: format!("ancestor '{}' is not a directory", current.display()),
                     });
                 }
             }
@@ -190,8 +301,136 @@ fn check_no_symlinks_along_path(path: &Path, must_exist: bool) -> Result<(), Sel
     Ok(())
 }
 
+fn check_no_symlinks_and_kernel_protected(
+    path: &Path,
+    must_exist: bool,
+    total_normal_components: usize,
+) -> Result<(), SelfUpdateError> {
+    let components: Vec<Component<'_>> = path.components().collect();
+    let total = components.len();
+    let mut current = PathBuf::new();
+    let mut normal_depth = 0usize;
+
+    for (idx, comp) in components.into_iter().enumerate() {
+        let is_normal = matches!(comp, Component::Normal(_));
+        current.push(comp);
+        if is_normal {
+            normal_depth += 1;
+        }
+        let is_last = idx + 1 == total;
+
+        match fs::symlink_metadata(&current) {
+            Ok(meta) => {
+                if meta.file_type().is_symlink() {
+                    return Err(SelfUpdateError::SymlinkNotAllowed(current));
+                }
+                if !is_last && !meta.is_dir() {
+                    return Err(SelfUpdateError::InvalidPath {
+                        path: path.to_path_buf(),
+                        reason: format!("ancestor '{}' is not a directory", current.display()),
+                    });
+                }
+
+                #[cfg(target_os = "macos")]
+                if normal_depth > 0 {
+                    use std::os::unix::fs::MetadataExt;
+                    let dev_ino = (meta.dev(), meta.ino());
+                    let protected = macos_protected_inodes();
+                    if protected.protected_roots.contains(&dev_ino) {
+                        return Err(SelfUpdateError::ProtectedPath(path.to_path_buf()));
+                    }
+                    if total_normal_components == 1
+                        && is_last
+                        && protected.protected_exact_containers.contains(&dev_ino)
+                    {
+                        return Err(SelfUpdateError::ProtectedPath(path.to_path_buf()));
+                    }
+                    // Verify the kernel-authoritative path (`F_GETPATH`) on this vnode as well.
+                    if let Some(real_path) = macos_kernel_getpath_nofollow(&current)
+                        && let Ok(real_normals) = collect_normal_components(&real_path)
+                    {
+                        // Check top-level protected roots on every prefix; check exact containers
+                        // only when `current` is the full target path itself (`is_last`).
+                        if let Some(first) = real_normals.first() {
+                            let first_str = first.to_string_lossy();
+                            let folded = unicode_case_fold(&first_str);
+                            if first_str.starts_with('.')
+                                || PROTECTED_TOP_LEVEL_ROOTS
+                                    .iter()
+                                    .any(|root| folded == *root)
+                            {
+                                return Err(SelfUpdateError::ProtectedPath(path.to_path_buf()));
+                            }
+                            if is_last
+                                && real_normals.len() == 1
+                                && PROTECTED_EXACT_CONTAINERS
+                                    .iter()
+                                    .any(|root| folded == *root)
+                            {
+                                return Err(SelfUpdateError::ProtectedPath(path.to_path_buf()));
+                            }
+                        } else {
+                            return Err(SelfUpdateError::ProtectedPath(path.to_path_buf()));
+                        }
+                    }
+                }
+            }
+            Err(e) if e.kind() == ErrorKind::NotFound => {
+                if must_exist {
+                    return Err(SelfUpdateError::PathNotFound(path.to_path_buf()));
+                }
+                break;
+            }
+            Err(e) => {
+                return Err(SelfUpdateError::io(
+                    format!("inspect path component '{}'", current.display()),
+                    e,
+                ));
+            }
+        }
+    }
+
+    let _ = total_normal_components;
+    Ok(())
+}
+
+/// Resolve an already-validated path (which may have non-existent suffix components) into a
+/// kernel-canonical prefix + Unicode-case-folded suffix for accurate APFS overlap/containment checks.
+fn resolve_for_comparison(path: &Path) -> PathBuf {
+    #[cfg(target_os = "macos")]
+    {
+        // Walk from full path upward until we find the deepest existing non-symlink prefix,
+        // ask the kernel for its exact canonical path via `F_GETPATH`, and append remaining suffix.
+        let mut suffix_rev: Vec<&OsStr> = Vec::new();
+        let mut probe = path;
+        loop {
+            if let Ok(meta) = fs::symlink_metadata(probe)
+                && !meta.file_type().is_symlink()
+                && let Some(mut real) = macos_kernel_getpath_nofollow(probe)
+            {
+                for seg in suffix_rev.into_iter().rev() {
+                    real.push(seg);
+                }
+                return real;
+            }
+            let Some(name) = probe.file_name() else {
+                return path.to_path_buf();
+            };
+            suffix_rev.push(name);
+            let Some(parent) = probe.parent() else {
+                return path.to_path_buf();
+            };
+            probe = parent;
+        }
+    }
+    #[cfg(not(target_os = "macos"))]
+    {
+        path.to_path_buf()
+    }
+}
+
 /// Check whether two existing paths refer to the exact same filesystem entity
-/// (handles case-insensitive APFS via `(dev, ino)` equality).
+/// (handles APFS case-folding/NFD via `(dev, ino)` equality).
 pub fn paths_are_same_entity(a: &Path, b: &Path) -> Result<bool, SelfUpdateError> {
     let meta_a = fs::symlink_metadata(a)
         .map_err(|e| SelfUpdateError::io(format!("stat '{}'", a.display()), e))?;
@@ -214,19 +453,38 @@ pub fn paths_are_same_entity(a: &Path, b: &Path) -> Result<bool, SelfUpdateError
 }
 
 /// Compare two validated absolute paths (without `.`/`..`/symlinks) for containment or equality.
-/// Uses ASCII case-insensitive component matching on macOS to match APFS default semantics.
+/// On macOS, resolves existing prefixes via `F_GETPATH`, verifies `(dev, ino)` ancestor matching,
+/// and applies Unicode full case-folding to defeat APFS Unicode/NFD alias bypasses.
 pub fn path_is_same_or_descendant(candidate: &Path, ancestor: &Path) -> bool {
-    let cand_comps: Vec<Component<'_>> = candidate.components().collect();
-    let anc_comps: Vec<Component<'_>> = ancestor.components().collect();
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt;
+        if let Ok(anc_meta) = fs::symlink_metadata(ancestor) {
+            let anc_id = (anc_meta.dev(), anc_meta.ino());
+            let mut cur = PathBuf::new();
+            for comp in candidate.components() {
+                cur.push(comp);
+                if let Ok(m) = fs::symlink_metadata(&cur)
+                    && (m.dev(), m.ino()) == anc_id
+                {
+                    return true;
+                }
+            }
+        }
+    }
+
+    let resolved_cand = resolve_for_comparison(candidate);
+    let resolved_anc = resolve_for_comparison(ancestor);
+    let cand_comps: Vec<Component<'_>> = resolved_cand.components().collect();
+    let anc_comps: Vec<Component<'_>> = resolved_anc.components().collect();
     if cand_comps.len() < anc_comps.len() {
         return false;
     }
     anc_comps.iter().zip(cand_comps.iter()).all(|(a, b)| {
         #[cfg(target_os = "macos")]
         {
-            a.as_os_str()
-                .to_string_lossy()
-                .eq_ignore_ascii_case(&b.as_os_str().to_string_lossy())
+            unicode_case_fold(&a.as_os_str().to_string_lossy())
+                == unicode_case_fold(&b.as_os_str().to_string_lossy())
         }
         #[cfg(not(target_os = "macos"))]
         {
@@ -235,11 +493,45 @@ pub fn path_is_same_or_descendant(candidate: &Path, ancestor: &Path) -> bool {
     })
 }
 
+/// Check whether two validated paths resolve to the exact same logical path (handling APFS Unicode case-folding).
+pub fn paths_canonically_equal(a: &Path, b: &Path) -> bool {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt;
+        if let (Ok(ma), Ok(mb)) = (fs::symlink_metadata(a), fs::symlink_metadata(b))
+            && ma.dev() == mb.dev()
+            && ma.ino() == mb.ino()
+        {
+            return true;
+        }
+    }
+    let ra = resolve_for_comparison(a);
+    let rb = resolve_for_comparison(b);
+    let ca: Vec<Component<'_>> = ra.components().collect();
+    let cb: Vec<Component<'_>> = rb.components().collect();
+    if ca.len() != cb.len() {
+        return false;
+    }
+    ca.iter().zip(cb.iter()).all(|(x, y)| {
+        #[cfg(target_os = "macos")]
+        {
+            unicode_case_fold(&x.as_os_str().to_string_lossy())
+                == unicode_case_fold(&y.as_os_str().to_string_lossy())
+        }
+        #[cfg(not(target_os = "macos"))]
+        {
+            x == y
+        }
+    })
+}
+
 /// Check if `candidate` is strictly inside `ancestor` (must have more path components).
 pub fn path_is_strictly_within(candidate: &Path, ancestor: &Path) -> bool {
-    let cand_len = candidate.components().count();
-    let anc_len = ancestor.components().count();
-    cand_len > anc_len && path_is_same_or_descendant(candidate, ancestor)
+    let resolved_cand = resolve_for_comparison(candidate);
+    let resolved_anc = resolve_for_comparison(ancestor);
+    let cand_len = resolved_cand.components().count();
+    let anc_len = resolved_anc.components().count();
+    cand_len > anc_len && path_is_same_or_descendant(&resolved_cand, &resolved_anc)
 }
 
 /// Return true if either path equals or contains the other.
@@ -620,7 +912,8 @@ pub fn read_bounded_tail_utf8(
 }
 
 /// Exclusive process-level advisory file lock (`flock`) on `<state_dir>/updater.lock`.
-/// Automatically released when dropped or when the owning process terminates.
+/// Verifies post-`flock` `(dev, ino)` identity against `symlink_metadata` to close unlink-recreate races,
+/// and is automatically released on drop or process exit.
 #[derive(Debug)]
 pub struct StateLockGuard {
     file: File,
@@ -637,25 +930,142 @@ impl StateLockGuard {
         let lock_path = state_dir.join(Self::LOCK_FILE_NAME);
         validate_strict_path(&lock_path, false)?;
 
+        const MAX_INODE_RETRIES: usize = 5;
+        for _ in 0..MAX_INODE_RETRIES {
+            let mut opts = OpenOptions::new();
+            opts.create(true).read(true).write(true);
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::OpenOptionsExt;
+                opts.mode(0o600).custom_flags(libc::O_NOFOLLOW);
+            }
+
+            let file = opts.open(&lock_path).map_err(|e| {
+                #[cfg(unix)]
+                if e.raw_os_error() == Some(libc::ELOOP) {
+                    return SelfUpdateError::SymlinkNotAllowed(lock_path.clone());
+                }
+                SelfUpdateError::io(format!("open lockfile '{}'", lock_path.display()), e)
+            })?;
+
+            let fd_meta = file.metadata().map_err(|e| {
+                SelfUpdateError::io(format!("fstat lockfile '{}'", lock_path.display()), e)
+            })?;
+            if !fd_meta.is_file() {
+                return Err(SelfUpdateError::InvalidPath {
+                    path: lock_path,
+                    reason: "lockfile is not a regular file".to_string(),
+                });
+            }
+
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::MetadataExt;
+                use std::os::unix::io::AsRawFd;
+
+                // SAFETY: `file.as_raw_fd()` is a valid open file descriptor owned by `file`.
+                let rc = unsafe { libc::flock(file.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) };
+                if rc != 0 {
+                    let err = std::io::Error::last_os_error();
+                    if err.kind() == ErrorKind::WouldBlock
+                        || err.raw_os_error() == Some(libc::EWOULDBLOCK)
+                        || err.raw_os_error() == Some(libc::EAGAIN)
+                    {
+                        return Err(SelfUpdateError::LockContended(lock_path));
+                    }
+                    return Err(SelfUpdateError::io(
+                        format!("flock '{}'", lock_path.display()),
+                        err,
+                    ));
+                }
+
+                // Post-flock inode verification: ensure `lock_path` was not unlinked/replaced before we locked it.
+                match fs::symlink_metadata(&lock_path) {
+                    Ok(path_meta) => {
+                        if path_meta.file_type().is_symlink() {
+                            // SAFETY: unlock before returning error.
+                            let _ = unsafe { libc::flock(file.as_raw_fd(), libc::LOCK_UN) };
+                            return Err(SelfUpdateError::SymlinkNotAllowed(lock_path));
+                        }
+                        if path_meta.dev() == fd_meta.dev() && path_meta.ino() == fd_meta.ino() {
+                            return Ok(Self {
+                                file,
+                                path: lock_path,
+                            });
+                        }
+                        // Unlink-recreate race detected; release stale fd lock and retry on current path.
+                        let _ = unsafe { libc::flock(file.as_raw_fd(), libc::LOCK_UN) };
+                        continue;
+                    }
+                    Err(e) if e.kind() == ErrorKind::NotFound => {
+                        let _ = unsafe { libc::flock(file.as_raw_fd(), libc::LOCK_UN) };
+                        continue;
+                    }
+                    Err(e) => {
+                        let _ = unsafe { libc::flock(file.as_raw_fd(), libc::LOCK_UN) };
+                        return Err(SelfUpdateError::io(
+                            format!("re-stat lockfile '{}'", lock_path.display()),
+                            e,
+                        ));
+                    }
+                }
+            }
+
+            #[cfg(not(unix))]
+            {
+                if let Err(e) = file.try_lock() {
+                    return match e {
+                        std::fs::TryLockError::WouldBlock => {
+                            Err(SelfUpdateError::LockContended(lock_path))
+                        }
+                        std::fs::TryLockError::Error(io_err) => Err(SelfUpdateError::io(
+                            format!("lock '{}'", lock_path.display()),
+                            io_err,
+                        )),
+                    };
+                }
+                return Ok(Self {
+                    file,
+                    path: lock_path,
+                });
+            }
+        }
+
+        Err(SelfUpdateError::LockContended(lock_path))
+    }
+
+    /// Non-mutating read-only probe checking whether `<state_dir>/updater.lock` is currently held
+    /// by an exclusive writer. Never creates or modifies `updater.lock`, and probes with `LOCK_SH | LOCK_NB`.
+    pub fn is_locked(state_dir: &Path) -> Result<bool, SelfUpdateError> {
+        let lock_path = state_dir.join(Self::LOCK_FILE_NAME);
+        validate_strict_path(&lock_path, false)?;
+
         let mut opts = OpenOptions::new();
-        opts.create(true).read(true).write(true);
+        opts.read(true);
         #[cfg(unix)]
         {
             use std::os::unix::fs::OpenOptionsExt;
-            opts.mode(0o600).custom_flags(libc::O_NOFOLLOW);
+            opts.custom_flags(libc::O_NOFOLLOW);
         }
 
-        let file = opts.open(&lock_path).map_err(|e| {
-            #[cfg(unix)]
-            if e.raw_os_error() == Some(libc::ELOOP) {
-                return SelfUpdateError::SymlinkNotAllowed(lock_path.clone());
+        let file = match opts.open(&lock_path) {
+            Ok(f) => f,
+            Err(e) if e.kind() == ErrorKind::NotFound => return Ok(false),
+            Err(e) => {
+                #[cfg(unix)]
+                if e.raw_os_error() == Some(libc::ELOOP) {
+                    return Err(SelfUpdateError::SymlinkNotAllowed(lock_path));
+                }
+                return Err(SelfUpdateError::io(
+                    format!("open lockfile read-only '{}'", lock_path.display()),
+                    e,
+                ));
             }
-            SelfUpdateError::io(format!("open lockfile '{}'", lock_path.display()), e)
-        })?;
+        };
 
-        let meta = file
-            .metadata()
-            .map_err(|e| SelfUpdateError::io(format!("fstat lockfile '{}'", lock_path.display()), e))?;
+        let meta = file.metadata().map_err(|e| {
+            SelfUpdateError::io(format!("fstat lockfile '{}'", lock_path.display()), e)
+        })?;
         if !meta.is_file() {
             return Err(SelfUpdateError::InvalidPath {
                 path: lock_path,
@@ -666,68 +1076,41 @@ impl StateLockGuard {
         #[cfg(unix)]
         {
             use std::os::unix::io::AsRawFd;
-            // SAFETY: `file.as_raw_fd()` is a valid open file descriptor owned by `file`.
-            let rc = unsafe { libc::flock(file.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) };
-            if rc != 0 {
+            // SAFETY: `file.as_raw_fd()` is a valid open descriptor; shared lock probe does not block writers
+            // except during the microsecond before immediate `LOCK_UN`, and never contends with other readers.
+            let rc = unsafe { libc::flock(file.as_raw_fd(), libc::LOCK_SH | libc::LOCK_NB) };
+            if rc == 0 {
+                let _ = unsafe { libc::flock(file.as_raw_fd(), libc::LOCK_UN) };
+                Ok(false)
+            } else {
                 let err = std::io::Error::last_os_error();
                 if err.kind() == ErrorKind::WouldBlock
                     || err.raw_os_error() == Some(libc::EWOULDBLOCK)
                     || err.raw_os_error() == Some(libc::EAGAIN)
                 {
-                    return Err(SelfUpdateError::LockContended(lock_path));
+                    Ok(true)
+                } else {
+                    Err(SelfUpdateError::io(
+                        format!("probe flock '{}'", lock_path.display()),
+                        err,
+                    ))
                 }
-                return Err(SelfUpdateError::io(
-                    format!("flock '{}'", lock_path.display()),
-                    err,
-                ));
             }
         }
 
         #[cfg(not(unix))]
         {
-            // Fallback using Rust std non-blocking file locking when available.
-            if let Err(e) = file.try_lock() {
-                return match e {
-                    std::fs::TryLockError::WouldBlock => Err(SelfUpdateError::LockContended(lock_path)),
-                    std::fs::TryLockError::Error(io_err) => Err(SelfUpdateError::io(
-                        format!("lock '{}'", lock_path.display()),
-                        io_err,
-                    )),
-                };
-            }
-        }
-
-        Ok(Self {
-            file,
-            path: lock_path,
-        })
-    }
-
-    /// Non-blockingly probe whether `<state_dir>/updater.lock` is currently held by another process.
-    pub fn is_locked(state_dir: &Path) -> Result<bool, SelfUpdateError> {
-        let lock_path = state_dir.join(Self::LOCK_FILE_NAME);
-        match fs::symlink_metadata(&lock_path) {
-            Ok(meta) => {
-                if meta.file_type().is_symlink() {
-                    return Err(SelfUpdateError::SymlinkNotAllowed(lock_path));
+            match file.try_lock_shared() {
+                Ok(()) => {
+                    let _ = file.unlock();
+                    Ok(false)
                 }
-            }
-            Err(e) if e.kind() == ErrorKind::NotFound => return Ok(false),
-            Err(e) => {
-                return Err(SelfUpdateError::io(
-                    format!("stat lockfile '{}'", lock_path.display()),
+                Err(std::fs::TryLockError::WouldBlock) => Ok(true),
+                Err(std::fs::TryLockError::Error(e)) => Err(SelfUpdateError::io(
+                    format!("probe lock '{}'", lock_path.display()),
                     e,
-                ));
+                )),
             }
-        }
-
-        match Self::try_acquire(state_dir) {
-            Ok(guard) => {
-                drop(guard);
-                Ok(false)
-            }
-            Err(SelfUpdateError::LockContended(_)) => Ok(true),
-            Err(e) => Err(e),
         }
     }
 
@@ -770,7 +1153,7 @@ mod tests {
     }
 
     #[test]
-    fn rejects_relative_traversal_and_protected_paths() {
+    fn rejects_relative_traversal_protected_unicode_and_volfs_paths() {
         assert!(matches!(
             validate_strict_path(Path::new("relative/App.app"), false),
             Err(SelfUpdateError::InvalidPath { .. })
@@ -784,6 +1167,21 @@ mod tests {
             "/System",
             "/System/Library/CoreServices/Finder.app",
             "/system/library/CoreServices/Finder.app",
+            // APFS Unicode 9.0 case-folding bypass vectors (U+017F 'ſ' -> 's')
+            "/\u{017f}ystem",
+            "/\u{017f}ystem/Library/CoreServices/Finder.app",
+            "/u\u{017f}r/local/App.app",
+            "/\u{017f}bin/init",
+            "/Application\u{017f}",
+            "/U\u{017f}ers",
+            "/Volume\u{017f}",
+            "/Core\u{017f}/foo",
+            // macOS volfs / pseudo-root entries
+            "/.vol",
+            "/.vol/16777220/2",
+            "/.nofollow/System/App.app",
+            "/.resolve/System/App.app",
+            "/.file/id=6571367.2",
             "/usr/local/App.app",
             "/bin/sh",
             "/sbin/init",
@@ -801,6 +1199,21 @@ mod tests {
                 "expected ProtectedPath for {protected}, got {res:?}"
             );
         }
+    }
+
+    #[test]
+    #[cfg(target_os = "macos")]
+    fn paths_overlap_detects_apfs_unicode_case_folding_alias() {
+        let dir = test_workspace_tmp();
+        let app = dir.path().join("Sample.app");
+        fs::create_dir_all(&app).unwrap();
+        let aliased = dir.path().join("\u{017f}ample.app");
+        assert!(paths_overlap(&app, &aliased));
+        assert!(paths_canonically_equal(&app, &aliased));
+        assert!(path_is_strictly_within(
+            &aliased.join("Contents/Info.plist"),
+            &app
+        ));
     }
 
     #[test]
@@ -826,7 +1239,6 @@ mod tests {
     fn bounded_utf8_tail_respects_multibyte_boundaries() {
         let dir = test_workspace_tmp();
         let log_path = dir.path().join("crash.log");
-        // Each Chinese character is 3 bytes in UTF-8.
         let text = "中文崩溃日志-".repeat(200);
         fs::write(&log_path, &text).unwrap();
 
@@ -836,8 +1248,16 @@ mod tests {
     }
 
     #[test]
-    fn state_lock_is_exclusive_and_releases_on_drop() {
+    fn state_lock_is_exclusive_and_is_locked_never_creates_lockfile() {
         let dir = test_workspace_tmp();
+        let lock_path = dir.path().join(StateLockGuard::LOCK_FILE_NAME);
+        assert!(!lock_path.exists());
+        assert!(!StateLockGuard::is_locked(dir.path()).unwrap());
+        assert!(
+            !lock_path.exists(),
+            "read-only is_locked must not create updater.lock"
+        );
+
         let guard = StateLockGuard::try_acquire(dir.path()).unwrap();
         assert!(matches!(
             StateLockGuard::try_acquire(dir.path()),

@@ -125,6 +125,10 @@ pub struct UpdatePlan {
     pub boot_ack_timeout_secs: u64,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub host_pid: Option<u32>,
+    /// Captured process start timestamp (microseconds since Unix epoch) for `host_pid`,
+    /// used to detect PID recycling before signaling `SIGTERM`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub host_started_at_us: Option<u64>,
     pub previous_version: String,
     pub target_version: String,
     pub expected_candidate_sha256: String,

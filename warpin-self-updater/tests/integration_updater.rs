@@ -492,17 +492,39 @@ fn apply_rejects_sha256_mismatch_and_tampered_plan_paths() {
     let target_info = inspect_app_bundle(&target, false).unwrap();
     assert_eq!(target_info.version, "1.0.0");
 
-    // Also verify a tampered plan trying to write boot_log_path outside state_dir is rejected.
-    let mut tampered_plan = prep.plan.clone();
-    tampered_plan.boot_log_path = tmp.path().join("outside-escape.log");
-    let tampered_plan_path = state_dir.join("plans/tx-tampered-path.json");
+    // Also verify a tampered plan trying to widen state_dir via `backup_root` (P0)
+    // or redirect `boot_ack_path`/`boot_log_path` outside authoritative `state_dir` is rejected.
+    let victim_file = tmp.path().join("victim-user-file.txt");
+    fs::write(&victim_file, "do-not-delete").unwrap();
+
+    let mut widened_plan = prep.plan.clone();
+    widened_plan.backup_root = tmp.path().join("widened-backups");
+    widened_plan.boot_ack_path = victim_file.clone();
+    widened_plan.boot_log_path = tmp.path().join("outside-escape.log");
     fs::write(
-        &tampered_plan_path,
-        serde_json::to_vec_pretty(&tampered_plan).unwrap(),
+        &prep.plan_path,
+        serde_json::to_vec_pretty(&widened_plan).unwrap(),
     )
     .unwrap();
-    let err2 = apply_plan(&tampered_plan_path).unwrap_err();
-    assert!(matches!(err2, SelfUpdateError::InvalidPath { .. }));
+    let err2 = apply_plan(&prep.plan_path).unwrap_err();
+    assert!(
+        matches!(err2, SelfUpdateError::InvalidPath { .. }),
+        "expected InvalidPath on widened backup_root plan, got {err2:?}"
+    );
+    assert!(
+        victim_file.exists(),
+        "victim file outside state_dir must never be touched"
+    );
+
+    // Also verify a plan placed outside `<state_dir>/plans/` is rejected.
+    let misplaced_plan_path = state_dir.join("tx-tamper.json");
+    fs::write(
+        &misplaced_plan_path,
+        serde_json::to_vec_pretty(&prep.plan).unwrap(),
+    )
+    .unwrap();
+    let err3 = apply_plan(&misplaced_plan_path).unwrap_err();
+    assert!(matches!(err3, SelfUpdateError::InvalidPath { .. }));
 }
 
 #[test]
@@ -1130,4 +1152,133 @@ fn cli_prepare_status_lock_contention_and_tampered_lkg_rejection() {
     assert!(matches!(rb_err, SelfUpdateError::Sha256Mismatch { .. }));
     // Target must remain untouched at v2.0.0 when tampered LKG is rejected!
     assert_eq!(inspect_app_bundle(&target, true).unwrap().version, "2.0.0");
+}
+
+#[test]
+fn security_regressions_unicode_volfs_overflow_pid_mismatched_host_and_readonly_status() {
+    let tmp = workspace_tempdir("sec-reg-");
+    let target = tmp.path().join("GuardApp.app");
+    let candidate = tmp.path().join("GuardApp-v2.app");
+    let state_dir = tmp.path().join("state");
+    let marker = tmp.path().join("marker.txt");
+
+    create_app_bundle(&target, "GuardApp", "1.0.0", &v1_app_c_src(&marker), None);
+    create_app_bundle(
+        &candidate,
+        "GuardApp",
+        "2.0.0",
+        &v2_healthy_c_src("2.0.0"),
+        None,
+    );
+
+    // 1. APFS Unicode case-folding (`/ſystem/...`) and `/.vol/...` rejected by prepare_update
+    for bypass in [
+        "/\u{017f}ystem/Library/CoreServices/Finder.app",
+        "/.vol/16777220/2",
+        "/Application\u{017f}",
+    ] {
+        let res = prepare_update(PrepareUpdateRequest {
+            candidate_app_path: candidate.clone(),
+            target_app_path: PathBuf::from(bypass),
+            state_dir: state_dir.clone(),
+            transaction_id: None,
+            app_name: None,
+            previous_version: None,
+            target_version: None,
+            boot_ack_timeout_secs: None,
+            host_pid: None,
+            verify_codesign: false,
+            session_id: None,
+            project_id: None,
+            turn_id: None,
+            workspace_path: None,
+            summary: None,
+        });
+        assert!(
+            matches!(res, Err(SelfUpdateError::ProtectedPath(_))),
+            "expected ProtectedPath for {bypass}, got {res:?}"
+        );
+    }
+
+    // 2. Non-mutating inspect_status on existing empty state_dir must NOT create updater.lock
+    fs::create_dir_all(&state_dir).unwrap();
+    let empty_status = inspect_status(&state_dir).unwrap();
+    assert!(!empty_status.lock_held);
+    assert!(
+        !state_dir.join(StateLockGuard::LOCK_FILE_NAME).exists(),
+        "inspect_status must not create updater.lock"
+    );
+
+    // 3. `u32::MAX` overflow PID rejected by prepare_update
+    let bad_pid = prepare_update(PrepareUpdateRequest {
+        candidate_app_path: candidate.clone(),
+        target_app_path: target.clone(),
+        state_dir: state_dir.clone(),
+        transaction_id: Some("tx-bad-pid".to_string()),
+        app_name: None,
+        previous_version: None,
+        target_version: None,
+        boot_ack_timeout_secs: Some(5),
+        host_pid: Some(u32::MAX),
+        verify_codesign: false,
+        session_id: None,
+        project_id: None,
+        turn_id: None,
+        workspace_path: None,
+        summary: None,
+    });
+    assert!(matches!(bad_pid, Err(SelfUpdateError::InvalidArgument(_))));
+
+    // 4. Mismatched `host_pid` (an unrelated `/bin/sleep` process) must NEVER receive SIGTERM!
+    let mut unrelated = Command::new("/bin/sleep")
+        .arg("15")
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .spawn()
+        .expect("spawn unrelated sleep");
+    let unrelated_pid = unrelated.id();
+
+    let prep = prepare_update(PrepareUpdateRequest {
+        candidate_app_path: candidate,
+        target_app_path: target.clone(),
+        state_dir: state_dir.clone(),
+        transaction_id: Some("tx-unrelated-host".to_string()),
+        app_name: None,
+        previous_version: None,
+        target_version: None,
+        boot_ack_timeout_secs: Some(10),
+        host_pid: Some(unrelated_pid),
+        verify_codesign: false,
+        session_id: None,
+        project_id: None,
+        turn_id: None,
+        workspace_path: None,
+        summary: None,
+    })
+    .unwrap();
+
+    // Because `/bin/sleep` does NOT reside inside `GuardApp.app`, host_started_at_us is NOT captured
+    // and apply_plan MUST NOT signal `/bin/sleep`!
+    assert!(prep.plan.host_started_at_us.is_none());
+
+    let applied = apply_plan(&prep.plan_path).unwrap();
+    let cand_pid = match applied {
+        ApplyUpdateOutcome::Succeeded { candidate_pid, .. } => candidate_pid,
+        other => panic!("expected Succeeded, got {other:?}"),
+    };
+
+    // Unrelated `/bin/sleep` process MUST still be alive!
+    assert!(
+        unrelated.try_wait().unwrap().is_none() && is_pid_alive(unrelated_pid),
+        "unrelated host_pid process must NEVER be signaled with SIGTERM"
+    );
+
+    // Clean up both processes.
+    let _ = unrelated.kill();
+    let _ = unrelated.wait();
+    unsafe {
+        libc::kill(cand_pid as libc::pid_t, libc::SIGTERM);
+    }
+    let _ = wait_for_pid_exit(cand_pid, Duration::from_secs(3));
 }

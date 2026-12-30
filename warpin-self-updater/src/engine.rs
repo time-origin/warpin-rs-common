@@ -1,4 +1,4 @@
-use std::ffi::OsString;
+use std::ffi::{OsStr, OsString};
 use std::fs;
 use std::io::ErrorKind;
 use std::path::{Path, PathBuf};
@@ -13,14 +13,14 @@ use crate::bundle::{
 use crate::error::SelfUpdateError;
 use crate::fs_utils::{
     MAX_METADATA_FILE_BYTES, StateLockGuard, ensure_dir_secure, path_is_strictly_within,
-    paths_are_same_entity, paths_overlap, read_bounded_tail_utf8, read_file_bounded_nofollow,
-    remove_file_if_exists_nofollow, validate_binary_path, validate_strict_path,
-    write_file_atomic_0600,
+    paths_are_same_entity, paths_canonically_equal, paths_overlap, read_bounded_tail_utf8,
+    read_file_bounded_nofollow, remove_file_if_exists_nofollow, validate_binary_path,
+    validate_strict_path, write_file_atomic_0600,
 };
 use crate::process::{
-    cleanup_stray_process_group, detach_and_reap_in_background, is_pid_alive, process_pgid,
-    spawn_candidate_monitored, spawn_detached_with_log, terminate_process_group_and_reap,
-    wait_for_host_exit,
+    MAX_VALID_PID, capture_matching_host_started_at_us, cleanup_stray_process_group,
+    detach_and_reap_in_background, is_pid_alive, process_pgid, spawn_candidate_monitored,
+    spawn_detached_with_log, terminate_process_group_and_reap, validate_pid, wait_for_host_exit,
 };
 use crate::types::{
     ApplyUpdateOutcome, BOOT_ACK_SCHEMA, BootAck, DEFAULT_HOST_EXIT_TIMEOUT_SECS, HANDOFF_SCHEMA,
@@ -52,11 +52,65 @@ impl Default for ApplyRuntimeOptions {
     }
 }
 
+/// Authoritatively derive `state_dir` and expected `transaction_id` directly from `plan_path`,
+/// requiring the exact layout `<state_dir>/plans/<tx_id>.json`.
+/// Never trusts paths inside `plan.json` to establish `state_dir`.
+fn derive_state_dir_from_plan_path(plan_path: &Path) -> Result<(PathBuf, String), SelfUpdateError> {
+    validate_strict_path(plan_path, true)?;
+
+    let file_name = plan_path
+        .file_name()
+        .and_then(|s| s.to_str())
+        .ok_or_else(|| SelfUpdateError::InvalidPath {
+            path: plan_path.to_path_buf(),
+            reason: "plan filename must be valid UTF-8".to_string(),
+        })?;
+    let Some(expected_tx_id) = file_name.strip_suffix(".json") else {
+        return Err(SelfUpdateError::InvalidPath {
+            path: plan_path.to_path_buf(),
+            reason: "plan path must end with '.json'".to_string(),
+        });
+    };
+    validate_transaction_id(expected_tx_id)?;
+
+    let plans_dir = plan_path.parent().ok_or_else(|| SelfUpdateError::InvalidPath {
+        path: plan_path.to_path_buf(),
+        reason: "plan path must reside inside '<state_dir>/plans/'".to_string(),
+    })?;
+    if plans_dir.file_name() != Some(OsStr::new("plans")) {
+        return Err(SelfUpdateError::InvalidPath {
+            path: plan_path.to_path_buf(),
+            reason: "plan path parent directory must be 'plans'".to_string(),
+        });
+    }
+
+    let state_dir = plans_dir
+        .parent()
+        .ok_or_else(|| SelfUpdateError::InvalidPath {
+            path: plan_path.to_path_buf(),
+            reason: "plan path must reside under a valid state_dir".to_string(),
+        })?
+        .to_path_buf();
+    validate_strict_path(&state_dir, true)?;
+
+    let state_meta = fs::symlink_metadata(&state_dir)
+        .map_err(|e| SelfUpdateError::io(format!("stat state_dir '{}'", state_dir.display()), e))?;
+    if !state_meta.is_dir() || state_meta.file_type().is_symlink() {
+        return Err(SelfUpdateError::InvalidPath {
+            path: state_dir,
+            reason: "state_dir must be a real directory".to_string(),
+        });
+    }
+
+    Ok((state_dir, expected_tx_id.to_string()))
+}
+
 /// Spawn `warpin-updater apply --plan <plan_path>` completely detached in a new OS session (`setsid`),
 /// with stdin=`/dev/null` and stdout/stderr redirected to `<state_dir>/logs/<tx_id>-updater.log`.
 pub fn spawn_detached_updater(updater_bin: &Path, plan_path: &Path) -> Result<u32, SelfUpdateError> {
     validate_binary_path(updater_bin)?;
-    let (plan, state_dir) = load_and_validate_plan(plan_path)?;
+    let (state_dir, expected_tx_id) = derive_state_dir_from_plan_path(plan_path)?;
+    let plan = load_and_validate_plan_under_state_dir(plan_path, &state_dir, &expected_tx_id)?;
 
     let logs_dir = state_dir.join("logs");
     ensure_dir_secure(&logs_dir)?;
@@ -81,12 +135,8 @@ pub fn spawn_detached_rollback(
     validate_binary_path(updater_bin)?;
     validate_strict_path(state_dir, true)?;
 
-    if let Some(pid) = host_pid
-        && pid <= 1
-    {
-        return Err(SelfUpdateError::InvalidArgument(format!(
-            "host_pid must be > 1, got {pid}"
-        )));
+    if let Some(pid) = host_pid {
+        validate_pid(pid, "host_pid")?;
     }
 
     let logs_dir = state_dir.join("logs");
@@ -124,16 +174,15 @@ pub fn patch_plan_context(
     plan_path: &Path,
     patch: PlanContextPatch,
 ) -> Result<UpdatePlan, SelfUpdateError> {
-    let (mut plan, state_dir) = load_and_validate_plan(plan_path)?;
+    let (state_dir, expected_tx_id) = derive_state_dir_from_plan_path(plan_path)?;
     let _lock = StateLockGuard::try_acquire(&state_dir)?;
+    let mut plan = load_and_validate_plan_under_state_dir(plan_path, &state_dir, &expected_tx_id)?;
 
     if let Some(pid) = patch.host_pid {
-        if pid <= 1 {
-            return Err(SelfUpdateError::InvalidArgument(format!(
-                "host_pid must be > 1, got {pid}"
-            )));
-        }
+        validate_pid(pid, "host_pid")?;
         plan.host_pid = Some(pid);
+        plan.host_started_at_us =
+            capture_matching_host_started_at_us(pid, &plan.target_app_path);
     }
     if let Some(session_id) = patch.session_id {
         plan.session_id = Some(session_id);
@@ -166,13 +215,16 @@ pub(crate) fn apply_plan_internal(
     plan_path: &Path,
     options: ApplyRuntimeOptions,
 ) -> Result<ApplyUpdateOutcome, SelfUpdateError> {
-    // 1. Validate plan schema, paths, non-symlink targets, and state_dir containment.
-    let (plan, state_dir) = load_and_validate_plan(plan_path)?;
+    // 1. Authoritatively derive `state_dir` from `plan_path` BEFORE reading untrusted `plan.json`.
+    let (state_dir, expected_tx_id) = derive_state_dir_from_plan_path(plan_path)?;
 
-    // 2. Acquire exclusive state lock (`flock`).
+    // 2. Acquire exclusive state lock (`flock`) on authoritative `state_dir` BEFORE reading/validating `plan.json`.
     let _lock = StateLockGuard::try_acquire(&state_dir)?;
 
-    // 3. Re-verify target bundle and staged candidate SHA-256 + Mach-O + codesign BEFORE mutating anything.
+    // 3. Load and strictly validate `plan.json` confined to exact expected subpaths inside `state_dir`.
+    let plan = load_and_validate_plan_under_state_dir(plan_path, &state_dir, &expected_tx_id)?;
+
+    // 4. Re-verify target bundle and staged candidate SHA-256 + Mach-O + codesign BEFORE mutating anything.
     let target_info = inspect_app_bundle(&plan.target_app_path, false)?;
     let staged_info = inspect_app_bundle(&plan.staged_candidate_path, true)?;
 
@@ -187,12 +239,19 @@ pub(crate) fn apply_plan_internal(
         verify_codesign(&plan.staged_candidate_path)?;
     }
 
-    // 4. Wait up to 10s for running `host_pid` to exit cleanly (never mutating a running `.app`!).
+    // 5. Wait up to 10s for verified running `host_pid` (matching target bundle & start timestamp)
+    //    to exit cleanly — never mutating a running `.app` and never signaling unrelated/recycled PIDs!
     if let Some(host_pid) = plan.host_pid {
-        wait_for_host_exit(host_pid, options.host_exit_timeout, options.sigterm_after)?;
+        wait_for_host_exit(
+            host_pid,
+            &plan.target_app_path,
+            plan.host_started_at_us,
+            options.host_exit_timeout,
+            options.sigterm_after,
+        )?;
     }
 
-    // 5. Atomically move current `target_app_path` -> `<backup_root>/LastKnownGood/<tx_id>/<app_name>.app`
+    // 6. Atomically move current `target_app_path` -> `<backup_root>/LastKnownGood/<tx_id>/<app_name>.app`
     //    and atomically write `<backup_root>/last-known-good.json`.
     let lkg_tx_dir = plan.backup_root.join("LastKnownGood").join(&plan.transaction_id);
     let lkg_app_path = lkg_tx_dir.join(format!("{}.app", plan.app_name));
@@ -215,12 +274,11 @@ pub(crate) fn apply_plan_internal(
     };
     let lkg_json_path = plan.backup_root.join(LAST_KNOWN_GOOD_FILE);
     if let Err(err) = write_json_atomic_0600(&lkg_json_path, &lkg_record) {
-        // Restore target immediately if we couldn't record LastKnownGood metadata.
         let _ = atomic_move_bundle(&lkg_app_path, &plan.target_app_path);
         return Err(err);
     }
 
-    // 6. Atomically move staged candidate -> `target_app_path`.
+    // 7. Atomically move staged candidate -> `target_app_path`.
     if let Err(swap_err) = atomic_move_bundle(&plan.staged_candidate_path, &plan.target_app_path) {
         match atomic_move_bundle(&lkg_app_path, &plan.target_app_path) {
             Ok(()) => return Err(swap_err),
@@ -240,7 +298,7 @@ pub(crate) fn apply_plan_internal(
 
     let handoff_created_at = Utc::now();
 
-    // 7. Post-swap verification (SHA-256 + Mach-O + codesign). If anything fails, immediately roll back!
+    // 8. Post-swap verification (SHA-256 + Mach-O + codesign). If anything fails, immediately roll back!
     let installed_candidate_info = match verify_installed_candidate(&plan) {
         Ok(info) => info,
         Err(verify_err) => {
@@ -256,7 +314,7 @@ pub(crate) fn apply_plan_internal(
 
     best_effort_lsregister(&plan.target_app_path);
 
-    // 8. Clear stale `boot_ack.json`, write `handoff.json` (`LaunchingCandidate`), and launch candidate!
+    // 9. Clear stale `boot_ack.json`, write `handoff.json` (`LaunchingCandidate`), and launch candidate!
     if let Err(e) = remove_file_if_exists_nofollow(&plan.boot_ack_path) {
         return execute_automatic_rollback(
             &plan,
@@ -315,60 +373,57 @@ pub(crate) fn apply_plan_internal(
         .unwrap_or_else(|| Duration::from_secs(plan.boot_ack_timeout_secs));
     let deadline = Instant::now() + boot_ack_timeout;
 
-    // 9. Watchdog loop (polling every 100ms up to `boot_ack_timeout`).
+    // 10. Watchdog loop (polling every 100ms up to `boot_ack_timeout`).
     let rollback_reason = loop {
         match try_read_valid_boot_ack(&plan.boot_ack_path, &plan.transaction_id, candidate_pid) {
-            Ok(Some(ack)) => {
-                // Confirm the direct candidate process did not crash immediately after emitting boot_ack.
-                match candidate_child.try_wait() {
-                    Ok(None) => {
-                        let succeeded_handoff = build_handoff_envelope(
-                            &plan,
-                            HandoffOutcome::Succeeded,
-                            handoff_created_at,
-                            None,
-                            None,
-                        );
-                        write_json_atomic_0600(&plan.handoff_path, &succeeded_handoff)?;
+            Ok(Some(ack)) => match candidate_child.try_wait() {
+                Ok(None) => {
+                    let succeeded_handoff = build_handoff_envelope(
+                        &plan,
+                        HandoffOutcome::Succeeded,
+                        handoff_created_at,
+                        None,
+                        None,
+                    );
+                    write_json_atomic_0600(&plan.handoff_path, &succeeded_handoff)?;
 
-                        let _ = append_history_entry(
-                            &state_dir,
-                            UpdateHistoryEntry {
-                                transaction_id: plan.transaction_id.clone(),
-                                action: "apply".to_string(),
-                                outcome: HandoffOutcome::Succeeded,
-                                previous_version: plan.previous_version.clone(),
-                                target_version: plan.target_version.clone(),
-                                rollback_reason: None,
-                                recorded_at: Utc::now(),
-                            },
-                        );
+                    let _ = append_history_entry(
+                        &state_dir,
+                        UpdateHistoryEntry {
+                            transaction_id: plan.transaction_id.clone(),
+                            action: "apply".to_string(),
+                            outcome: HandoffOutcome::Succeeded,
+                            previous_version: plan.previous_version.clone(),
+                            target_version: plan.target_version.clone(),
+                            rollback_reason: None,
+                            recorded_at: Utc::now(),
+                        },
+                    );
 
-                        detach_and_reap_in_background(candidate_child);
+                    detach_and_reap_in_background(candidate_child);
 
-                        return Ok(ApplyUpdateOutcome::Succeeded {
-                            transaction_id: plan.transaction_id,
-                            target_app_path: plan.target_app_path,
-                            previous_version: plan.previous_version,
-                            target_version: plan.target_version,
-                            candidate_pid: ack.pid,
-                            boot_ack: ack,
-                            last_known_good: lkg_record,
-                            handoff_path: plan.handoff_path,
-                        });
-                    }
-                    Ok(Some(status)) => {
-                        cleanup_stray_process_group(candidate_pid);
-                        break format!(
-                            "candidate exited ({status}) immediately after writing boot_ack"
-                        );
-                    }
-                    Err(err) => {
-                        terminate_process_group_and_reap(&mut candidate_child, Duration::from_secs(2));
-                        break format!("failed polling candidate process status: {err}");
-                    }
+                    return Ok(ApplyUpdateOutcome::Succeeded {
+                        transaction_id: plan.transaction_id,
+                        target_app_path: plan.target_app_path,
+                        previous_version: plan.previous_version,
+                        target_version: plan.target_version,
+                        candidate_pid: ack.pid,
+                        boot_ack: ack,
+                        last_known_good: lkg_record,
+                        handoff_path: plan.handoff_path,
+                    });
                 }
-            }
+                Ok(Some(status)) => {
+                    cleanup_stray_process_group(candidate_pid);
+                    break format!(
+                        "candidate exited ({status}) immediately after writing boot_ack"
+                    );
+                }
+                Err(err) => {
+                    terminate_process_group_and_reap(&mut candidate_child, Duration::from_secs(2));
+                    break format!("failed polling candidate process status: {err}");
+                }
+            },
             Ok(None) => {}
             Err(SelfUpdateError::SymlinkNotAllowed(p)) => {
                 terminate_process_group_and_reap(&mut candidate_child, Duration::from_secs(2));
@@ -405,7 +460,7 @@ pub(crate) fn apply_plan_internal(
         std::thread::sleep(Duration::from_millis(WATCHDOG_POLL_INTERVAL_MS));
     };
 
-    // 10. Automatic anti-brick rollback!
+    // 11. Automatic anti-brick rollback!
     execute_automatic_rollback(
         &plan,
         &state_dir,
@@ -432,6 +487,88 @@ fn verify_installed_candidate(
     Ok(info)
 }
 
+/// Safely clear `target_app_path` before restoring `LastKnownGood`:
+/// - If missing: returns `Ok(None)`.
+/// - If replaced by a rogue symlink: unlinks the symlink directly and returns `Ok(None)`.
+/// - Otherwise: moves it into `<backup_root>/Failed/<tx_id>/<app_name>.app` (using a unique suffix on collision),
+///   falling back to a same-volume sibling rename next to `target_app_path` if `Failed/` fails (e.g. EXDEV/ENOSPC).
+fn move_broken_target_aside(
+    target_app_path: &Path,
+    backup_root: &Path,
+    tx_id: &str,
+    app_name: &str,
+) -> Result<Option<PathBuf>, SelfUpdateError> {
+    match fs::symlink_metadata(target_app_path) {
+        Err(e) if e.kind() == ErrorKind::NotFound => return Ok(None),
+        Err(e) => {
+            return Err(SelfUpdateError::io(
+                format!("stat target '{}' before rollback", target_app_path.display()),
+                e,
+            ));
+        }
+        Ok(meta) => {
+            if meta.file_type().is_symlink() {
+                tracing::warn!(
+                    path = %target_app_path.display(),
+                    "unlinking rogue symlink at target_app_path during rollback"
+                );
+                fs::remove_file(target_app_path).map_err(|e| {
+                    SelfUpdateError::io(
+                        format!("unlink rogue symlink '{}'", target_app_path.display()),
+                        e,
+                    )
+                })?;
+                return Ok(None);
+            }
+        }
+    }
+
+    // Attempt 1: move to `<backup_root>/Failed/<tx_id>/<app_name>.app` (with unique suffix if slot exists).
+    let base_failed_dir = backup_root.join("Failed").join(tx_id);
+    let failed_dir = if fs::symlink_metadata(&base_failed_dir).is_ok() {
+        backup_root.join("Failed").join(format!(
+            "{tx_id}-{}",
+            &Uuid::new_v4().simple().to_string()[..8]
+        ))
+    } else {
+        base_failed_dir
+    };
+    let failed_app = failed_dir.join(format!("{app_name}.app"));
+
+    match ensure_dir_secure(&failed_dir).and_then(|()| atomic_move_bundle(target_app_path, &failed_app))
+    {
+        Ok(()) => Ok(Some(failed_app)),
+        Err(primary_err) => {
+            tracing::warn!(
+                error = %primary_err,
+                failed_dest = %failed_app.display(),
+                "moving broken bundle to Failed/ failed; falling back to same-volume sibling rename"
+            );
+            let parent = target_app_path
+                .parent()
+                .ok_or_else(|| SelfUpdateError::InvalidPath {
+                    path: target_app_path.to_path_buf(),
+                    reason: "target_app_path has no parent directory".to_string(),
+                })?;
+            let sibling_aside = parent.join(format!(
+                ".warpin-failed-{tx_id}-{}.app",
+                &Uuid::new_v4().simple().to_string()[..8]
+            ));
+            fs::rename(target_app_path, &sibling_aside).map_err(|e| {
+                SelfUpdateError::io(
+                    format!(
+                        "fallback sibling rename '{}' -> '{}' (after Failed/ error: {primary_err})",
+                        target_app_path.display(),
+                        sibling_aside.display()
+                    ),
+                    e,
+                )
+            })?;
+            Ok(Some(sibling_aside))
+        }
+    }
+}
+
 fn execute_automatic_rollback(
     plan: &UpdatePlan,
     state_dir: &Path,
@@ -445,24 +582,63 @@ fn execute_automatic_rollback(
         "initiating automatic rollback to LastKnownGood"
     );
 
-    let failed_bundle_path = if fs::symlink_metadata(&plan.target_app_path).is_ok() {
-        let failed_dir = plan.backup_root.join("Failed").join(&plan.transaction_id);
-        let failed_app = failed_dir.join(format!("{}.app", plan.app_name));
-        if let Err(err) = ensure_dir_secure(&failed_dir)
-            .and_then(|()| atomic_move_bundle(&plan.target_app_path, &failed_app))
-        {
+    // 1. Pre-verify LastKnownGood bundle + SHA-256 BEFORE touching `target_app_path` so we never
+    //    move away the existing bundle if LastKnownGood is missing or corrupted.
+    let pre_lkg_info = match inspect_app_bundle(&lkg_record.backup_app_path, false) {
+        Ok(info) => {
+            if info.executable_sha256 != lkg_record.executable_sha256 {
+                let err = SelfUpdateError::Sha256Mismatch {
+                    path: info.executable_path,
+                    expected: lkg_record.executable_sha256.clone(),
+                    actual: info.executable_sha256,
+                };
+                write_failed_handoff_best_effort(plan, handoff_created_at, &rollback_reason, &err);
+                return Err(SelfUpdateError::RollbackFailed {
+                    trigger: rollback_reason,
+                    rollback_error: format!("LastKnownGood pre-verification failed: {err}"),
+                });
+            }
+            info
+        }
+        Err(err) => {
             write_failed_handoff_best_effort(plan, handoff_created_at, &rollback_reason, &err);
             return Err(SelfUpdateError::RollbackFailed {
                 trigger: rollback_reason,
-                rollback_error: format!("failed moving broken bundle to Failed slot: {err}"),
+                rollback_error: format!("LastKnownGood unavailable before rollback: {err}"),
             });
         }
-        Some(failed_app)
-    } else {
-        None
+    };
+    let _ = pre_lkg_info;
+
+    // 2. Clear `target_app_path` safely (unlink rogue symlink, move to Failed/, or sibling fallback).
+    let failed_bundle_path = match move_broken_target_aside(
+        &plan.target_app_path,
+        &plan.backup_root,
+        &plan.transaction_id,
+        &plan.app_name,
+    ) {
+        Ok(moved) => moved,
+        Err(err) => {
+            write_failed_handoff_best_effort(plan, handoff_created_at, &rollback_reason, &err);
+            return Err(SelfUpdateError::RollbackFailed {
+                trigger: rollback_reason,
+                rollback_error: format!("failed clearing broken target bundle: {err}"),
+            });
+        }
     };
 
+    // 3. Atomically restore LastKnownGood -> `target_app_path`; if this fails, restore moved-aside bundle
+    //    so `target_app_path` is never left missing/bricked!
     if let Err(err) = atomic_move_bundle(&lkg_record.backup_app_path, &plan.target_app_path) {
+        if let Some(ref aside_path) = failed_bundle_path
+            && let Err(re_err) = atomic_move_bundle(aside_path, &plan.target_app_path)
+        {
+            tracing::error!(
+                aside = %aside_path.display(),
+                error = %re_err,
+                "failed restoring moved-aside bundle after LKG restore error"
+            );
+        }
         write_failed_handoff_best_effort(plan, handoff_created_at, &rollback_reason, &err);
         return Err(SelfUpdateError::RollbackFailed {
             trigger: rollback_reason,
@@ -470,7 +646,7 @@ fn execute_automatic_rollback(
         });
     }
 
-    // Re-verify restored bundle integrity & codesign (if enabled).
+    // 4. Re-verify restored bundle integrity & codesign (if enabled).
     let restored_info = match inspect_app_bundle(&plan.target_app_path, false) {
         Ok(info) => {
             if info.executable_sha256 != lkg_record.executable_sha256 {
@@ -507,10 +683,8 @@ fn execute_automatic_rollback(
 
     best_effort_lsregister(&plan.target_app_path);
 
-    // Clean up stale/invalid boot_ack best-effort.
     let _ = remove_file_if_exists_nofollow(&plan.boot_ack_path);
 
-    // Read bounded UTF-8-safe crash log tail (<= 8 KiB).
     let crash_log_tail =
         read_bounded_tail_utf8(&plan.boot_log_path, MAX_CRASH_LOG_TAIL_BYTES).unwrap_or(None);
 
@@ -536,7 +710,6 @@ fn execute_automatic_rollback(
         },
     );
 
-    // Automatically relaunch restored LastKnownGood app detached (to a separate relaunch log so boot_log stays intact).
     let relaunch_log = state_dir
         .join("logs")
         .join(format!("{}-relaunch.log", plan.transaction_id));
@@ -634,12 +807,8 @@ pub fn rollback_to_last_known_good_with_reason(
 ) -> Result<RollbackOutcome, SelfUpdateError> {
     validate_strict_path(state_dir, true)?;
 
-    if let Some(pid) = host_pid
-        && pid <= 1
-    {
-        return Err(SelfUpdateError::InvalidArgument(format!(
-            "host_pid must be > 1, got {pid}"
-        )));
+    if let Some(pid) = host_pid {
+        validate_pid(pid, "host_pid")?;
     }
 
     let _lock = StateLockGuard::try_acquire(state_dir)?;
@@ -681,7 +850,7 @@ pub fn rollback_to_last_known_good_with_reason(
         ));
     }
 
-    // Verify LastKnownGood bundle integrity & SHA-256 before mutating installed app.
+    // Verify LastKnownGood bundle integrity & SHA-256 BEFORE mutating installed app.
     let lkg_info = inspect_app_bundle(&record.backup_app_path, false)?;
     if lkg_info.executable_sha256 != record.executable_sha256 {
         return Err(SelfUpdateError::Sha256Mismatch {
@@ -694,32 +863,30 @@ pub fn rollback_to_last_known_good_with_reason(
     if let Some(pid) = host_pid {
         wait_for_host_exit(
             pid,
+            &record.original_target_path,
+            None,
             Duration::from_secs(DEFAULT_HOST_EXIT_TIMEOUT_SECS),
             Duration::from_secs(1),
         )?;
     }
 
     let rollback_tx_id = format!("rb-{}", &Uuid::new_v4().simple().to_string()[..12]);
-    let mut previous_installed_version = "unknown".to_string();
+    let previous_installed_version = inspect_app_bundle(&record.original_target_path, false)
+        .map(|i| i.version)
+        .unwrap_or_else(|_| "unknown".to_string());
 
-    let failed_bundle_path = if fs::symlink_metadata(&record.original_target_path).is_ok() {
-        if let Ok(cur_info) = inspect_app_bundle(&record.original_target_path, false) {
-            previous_installed_version = cur_info.version;
-        }
-        let failed_dir = backup_root.join("Failed").join(&rollback_tx_id);
-        let failed_app = failed_dir.join(format!("{}.app", lkg_info.bundle_stem));
-        ensure_dir_secure(&failed_dir)?;
-        atomic_move_bundle(&record.original_target_path, &failed_app)?;
-        Some(failed_app)
-    } else {
-        None
-    };
+    let failed_bundle_path = move_broken_target_aside(
+        &record.original_target_path,
+        &backup_root,
+        &rollback_tx_id,
+        &lkg_info.bundle_stem,
+    )?;
 
     if let Err(restore_err) =
         atomic_move_bundle(&record.backup_app_path, &record.original_target_path)
     {
-        if let Some(ref failed_app) = failed_bundle_path {
-            let _ = atomic_move_bundle(failed_app, &record.original_target_path);
+        if let Some(ref aside_path) = failed_bundle_path {
+            let _ = atomic_move_bundle(aside_path, &record.original_target_path);
         }
         return Err(restore_err);
     }
@@ -802,12 +969,7 @@ pub fn write_boot_ack(path: &Path, ack: &BootAck) -> Result<(), SelfUpdateError>
         });
     }
     validate_transaction_id(&ack.transaction_id)?;
-    if ack.pid <= 1 {
-        return Err(SelfUpdateError::InvalidArgument(format!(
-            "boot_ack pid must be > 1, got {}",
-            ack.pid
-        )));
-    }
+    validate_pid(ack.pid, "boot_ack pid")?;
     if ack.app_version.trim().is_empty() {
         return Err(SelfUpdateError::InvalidArgument(
             "boot_ack app_version must be non-empty".to_string(),
@@ -899,7 +1061,6 @@ pub fn read_and_consume_handoff(path: &Path) -> Result<Option<HandoffEnvelope>, 
             Ok(Some(env))
         }
         Err(err) => {
-            // Preserve unreadable file so diagnostics aren't lost silently.
             let _ = fs::rename(&claimed, path);
             Err(err)
         }
@@ -972,6 +1133,7 @@ pub fn inspect_status(state_dir: &Path) -> Result<UpdaterStatusSummary, SelfUpda
         .as_ref()
         .map(|rec| {
             validate_strict_path(&rec.backup_app_path, true).is_ok()
+                && path_is_strictly_within(&rec.backup_app_path, &backup_root)
                 && fs::symlink_metadata(&rec.backup_app_path)
                     .map(|m| m.is_dir() && !m.file_type().is_symlink())
                     .unwrap_or(false)
@@ -1046,7 +1208,13 @@ fn append_history_entry(
     write_json_atomic_0600(&state_dir.join(HISTORY_FILE), &history)
 }
 
-fn load_and_validate_plan(plan_path: &Path) -> Result<(UpdatePlan, PathBuf), SelfUpdateError> {
+/// Load `plan.json` and strictly verify that EVERY updater-managed path matches its exact
+/// canonical expected slot under the authoritative `state_dir` (derived from `plan_path`).
+fn load_and_validate_plan_under_state_dir(
+    plan_path: &Path,
+    authoritative_state_dir: &Path,
+    expected_tx_id: &str,
+) -> Result<UpdatePlan, SelfUpdateError> {
     validate_strict_path(plan_path, true)?;
     let bytes = read_file_bounded_nofollow(plan_path, MAX_METADATA_FILE_BYTES)?;
     let plan: UpdatePlan = serde_json::from_slice(&bytes)?;
@@ -1058,6 +1226,12 @@ fn load_and_validate_plan(plan_path: &Path) -> Result<(UpdatePlan, PathBuf), Sel
         });
     }
     validate_transaction_id(&plan.transaction_id)?;
+    if plan.transaction_id != expected_tx_id {
+        return Err(SelfUpdateError::InvalidArgument(format!(
+            "plan transaction_id '{}' does not match plan filename '{}'",
+            plan.transaction_id, expected_tx_id
+        )));
+    }
     validate_app_name(&plan.app_name)?;
     validate_sha256_hex(&plan.expected_candidate_sha256)?;
 
@@ -1069,12 +1243,8 @@ fn load_and_validate_plan(plan_path: &Path) -> Result<(UpdatePlan, PathBuf), Sel
             plan.boot_ack_timeout_secs, MIN_BOOT_ACK_TIMEOUT_SECS, MAX_BOOT_ACK_TIMEOUT_SECS
         )));
     }
-    if let Some(pid) = plan.host_pid
-        && pid <= 1
-    {
-        return Err(SelfUpdateError::InvalidArgument(format!(
-            "plan host_pid must be > 1, got {pid}"
-        )));
+    if let Some(pid) = plan.host_pid {
+        validate_pid(pid, "plan host_pid")?;
     }
 
     validate_strict_path(&plan.target_app_path, true)?;
@@ -1084,35 +1254,45 @@ fn load_and_validate_plan(plan_path: &Path) -> Result<(UpdatePlan, PathBuf), Sel
     validate_strict_path(&plan.boot_ack_path, false)?;
     validate_strict_path(&plan.boot_log_path, false)?;
 
-    let state_dir = plan
-        .backup_root
-        .parent()
-        .ok_or_else(|| SelfUpdateError::InvalidPath {
-            path: plan.backup_root.clone(),
-            reason: "backup_root must reside inside a state_dir".to_string(),
-        })?
-        .to_path_buf();
-    validate_strict_path(&state_dir, true)?;
+    // Enforce exact expected subpaths under the authoritative `state_dir` so a tampered `plan.json`
+    // can NEVER widen `state_dir`, bypass `flock`, or redirect file writes/deletions anywhere else.
+    let expected_backup_root = authoritative_state_dir.join("backups");
+    let expected_handoff = authoritative_state_dir.join(HANDOFF_FILE);
+    let expected_boot_ack = authoritative_state_dir.join("boot_ack.json");
+    let expected_staged = authoritative_state_dir
+        .join("staging")
+        .join(&plan.transaction_id)
+        .join(format!("{}.app", plan.app_name));
+    let expected_boot_log = authoritative_state_dir
+        .join("logs")
+        .join(format!("{}-boot.log", plan.transaction_id));
 
-    // Strictly confine all updater-owned outputs inside `state_dir` so a tampered `plan.json`
-    // can never redirect writes/logs/deletions to arbitrary host paths.
-    for (label, path) in [
-        ("plan_path", plan_path),
-        ("staged_candidate_path", plan.staged_candidate_path.as_path()),
-        ("backup_root", plan.backup_root.as_path()),
-        ("handoff_path", plan.handoff_path.as_path()),
-        ("boot_ack_path", plan.boot_ack_path.as_path()),
-        ("boot_log_path", plan.boot_log_path.as_path()),
+    for (label, actual, expected) in [
+        ("backup_root", plan.backup_root.as_path(), expected_backup_root.as_path()),
+        ("handoff_path", plan.handoff_path.as_path(), expected_handoff.as_path()),
+        ("boot_ack_path", plan.boot_ack_path.as_path(), expected_boot_ack.as_path()),
+        (
+            "staged_candidate_path",
+            plan.staged_candidate_path.as_path(),
+            expected_staged.as_path(),
+        ),
+        ("boot_log_path", plan.boot_log_path.as_path(), expected_boot_log.as_path()),
     ] {
-        if !path_is_strictly_within(path, &state_dir) {
+        if !path_is_strictly_within(actual, authoritative_state_dir)
+            || !paths_canonically_equal(actual, expected)
+        {
             return Err(SelfUpdateError::InvalidPath {
-                path: path.to_path_buf(),
-                reason: format!("{label} must reside inside state_dir '{}'", state_dir.display()),
+                path: actual.to_path_buf(),
+                reason: format!(
+                    "{label} must equal expected slot '{}' inside authoritative state_dir '{}'",
+                    expected.display(),
+                    authoritative_state_dir.display()
+                ),
             });
         }
     }
 
-    if paths_overlap(&plan.target_app_path, &state_dir) {
+    if paths_overlap(&plan.target_app_path, authoritative_state_dir) {
         return Err(SelfUpdateError::InvalidPath {
             path: plan.target_app_path.clone(),
             reason: "target_app_path must not overlap state_dir".to_string(),
@@ -1127,7 +1307,7 @@ fn load_and_validate_plan(plan_path: &Path) -> Result<(UpdatePlan, PathBuf), Sel
         ));
     }
 
-    Ok((plan, state_dir))
+    Ok(plan)
 }
 
 fn try_read_valid_boot_ack(
@@ -1172,7 +1352,7 @@ fn try_read_valid_boot_ack(
         );
         return Ok(None);
     }
-    if ack.pid <= 1 || ack.pid == std::process::id() {
+    if ack.pid <= 1 || ack.pid > MAX_VALID_PID || ack.pid == std::process::id() {
         tracing::warn!(pid = ack.pid, "ignoring boot_ack with invalid pid");
         return Ok(None);
     }
@@ -1181,8 +1361,6 @@ fn try_read_valid_boot_ack(
         return Ok(None);
     }
 
-    // Prevent spoofing boot_ack with an unrelated long-running system PID:
-    // ack.pid must be the spawned candidate process itself or a member of its process group.
     if ack.pid != candidate_pid && process_pgid(ack.pid) != Some(candidate_pid) {
         tracing::warn!(
             ack_pid = ack.pid,
@@ -1347,21 +1525,27 @@ int main(void) {
             other => panic!("expected RolledBack, got {other:?}"),
         }
 
-        // Wait briefly for relaunched v1 to write marker file.
         for _ in 0..40 {
             if relaunch_marker.exists() {
                 break;
             }
             std::thread::sleep(Duration::from_millis(50));
         }
-        assert!(relaunch_marker.exists(), "v1 was not relaunched after rollback");
+        assert!(
+            relaunch_marker.exists(),
+            "v1 was not relaunched after rollback"
+        );
 
         let handoff = read_and_consume_handoff(&state_dir.join("handoff.json"))
             .unwrap()
             .unwrap();
         assert_eq!(handoff.outcome, HandoffOutcome::RolledBack);
         assert_eq!(handoff.session_id.as_deref(), Some("sess-1"));
-        assert!(read_handoff(&state_dir.join("handoff.json")).unwrap().is_none());
+        assert!(
+            read_handoff(&state_dir.join("handoff.json"))
+                .unwrap()
+                .is_none()
+        );
     }
 
     #[test]
@@ -1373,7 +1557,6 @@ int main(void) {
         let state_dir = tmp.path().join("state");
         let ready_file = tmp.path().join("stubborn-ready.txt");
 
-        // Host process installs SIG_IGN for SIGTERM and signals readiness via file before sleeping.
         let stubborn_src = format!(
             r#"#include <signal.h>
 #include <stdio.h>
@@ -1402,7 +1585,6 @@ int main(void) {{
             .unwrap();
         let host_pid = host.id();
 
-        // Wait until SIG_IGN is definitely installed (avoids macOS dyld/amfid first-run startup race).
         for _ in 0..100 {
             if ready_file.exists() {
                 break;
@@ -1430,6 +1612,11 @@ int main(void) {{
         })
         .unwrap();
 
+        assert!(
+            prep.plan.host_started_at_us.is_some(),
+            "prepare_update should capture host_started_at_us for matching host"
+        );
+
         let err = apply_plan_internal(
             &prep.plan_path,
             ApplyRuntimeOptions {
@@ -1447,7 +1634,89 @@ int main(void) {{
             err,
             SelfUpdateError::HostStillRunning { pid, .. } if pid == host_pid
         ));
-        // Target must still be untouched at v1.0.0!
         assert_eq!(inspect_app_bundle(&target, false).unwrap().version, "1.0.0");
+    }
+
+    #[test]
+    #[cfg(target_os = "macos")]
+    fn execute_automatic_rollback_preserves_target_if_lkg_missing_and_unlinks_rogue_symlink() {
+        let tmp = test_workspace_tmp();
+        let target = tmp.path().join("Resilient.app");
+        let candidate = tmp.path().join("Resilient-v2.app");
+        let state_dir = tmp.path().join("state");
+
+        let ok_src = r#"int main(void) { return 0; }"#;
+        build_app_fixture(&target, "Resilient", "1.0.0", ok_src);
+        build_app_fixture(&candidate, "Resilient", "2.0.0", ok_src);
+
+        let prep = prepare_update(PrepareUpdateRequest {
+            candidate_app_path: candidate,
+            target_app_path: target.clone(),
+            state_dir: state_dir.clone(),
+            transaction_id: Some("tx-resilient".to_string()),
+            app_name: None,
+            previous_version: None,
+            target_version: None,
+            boot_ack_timeout_secs: Some(5),
+            host_pid: None,
+            verify_codesign: false,
+            session_id: None,
+            project_id: None,
+            turn_id: None,
+            workspace_path: None,
+            summary: None,
+        })
+        .unwrap();
+
+        // 1. If LKG backup is missing, execute_automatic_rollback MUST fail BEFORE moving target away!
+        let missing_lkg = LastKnownGoodRecord {
+            transaction_id: "tx-resilient".to_string(),
+            backup_app_path: state_dir.join("backups/LastKnownGood/tx-resilient/Resilient.app"),
+            original_target_path: target.clone(),
+            app_version: "1.0.0".to_string(),
+            executable_sha256: "0".repeat(64),
+            backed_up_at: Utc::now(),
+        };
+        let err = execute_automatic_rollback(
+            &prep.plan,
+            &state_dir,
+            &missing_lkg,
+            Utc::now(),
+            "simulated failure".to_string(),
+        )
+        .unwrap_err();
+        assert!(matches!(err, SelfUpdateError::RollbackFailed { .. }));
+        assert!(
+            target.is_dir(),
+            "target_app_path must NOT be moved away when LKG is missing/invalid"
+        );
+
+        // 2. If target_app_path was replaced by a rogue symlink, rollback unlinks it and restores LKG!
+        let lkg_dir = state_dir.join("backups/LastKnownGood/tx-resilient");
+        fs::create_dir_all(&lkg_dir).unwrap();
+        let lkg_app = lkg_dir.join("Resilient.app");
+        let v1_sha = inspect_app_bundle(&target, false).unwrap().executable_sha256;
+        fs::rename(&target, &lkg_app).unwrap();
+        std::os::unix::fs::symlink(tmp.path(), &target).unwrap();
+
+        let valid_lkg = LastKnownGoodRecord {
+            transaction_id: "tx-resilient".to_string(),
+            backup_app_path: lkg_app,
+            original_target_path: target.clone(),
+            app_version: "1.0.0".to_string(),
+            executable_sha256: v1_sha.clone(),
+            backed_up_at: Utc::now(),
+        };
+        let outcome = execute_automatic_rollback(
+            &prep.plan,
+            &state_dir,
+            &valid_lkg,
+            Utc::now(),
+            "rogue symlink recovery".to_string(),
+        )
+        .unwrap();
+        assert!(matches!(outcome, ApplyUpdateOutcome::RolledBack { .. }));
+        assert!(!fs::symlink_metadata(&target).unwrap().file_type().is_symlink());
+        assert_eq!(inspect_app_bundle(&target, false).unwrap().executable_sha256, v1_sha);
     }
 }

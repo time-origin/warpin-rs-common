@@ -17,6 +17,9 @@ const FAT_MAGIC: u32 = 0xcafe_babe;
 const FAT_MAGIC_64: u32 = 0xcafe_babf;
 const MAX_FAT_ARCH_COUNT: u32 = 64;
 
+/// Maximum bytes retained per stream (stdout/stderr) by `run_command_with_timeout` while still draining full output.
+const MAX_CAPTURED_STREAM_BYTES: usize = 256 * 1024;
+
 /// Mach-O `CPU_TYPE_ARM64` (`CPU_ARCH_ABI64 | CPU_TYPE_ARM`).
 pub const CPU_TYPE_ARM64: u32 = 0x0100_000c;
 /// Mach-O `CPU_TYPE_X86_64` (`CPU_ARCH_ABI64 | CPU_TYPE_X86`).
@@ -34,6 +37,8 @@ pub struct AppBundleInfo {
 }
 
 /// Inspect and strictly validate a `.app` bundle directory on disk.
+/// Uses a single `O_NOFOLLOW` file descriptor for both Mach-O architecture verification
+/// and SHA-256 digest computation to avoid intra-function TOCTOU races.
 pub fn inspect_app_bundle(
     bundle_path: &Path,
     require_host_macho: bool,
@@ -113,28 +118,34 @@ pub fn inspect_app_bundle(
     let mut cur = macos_dir.clone();
     for comp in executable_rel_path.components() {
         cur.push(comp);
-        let meta = fs::symlink_metadata(&cur).map_err(|e| {
-            SelfUpdateError::InvalidBundle {
-                path: bundle_path.to_path_buf(),
-                reason: format!(
-                    "CFBundleExecutable path '{}' not accessible: {e}",
-                    cur.display()
-                ),
-            }
+        let meta = fs::symlink_metadata(&cur).map_err(|e| SelfUpdateError::InvalidBundle {
+            path: bundle_path.to_path_buf(),
+            reason: format!(
+                "CFBundleExecutable path '{}' not accessible: {e}",
+                cur.display()
+            ),
         })?;
         if meta.file_type().is_symlink() {
             return Err(SelfUpdateError::SymlinkNotAllowed(cur));
         }
     }
 
-    let exec_meta = fs::symlink_metadata(&executable_path).map_err(|e| {
-        SelfUpdateError::InvalidBundle {
+    let canon_macos = fs::canonicalize(&macos_dir)
+        .map_err(|e| SelfUpdateError::io(format!("canonicalize '{}'", macos_dir.display()), e))?;
+    let canon_exec = fs::canonicalize(&executable_path).map_err(|e| {
+        SelfUpdateError::io(format!("canonicalize '{}'", executable_path.display()), e)
+    })?;
+    if !canon_exec.starts_with(&canon_macos) {
+        return Err(SelfUpdateError::InvalidBundle {
             path: bundle_path.to_path_buf(),
-            reason: format!(
-                "main executable '{}' missing: {e}",
-                executable_path.display()
-            ),
-        }
+            reason: "CFBundleExecutable escapes Contents/MacOS".to_string(),
+        });
+    }
+
+    // Open executable ONCE with O_NOFOLLOW and reuse the single descriptor for metadata, Mach-O check, and SHA-256.
+    let mut exec_file = open_regular_file_nofollow(&executable_path)?;
+    let exec_meta = exec_file.metadata().map_err(|e| {
+        SelfUpdateError::io(format!("fstat '{}'", executable_path.display()), e)
     })?;
     if !exec_meta.is_file() {
         return Err(SelfUpdateError::InvalidBundle {
@@ -159,24 +170,21 @@ pub fn inspect_app_bundle(
         }
     }
 
-    let canon_macos = fs::canonicalize(&macos_dir).map_err(|e| {
-        SelfUpdateError::io(format!("canonicalize '{}'", macos_dir.display()), e)
-    })?;
-    let canon_exec = fs::canonicalize(&executable_path).map_err(|e| {
-        SelfUpdateError::io(format!("canonicalize '{}'", executable_path.display()), e)
-    })?;
-    if !canon_exec.starts_with(&canon_macos) {
-        return Err(SelfUpdateError::InvalidBundle {
-            path: bundle_path.to_path_buf(),
-            reason: "CFBundleExecutable escapes Contents/MacOS".to_string(),
-        });
-    }
-
     if require_host_macho {
-        verify_macho_host_arch(&executable_path)?;
+        let (expected_cpu, expected_name) = expected_host_macho_cputype()?;
+        verify_macho_file_has_cputype(
+            &mut exec_file,
+            exec_meta.len(),
+            &executable_path,
+            expected_cpu,
+            expected_name,
+        )?;
     }
 
-    let executable_sha256 = compute_file_sha256_nofollow(&executable_path)?;
+    exec_file.seek(SeekFrom::Start(0)).map_err(|e| {
+        SelfUpdateError::io(format!("rewind '{}'", executable_path.display()), e)
+    })?;
+    let executable_sha256 = compute_reader_sha256(&mut exec_file, &executable_path)?;
 
     let version = dict
         .get("CFBundleShortVersionString")
@@ -200,6 +208,35 @@ pub fn inspect_app_bundle(
         version,
         executable_sha256,
     })
+}
+
+fn open_regular_file_nofollow(path: &Path) -> Result<File, SelfUpdateError> {
+    let mut opts = OpenOptions::new();
+    opts.read(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        opts.custom_flags(libc::O_NOFOLLOW);
+    }
+
+    let file = opts.open(path).map_err(|e| {
+        #[cfg(unix)]
+        if e.raw_os_error() == Some(libc::ELOOP) {
+            return SelfUpdateError::SymlinkNotAllowed(path.to_path_buf());
+        }
+        SelfUpdateError::io(format!("open '{}'", path.display()), e)
+    })?;
+
+    let meta = file
+        .metadata()
+        .map_err(|e| SelfUpdateError::io(format!("fstat '{}'", path.display()), e))?;
+    if !meta.is_file() {
+        return Err(SelfUpdateError::InvalidPath {
+            path: path.to_path_buf(),
+            reason: "expected regular file".to_string(),
+        });
+    }
+    Ok(file)
 }
 
 fn ensure_real_dir(path: &Path, bundle: &Path, label: &str) -> Result<(), SelfUpdateError> {
@@ -276,36 +313,15 @@ fn validate_relative_executable_path(
 
 /// Compute lowercase hex SHA-256 of a regular non-symlink file via streaming I/O.
 pub fn compute_file_sha256_nofollow(path: &Path) -> Result<String, SelfUpdateError> {
-    let mut opts = OpenOptions::new();
-    opts.read(true);
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::OpenOptionsExt;
-        opts.custom_flags(libc::O_NOFOLLOW);
-    }
+    let mut file = open_regular_file_nofollow(path)?;
+    compute_reader_sha256(&mut file, path)
+}
 
-    let mut file = opts.open(path).map_err(|e| {
-        #[cfg(unix)]
-        if e.raw_os_error() == Some(libc::ELOOP) {
-            return SelfUpdateError::SymlinkNotAllowed(path.to_path_buf());
-        }
-        SelfUpdateError::io(format!("open '{}' for SHA-256", path.display()), e)
-    })?;
-
-    let meta = file
-        .metadata()
-        .map_err(|e| SelfUpdateError::io(format!("fstat '{}'", path.display()), e))?;
-    if !meta.is_file() {
-        return Err(SelfUpdateError::InvalidPath {
-            path: path.to_path_buf(),
-            reason: "expected regular file for SHA-256 computation".to_string(),
-        });
-    }
-
+fn compute_reader_sha256(reader: &mut File, path: &Path) -> Result<String, SelfUpdateError> {
     let mut hasher = Sha256::new();
     let mut buf = [0u8; 64 * 1024];
     loop {
-        let n = file
+        let n = reader
             .read(&mut buf)
             .map_err(|e| SelfUpdateError::io(format!("read '{}' for SHA-256", path.display()), e))?;
         if n == 0 {
@@ -340,28 +356,22 @@ pub fn verify_macho_has_cputype(
     expected_cpu: u32,
     expected_name: &str,
 ) -> Result<(), SelfUpdateError> {
-    let mut opts = OpenOptions::new();
-    opts.read(true);
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::OpenOptionsExt;
-        opts.custom_flags(libc::O_NOFOLLOW);
-    }
-
-    let mut file = opts.open(path).map_err(|e| {
-        #[cfg(unix)]
-        if e.raw_os_error() == Some(libc::ELOOP) {
-            return SelfUpdateError::SymlinkNotAllowed(path.to_path_buf());
-        }
-        SelfUpdateError::io(format!("open Mach-O '{}'", path.display()), e)
-    })?;
-
+    let mut file = open_regular_file_nofollow(path)?;
     let file_len = file
         .metadata()
         .map_err(|e| SelfUpdateError::io(format!("fstat Mach-O '{}'", path.display()), e))?
         .len();
+    verify_macho_file_has_cputype(&mut file, file_len, path, expected_cpu, expected_name)
+}
 
-    let found_cpus = parse_macho_64_cputypes(&mut file, file_len, path)?;
+fn verify_macho_file_has_cputype(
+    file: &mut File,
+    file_len: u64,
+    path: &Path,
+    expected_cpu: u32,
+    expected_name: &str,
+) -> Result<(), SelfUpdateError> {
+    let found_cpus = parse_macho_64_cputypes(file, file_len, path)?;
     if found_cpus.contains(&expected_cpu) {
         return Ok(());
     }
@@ -396,7 +406,6 @@ fn read_thin_macho_64_cputype(
     offset: u64,
     slice_len: u64,
 ) -> std::io::Result<Option<u32>> {
-    // Minimal mach_header_64 is 32 bytes.
     if slice_len < 32 {
         return Ok(None);
     }
@@ -439,7 +448,6 @@ fn parse_macho_64_cputypes(
     let magic_be = u32::from_be_bytes([head[0], head[1], head[2], head[3]]);
     let magic_le = u32::from_le_bytes([head[0], head[1], head[2], head[3]]);
 
-    // Thin 64-bit Mach-O
     if magic_le == MH_MAGIC_64 || magic_be == MH_MAGIC_64 {
         if let Some(cpu) = read_thin_macho_64_cputype(file, 0, file_len)
             .map_err(|e| SelfUpdateError::io(format!("read thin Mach-O '{}'", path.display()), e))?
@@ -453,7 +461,6 @@ fn parse_macho_64_cputypes(
         });
     }
 
-    // Universal 32-bit FAT Mach-O (big-endian header)
     if magic_be == FAT_MAGIC {
         let nfat = u32::from_be_bytes([head[4], head[5], head[6], head[7]]);
         if nfat == 0 || nfat > MAX_FAT_ARCH_COUNT {
@@ -494,7 +501,6 @@ fn parse_macho_64_cputypes(
         return Ok(cpus);
     }
 
-    // Universal 64-bit FAT Mach-O (big-endian header)
     if magic_be == FAT_MAGIC_64 {
         let nfat = u32::from_be_bytes([head[4], head[5], head[6], head[7]]);
         if nfat == 0 || nfat > MAX_FAT_ARCH_COUNT {
@@ -622,7 +628,6 @@ pub fn stage_copy_bundle(src: &Path, dst: &Path) -> Result<(), SelfUpdateError> 
             });
         }
 
-        // Clear quarantine / extended attributes without following symlinks inside the bundle.
         let xattr_out = Command::new("/usr/bin/xattr")
             .args(["-c", "-r", "-s"])
             .arg(dst)
@@ -790,8 +795,26 @@ pub fn best_effort_lsregister(bundle_path: &Path) {
     }
 }
 
-#[cfg(target_os = "macos")]
-fn run_command_with_timeout(
+fn drain_stream_bounded<R: Read>(mut reader: R, max_capture: usize) -> Vec<u8> {
+    let mut captured = Vec::new();
+    let mut chunk = [0u8; 8192];
+    loop {
+        match reader.read(&mut chunk) {
+            Ok(0) | Err(_) => break,
+            Ok(n) => {
+                if captured.len() < max_capture {
+                    let remaining = max_capture - captured.len();
+                    captured.extend_from_slice(&chunk[..n.min(remaining)]);
+                }
+            }
+        }
+    }
+    captured
+}
+
+/// Run a child command with a strict wall-clock timeout while draining stdout & stderr
+/// concurrently on bounded reader threads so large output (> 64 KiB pipe buffer) never deadlocks.
+pub(crate) fn run_command_with_timeout(
     program: &str,
     args: &[&str],
     timeout: Duration,
@@ -804,32 +827,54 @@ fn run_command_with_timeout(
         .spawn()
         .map_err(|e| SelfUpdateError::io(format!("spawn {program}"), e))?;
 
+    let stdout_pipe = child.stdout.take();
+    let stderr_pipe = child.stderr.take();
+
+    let stdout_handle = std::thread::spawn(move || {
+        stdout_pipe
+            .map(|r| drain_stream_bounded(r, MAX_CAPTURED_STREAM_BYTES))
+            .unwrap_or_default()
+    });
+    let stderr_handle = std::thread::spawn(move || {
+        stderr_pipe
+            .map(|r| drain_stream_bounded(r, MAX_CAPTURED_STREAM_BYTES))
+            .unwrap_or_default()
+    });
+
     let deadline = Instant::now() + timeout;
-    loop {
+    let status = loop {
         match child.try_wait() {
-            Ok(Some(_)) => {
-                return child
-                    .wait_with_output()
-                    .map_err(|e| SelfUpdateError::io(format!("collect output from {program}"), e));
-            }
+            Ok(Some(status)) => break status,
             Ok(None) => {
                 if Instant::now() >= deadline {
                     let _ = child.kill();
                     let _ = child.wait();
+                    let _ = stdout_handle.join();
+                    let _ = stderr_handle.join();
                     return Err(SelfUpdateError::CommandFailed {
                         command: program.to_string(),
                         detail: format!("timed out after {}s", timeout.as_secs()),
                     });
                 }
-                std::thread::sleep(Duration::from_millis(25));
+                std::thread::sleep(Duration::from_millis(20));
             }
             Err(e) => {
                 let _ = child.kill();
                 let _ = child.wait();
+                let _ = stdout_handle.join();
+                let _ = stderr_handle.join();
                 return Err(SelfUpdateError::io(format!("poll {program}"), e));
             }
         }
-    }
+    };
+
+    let stdout = stdout_handle.join().unwrap_or_default();
+    let stderr = stderr_handle.join().unwrap_or_default();
+    Ok(std::process::Output {
+        status,
+        stdout,
+        stderr,
+    })
 }
 
 #[cfg(test)]
@@ -869,24 +914,20 @@ mod tests {
             Err(SelfUpdateError::ArchitectureMismatch { .. })
         ));
 
-        // Build synthetic universal fat binary containing x86_64 + arm64 slices
         let fat_path = dir.path().join("bin_universal");
         let mut fat = Vec::new();
         fat.extend_from_slice(&FAT_MAGIC.to_be_bytes());
         fat.extend_from_slice(&2u32.to_be_bytes());
-        // Entry 0: x86_64 at offset 64, size 64
         fat.extend_from_slice(&CPU_TYPE_X86_64.to_be_bytes());
         fat.extend_from_slice(&3u32.to_be_bytes());
         fat.extend_from_slice(&64u32.to_be_bytes());
         fat.extend_from_slice(&64u32.to_be_bytes());
         fat.extend_from_slice(&12u32.to_be_bytes());
-        // Entry 1: arm64 at offset 128, size 64
         fat.extend_from_slice(&CPU_TYPE_ARM64.to_be_bytes());
         fat.extend_from_slice(&0u32.to_be_bytes());
         fat.extend_from_slice(&128u32.to_be_bytes());
         fat.extend_from_slice(&64u32.to_be_bytes());
         fat.extend_from_slice(&14u32.to_be_bytes());
-        // Pad to offset 64
         fat.resize(64, 0);
         fat.extend_from_slice(&make_fake_thin_macho_64(CPU_TYPE_X86_64));
         fat.extend_from_slice(&make_fake_thin_macho_64(CPU_TYPE_ARM64));
@@ -895,7 +936,6 @@ mod tests {
         assert!(verify_macho_has_cputype(&fat_path, CPU_TYPE_ARM64, "arm64").is_ok());
         assert!(verify_macho_has_cputype(&fat_path, CPU_TYPE_X86_64, "x86_64").is_ok());
 
-        // Reject shell script / plain text
         let script_path = dir.path().join("script.sh");
         let mut f = File::create(&script_path).unwrap();
         writeln!(f, "#!/bin/sh\necho hi").unwrap();
@@ -903,5 +943,25 @@ mod tests {
             verify_macho_has_cputype(&script_path, CPU_TYPE_ARM64, "arm64"),
             Err(SelfUpdateError::ArchitectureMismatch { .. })
         ));
+    }
+
+    #[test]
+    #[cfg(unix)]
+    fn run_command_with_timeout_drains_large_stdout_and_stderr_without_deadlock() {
+        // Write 200 KiB to stdout AND 200 KiB to stderr (far exceeding macOS 64 KiB pipe buffer).
+        let started = Instant::now();
+        let output = run_command_with_timeout(
+            "/bin/sh",
+            &[
+                "-c",
+                "head -c 204800 /dev/zero | tr '\\0' 'A'; head -c 204800 /dev/zero | tr '\\0' 'B' >&2",
+            ],
+            Duration::from_secs(5),
+        )
+        .expect("large output command must not deadlock");
+        assert!(output.status.success());
+        assert_eq!(output.stdout.len(), 204_800);
+        assert_eq!(output.stderr.len(), 204_800);
+        assert!(started.elapsed() < Duration::from_secs(4));
     }
 }

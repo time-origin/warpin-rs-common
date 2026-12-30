@@ -10,6 +10,7 @@ use crate::fs_utils::{
     MAX_METADATA_FILE_BYTES, StateLockGuard, ensure_dir_secure, paths_are_same_entity,
     paths_overlap, read_file_bounded_nofollow, validate_strict_path, write_file_atomic_0600,
 };
+use crate::process::{capture_matching_host_started_at_us, validate_pid};
 use crate::types::{
     LastKnownGoodRecord, PrepareUpdateOutcome, PrepareUpdateRequest, SELF_UPDATE_PLAN_SCHEMA,
     UpdatePlan, clamp_boot_ack_timeout_secs, validate_app_name, validate_transaction_id,
@@ -27,12 +28,8 @@ pub fn prepare_update(req: PrepareUpdateRequest) -> Result<PrepareUpdateOutcome,
         None => Uuid::new_v4().to_string(),
     };
 
-    if let Some(pid) = req.host_pid
-        && pid <= 1
-    {
-        return Err(SelfUpdateError::InvalidArgument(format!(
-            "host_pid must be > 1, got {pid}"
-        )));
+    if let Some(pid) = req.host_pid {
+        validate_pid(pid, "host_pid")?;
     }
 
     // 1. Strict fail-closed path & symlink validation.
@@ -60,6 +57,11 @@ pub fn prepare_update(req: PrepareUpdateRequest) -> Result<PrepareUpdateOutcome,
             "state_dir and candidate_app_path must not overlap".to_string(),
         ));
     }
+
+    // Capture host start timestamp early (before codesign/ditto) so PID recycling is detected accurately.
+    let host_started_at_us = req
+        .host_pid
+        .and_then(|pid| capture_matching_host_started_at_us(pid, &req.target_app_path));
 
     // 2. Inspect target & candidate .app bundles (candidate must pass Mach-O host-arch & optional codesign).
     let target_info = inspect_app_bundle(&req.target_app_path, false)?;
@@ -92,9 +94,15 @@ pub fn prepare_update(req: PrepareUpdateRequest) -> Result<PrepareUpdateOutcome,
     let plans_dir = req.state_dir.join("plans");
     let plan_path = plans_dir.join(format!("{transaction_id}.json"));
     let backup_root = req.state_dir.join("backups");
+    let lkg_tx_dir = backup_root.join("LastKnownGood").join(&transaction_id);
+    let failed_tx_dir = backup_root.join("Failed").join(&transaction_id);
     let logs_dir = req.state_dir.join("logs");
 
-    if fs::symlink_metadata(&tx_stage_dir).is_ok() || fs::symlink_metadata(&plan_path).is_ok() {
+    if fs::symlink_metadata(&tx_stage_dir).is_ok()
+        || fs::symlink_metadata(&plan_path).is_ok()
+        || fs::symlink_metadata(&lkg_tx_dir).is_ok()
+        || fs::symlink_metadata(&failed_tx_dir).is_ok()
+    {
         return Err(SelfUpdateError::TransactionAlreadyExists(transaction_id));
     }
 
@@ -139,6 +147,7 @@ pub fn prepare_update(req: PrepareUpdateRequest) -> Result<PrepareUpdateOutcome,
         boot_log_path: logs_dir.join(format!("{transaction_id}-boot.log")),
         boot_ack_timeout_secs: clamp_boot_ack_timeout_secs(req.boot_ack_timeout_secs),
         host_pid: req.host_pid,
+        host_started_at_us,
         previous_version: previous_version.clone(),
         target_version: target_version.clone(),
         expected_candidate_sha256: candidate_info.executable_sha256.clone(),
