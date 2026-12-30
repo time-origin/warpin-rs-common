@@ -1284,4 +1284,98 @@ fn wire_compatibility_with_warpin_sandbox_serve_payloads() {
     .unwrap();
     assert!(deleted.cleaned);
     assert_eq!(deleted.stopped_processes_count, Some(3));
+
+    // 4. Dual compatibility keys emitted simultaneously by real warpin-sandbox serve must NEVER fail with duplicate field!
+    let dual_delete: SessionCleanupResult = serde_json::from_value(json!({
+        "sessionId": "sess-1",
+        "cleaned": true,
+        "deleted": true,
+        "stoppedProcesses": 2,
+        "stoppedProcessesCount": 2
+    }))
+    .unwrap();
+    assert!(dual_delete.cleaned);
+    assert_eq!(dual_delete.stopped_processes_count, Some(2));
+
+    let dual_close: WindowCloseResult = serde_json::from_value(json!({
+        "closed": true,
+        "stoppedProcesses": true,
+        "stoppedCount": 1,
+        "stoppedProcessesCount": 1
+    }))
+    .unwrap();
+    assert!(dual_close.closed);
+    assert_eq!(dual_close.stopped_processes_count, Some(1));
+
+    let dual_console: ConsoleMessage = serde_json::from_value(json!({
+        "level": "error",
+        "message": "ReferenceError",
+        "text": "ReferenceError",
+        "source": "http://127.0.0.1:8080/app.js",
+        "url": "http://127.0.0.1:8080/app.js",
+        "line": 14,
+        "lineNumber": 14
+    }))
+    .unwrap();
+    assert_eq!(dual_console.text, "ReferenceError");
+    assert_eq!(dual_console.line_number, Some(14));
+
+    let dual_snapshot: SnapshotRecord = serde_json::from_value(json!({
+        "snapshotId": "snap-9",
+        "id": "snap-9",
+        "sourceKind": "web",
+        "kind": "web",
+        "label": "check",
+        "verdict": "warning",
+        "summary": "minor layout shift",
+        "note": "minor layout shift",
+        "imagePath": "/v1/sessions/s1/snapshots/snap-9/image",
+        "imageUrl": "/v1/sessions/s1/snapshots/snap-9/image",
+        "screenshotSha256": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+        "sha256": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+        "screenshotWidth": 1280,
+        "width": 1280,
+        "screenshotHeight": 800,
+        "height": 800
+    }))
+    .unwrap();
+    assert_eq!(dual_snapshot.snapshot_id, "snap-9");
+    assert_eq!(dual_snapshot.verdict, Some(SnapshotVerdict::Warning));
+    assert_eq!(
+        dual_snapshot.image_url.as_deref(),
+        Some("/v1/sessions/s1/snapshots/snap-9/image")
+    );
+
+    // 5. IsolationMode accepts real daemon wire strings ("standard", "strict_seatbelt", "strict_seatbelt_macos", "strict_seatbelt_mac_os").
+    let proc_view: ProcessStartResult = serde_json::from_value(json!({
+        "processId": "p-1",
+        "sessionId": "s-1",
+        "pid": 1234,
+        "pgid": 1234,
+        "state": "running",
+        "startedAtMs": 1700000000000_i64,
+        "isolationMode": "standard"
+    }))
+    .unwrap();
+    assert_eq!(
+        proc_view.isolation_mode,
+        Some(IsolationMode::StandardProcessGroup)
+    );
+    assert_eq!(
+        serde_json::to_value(IsolationMode::StandardProcessGroup).unwrap(),
+        json!("standard")
+    );
+    assert_eq!(
+        serde_json::to_value(IsolationMode::StrictSeatbeltMacOs).unwrap(),
+        json!("strict_seatbelt")
+    );
+    for strict_variant in [
+        "strict_seatbelt",
+        "strict_seatbelt_macos",
+        "strict_seatbelt_mac_os",
+        "strict",
+    ] {
+        let parsed: IsolationMode = serde_json::from_value(json!(strict_variant)).unwrap();
+        assert_eq!(parsed, IsolationMode::StrictSeatbeltMacOs);
+    }
 }

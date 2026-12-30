@@ -55,12 +55,22 @@ pub struct SandboxHealth {
 
 /// Process isolation level forwarded to `warpin-sandbox serve`.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
-#[serde(rename_all = "snake_case")]
 pub enum IsolationMode {
     #[default]
-    #[serde(alias = "best_effort", alias = "none")]
+    #[serde(
+        rename = "standard",
+        alias = "standard_process_group",
+        alias = "best_effort",
+        alias = "none"
+    )]
     StandardProcessGroup,
-    #[serde(alias = "strict", alias = "strict_seatbelt")]
+    #[serde(
+        rename = "strict_seatbelt",
+        alias = "strict_seatbelt_mac_os",
+        alias = "strict_seatbelt_macos",
+        alias = "strict",
+        alias = "seatbelt"
+    )]
     StrictSeatbeltMacOs,
 }
 
@@ -146,95 +156,158 @@ pub struct ProcessStartRequest {
 }
 
 /// Response payload for `POST /v1/sessions/{sid}/processes`.
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Clone, Debug, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct ProcessStartResult {
-    #[serde(alias = "process_id")]
     pub process_id: String,
-    #[serde(
-        default,
-        alias = "session_id",
-        alias = "sessionKey",
-        alias = "session_key",
-        skip_serializing_if = "Option::is_none"
-    )]
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub session_id: Option<String>,
     pub pid: u32,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub pgid: Option<u32>,
-    #[serde(
-        default,
-        alias = "allocated_port",
-        skip_serializing_if = "Option::is_none"
-    )]
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub allocated_port: Option<u16>,
-    #[serde(default, alias = "started_at_ms")]
+    #[serde(default)]
     pub started_at_ms: i64,
     pub state: ProcessState,
-    #[serde(
-        default,
-        alias = "isolation_mode",
-        skip_serializing_if = "Option::is_none"
-    )]
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub isolation_mode: Option<IsolationMode>,
 }
 
+impl<'de> Deserialize<'de> for ProcessStartResult {
+    fn deserialize<D>(deserializer: D) -> Result<Self, D::Error>
+    where
+        D: Deserializer<'de>,
+    {
+        #[derive(Deserialize)]
+        #[serde(rename_all = "camelCase")]
+        struct RawStart {
+            #[serde(alias = "process_id")]
+            process_id: String,
+            #[serde(default, alias = "session_id")]
+            session_id: Option<String>,
+            #[serde(default, alias = "session_key")]
+            session_key: Option<String>,
+            pid: u32,
+            #[serde(default)]
+            pgid: Option<u32>,
+            #[serde(default, alias = "allocated_port")]
+            allocated_port: Option<u16>,
+            #[serde(default, alias = "started_at_ms")]
+            started_at_ms: i64,
+            state: ProcessState,
+            #[serde(default, alias = "isolation_mode")]
+            isolation_mode: Option<IsolationMode>,
+        }
+
+        let raw = RawStart::deserialize(deserializer)?;
+        Ok(Self {
+            process_id: raw.process_id,
+            session_id: raw.session_id.or(raw.session_key),
+            pid: raw.pid,
+            pgid: raw.pgid,
+            allocated_port: raw.allocated_port,
+            started_at_ms: raw.started_at_ms,
+            state: raw.state,
+            isolation_mode: raw.isolation_mode,
+        })
+    }
+}
+
 /// Process summary item returned inside `GET /v1/sessions/{sid}/processes`.
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Clone, Debug, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct ProcessSummary {
-    #[serde(alias = "process_id")]
     pub process_id: String,
-    #[serde(
-        default,
-        alias = "session_id",
-        alias = "sessionKey",
-        alias = "session_key",
-        skip_serializing_if = "Option::is_none"
-    )]
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub session_id: Option<String>,
-    #[serde(alias = "program")]
     pub command: String,
     #[serde(default)]
     pub args: Vec<String>,
-    #[serde(
-        default,
-        alias = "workdir",
-        skip_serializing_if = "Option::is_none"
-    )]
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub cwd: Option<String>,
     pub pid: u32,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub pgid: Option<u32>,
-    #[serde(
-        default,
-        alias = "allocated_port",
-        skip_serializing_if = "Option::is_none"
-    )]
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub allocated_port: Option<u16>,
-    #[serde(default, alias = "started_at_ms")]
+    #[serde(default)]
     pub started_at_ms: i64,
-    #[serde(
-        default,
-        alias = "ended_at_ms",
-        skip_serializing_if = "Option::is_none"
-    )]
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub ended_at_ms: Option<i64>,
-    #[serde(default, alias = "uptime_ms")]
+    #[serde(default)]
     pub uptime_ms: u64,
     pub state: ProcessState,
-    #[serde(
-        default,
-        alias = "exit_code",
-        skip_serializing_if = "Option::is_none"
-    )]
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub exit_code: Option<i32>,
-    #[serde(
-        default,
-        alias = "isolation_mode",
-        skip_serializing_if = "Option::is_none"
-    )]
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub isolation_mode: Option<IsolationMode>,
+}
+
+impl<'de> Deserialize<'de> for ProcessSummary {
+    fn deserialize<D>(deserializer: D) -> Result<Self, D::Error>
+    where
+        D: Deserializer<'de>,
+    {
+        #[derive(Deserialize)]
+        #[serde(rename_all = "camelCase")]
+        struct RawSummary {
+            #[serde(alias = "process_id")]
+            process_id: String,
+            #[serde(default, alias = "session_id")]
+            session_id: Option<String>,
+            #[serde(default, alias = "session_key")]
+            session_key: Option<String>,
+            #[serde(default)]
+            command: Option<String>,
+            #[serde(default)]
+            program: Option<String>,
+            #[serde(default)]
+            args: Vec<String>,
+            #[serde(default)]
+            cwd: Option<String>,
+            #[serde(default)]
+            workdir: Option<String>,
+            pid: u32,
+            #[serde(default)]
+            pgid: Option<u32>,
+            #[serde(default, alias = "allocated_port")]
+            allocated_port: Option<u16>,
+            #[serde(default, alias = "started_at_ms")]
+            started_at_ms: i64,
+            #[serde(default, alias = "ended_at_ms")]
+            ended_at_ms: Option<i64>,
+            #[serde(default, alias = "uptime_ms")]
+            uptime_ms: u64,
+            state: ProcessState,
+            #[serde(default, alias = "exit_code")]
+            exit_code: Option<i32>,
+            #[serde(default, alias = "isolation_mode")]
+            isolation_mode: Option<IsolationMode>,
+        }
+
+        let raw = RawSummary::deserialize(deserializer)?;
+        let command = raw
+            .command
+            .or(raw.program)
+            .ok_or_else(|| serde::de::Error::missing_field("command"))?;
+        Ok(Self {
+            process_id: raw.process_id,
+            session_id: raw.session_id.or(raw.session_key),
+            command,
+            args: raw.args,
+            cwd: raw.cwd.or(raw.workdir),
+            pid: raw.pid,
+            pgid: raw.pgid,
+            allocated_port: raw.allocated_port,
+            started_at_ms: raw.started_at_ms,
+            ended_at_ms: raw.ended_at_ms,
+            uptime_ms: raw.uptime_ms,
+            state: raw.state,
+            exit_code: raw.exit_code,
+            isolation_mode: raw.isolation_mode,
+        })
+    }
 }
 
 /// Response payload for `GET /v1/sessions/{sid}/processes`.
@@ -370,36 +443,59 @@ impl ProcessWaitReadyRequest {
 }
 
 /// Response payload for `POST /v1/sessions/{sid}/processes/{pid}/wait-ready`.
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Clone, Debug, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct ProcessWaitReadyResult {
     pub ready: bool,
-    #[serde(default, alias = "elapsed_ms", alias = "durationMs")]
+    #[serde(default)]
     pub elapsed_ms: u64,
-    #[serde(
-        default,
-        alias = "http_status",
-        skip_serializing_if = "Option::is_none"
-    )]
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub http_status: Option<u16>,
-    #[serde(
-        default,
-        alias = "matched_line",
-        skip_serializing_if = "Option::is_none"
-    )]
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub matched_line: Option<String>,
-    #[serde(
-        default,
-        alias = "exit_code",
-        skip_serializing_if = "Option::is_none"
-    )]
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub exit_code: Option<i32>,
-    #[serde(
-        default,
-        alias = "tail_logs",
-        deserialize_with = "deserialize_null_default"
-    )]
+    #[serde(default)]
     pub tail_logs: String,
+}
+
+impl<'de> Deserialize<'de> for ProcessWaitReadyResult {
+    fn deserialize<D>(deserializer: D) -> Result<Self, D::Error>
+    where
+        D: Deserializer<'de>,
+    {
+        #[derive(Deserialize)]
+        #[serde(rename_all = "camelCase")]
+        struct RawWaitReady {
+            ready: bool,
+            #[serde(default, alias = "elapsed_ms")]
+            elapsed_ms: Option<u64>,
+            #[serde(default, alias = "duration_ms")]
+            duration_ms: Option<u64>,
+            #[serde(default, alias = "http_status")]
+            http_status: Option<u16>,
+            #[serde(default, alias = "matched_line")]
+            matched_line: Option<String>,
+            #[serde(default, alias = "exit_code")]
+            exit_code: Option<i32>,
+            #[serde(
+                default,
+                alias = "tail_logs",
+                deserialize_with = "deserialize_null_default"
+            )]
+            tail_logs: String,
+        }
+
+        let raw = RawWaitReady::deserialize(deserializer)?;
+        Ok(Self {
+            ready: raw.ready,
+            elapsed_ms: raw.elapsed_ms.or(raw.duration_ms).unwrap_or_default(),
+            http_status: raw.http_status,
+            matched_line: raw.matched_line,
+            exit_code: raw.exit_code,
+            tail_logs: raw.tail_logs,
+        })
+    }
 }
 
 /// Query parameters for `GET /v1/sessions/{sid}/processes/{pid}/logs`.
@@ -523,36 +619,57 @@ pub struct Rect {
 }
 
 /// Console error/warning observed in a web page.
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+///
+/// Tolerantly deserializes dual compatibility keys (`text` + `message`, `url` + `source`,
+/// `lineNumber` + `line`) emitted simultaneously by `warpin-sandbox serve`.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct ConsoleMessage {
-    #[serde(default)]
     pub level: String,
-    #[serde(
-        default,
-        alias = "message",
-        deserialize_with = "deserialize_null_default"
-    )]
     pub text: String,
-    #[serde(
-        default,
-        alias = "source",
-        skip_serializing_if = "Option::is_none"
-    )]
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub url: Option<String>,
-    #[serde(
-        default,
-        alias = "line_number",
-        alias = "line",
-        skip_serializing_if = "Option::is_none"
-    )]
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub line_number: Option<i64>,
-    #[serde(
-        default,
-        alias = "timestamp_ms",
-        skip_serializing_if = "Option::is_none"
-    )]
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub timestamp_ms: Option<i64>,
+}
+
+impl<'de> Deserialize<'de> for ConsoleMessage {
+    fn deserialize<D>(deserializer: D) -> Result<Self, D::Error>
+    where
+        D: Deserializer<'de>,
+    {
+        #[derive(Deserialize)]
+        #[serde(rename_all = "camelCase")]
+        struct RawConsoleMessage {
+            #[serde(default)]
+            level: String,
+            #[serde(default)]
+            text: Option<String>,
+            #[serde(default)]
+            message: Option<String>,
+            #[serde(default)]
+            url: Option<String>,
+            #[serde(default)]
+            source: Option<String>,
+            #[serde(default, alias = "line_number")]
+            line_number: Option<i64>,
+            #[serde(default)]
+            line: Option<i64>,
+            #[serde(default, alias = "timestamp_ms")]
+            timestamp_ms: Option<i64>,
+        }
+
+        let raw = RawConsoleMessage::deserialize(deserializer)?;
+        Ok(Self {
+            level: raw.level,
+            text: raw.text.or(raw.message).unwrap_or_default(),
+            url: raw.url.or(raw.source),
+            line_number: raw.line_number.or(raw.line),
+            timestamp_ms: raw.timestamp_ms,
+        })
+    }
 }
 
 /// Failed network request observed in a web page.
@@ -814,49 +931,75 @@ pub struct UiWindowCaptureRequest {
 }
 
 /// Response payload for `POST /v1/sessions/{sid}/ui/window-capture`.
-#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[derive(Clone, Debug, PartialEq, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct UiWindowCaptureResult {
-    #[serde(
-        default,
-        alias = "snapshot_id",
-        skip_serializing_if = "Option::is_none"
-    )]
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub snapshot_id: Option<String>,
-    #[serde(alias = "window_id")]
     pub window_id: u32,
-    #[serde(alias = "owner_pid")]
     pub owner_pid: u32,
     #[serde(default)]
     pub title: String,
     #[serde(default)]
     pub bounds: Rect,
-    #[serde(
-        default,
-        alias = "image_width",
-        alias = "screenshotWidth",
-        alias = "screenshot_width"
-    )]
+    #[serde(default)]
     pub image_width: u32,
-    #[serde(
-        default,
-        alias = "image_height",
-        alias = "screenshotHeight",
-        alias = "screenshot_height"
-    )]
+    #[serde(default)]
     pub image_height: u32,
-    #[serde(
-        default,
-        alias = "screenshot_png_base64",
-        skip_serializing_if = "Option::is_none"
-    )]
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub screenshot_png_base64: Option<String>,
-    #[serde(
-        default,
-        alias = "screenshot_sha256",
-        skip_serializing_if = "Option::is_none"
-    )]
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub screenshot_sha256: Option<String>,
+}
+
+impl<'de> Deserialize<'de> for UiWindowCaptureResult {
+    fn deserialize<D>(deserializer: D) -> Result<Self, D::Error>
+    where
+        D: Deserializer<'de>,
+    {
+        #[derive(Deserialize)]
+        #[serde(rename_all = "camelCase")]
+        struct RawCapture {
+            #[serde(default, alias = "snapshot_id")]
+            snapshot_id: Option<String>,
+            #[serde(alias = "window_id")]
+            window_id: u32,
+            #[serde(alias = "owner_pid")]
+            owner_pid: u32,
+            #[serde(default)]
+            title: String,
+            #[serde(default)]
+            bounds: Rect,
+            #[serde(default, alias = "image_width")]
+            image_width: Option<u32>,
+            #[serde(default, alias = "screenshot_width")]
+            screenshot_width: Option<u32>,
+            #[serde(default, alias = "image_height")]
+            image_height: Option<u32>,
+            #[serde(default, alias = "screenshot_height")]
+            screenshot_height: Option<u32>,
+            #[serde(default, alias = "screenshot_png_base64")]
+            screenshot_png_base64: Option<String>,
+            #[serde(default, alias = "screenshot_sha256")]
+            screenshot_sha256: Option<String>,
+        }
+
+        let raw = RawCapture::deserialize(deserializer)?;
+        Ok(Self {
+            snapshot_id: raw.snapshot_id,
+            window_id: raw.window_id,
+            owner_pid: raw.owner_pid,
+            title: raw.title,
+            bounds: raw.bounds,
+            image_width: raw.image_width.or(raw.screenshot_width).unwrap_or_default(),
+            image_height: raw
+                .image_height
+                .or(raw.screenshot_height)
+                .unwrap_or_default(),
+            screenshot_png_base64: raw.screenshot_png_base64,
+            screenshot_sha256: raw.screenshot_sha256,
+        })
+    }
 }
 
 /// Single node in an OS Accessibility (`AXUIElement`) tree.
@@ -1280,74 +1423,93 @@ impl<'de> Deserialize<'de> for UiActionRequest {
 }
 
 /// Response payload for `POST /v1/sessions/{sid}/ui/action`.
-#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[derive(Clone, Debug, PartialEq, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct UiActionResult {
     pub ok: bool,
-    #[serde(default, deserialize_with = "deserialize_null_default")]
+    #[serde(default)]
     pub detail: String,
-    #[serde(
-        default,
-        alias = "final_url",
-        skip_serializing_if = "Option::is_none"
-    )]
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub final_url: Option<String>,
-    #[serde(
-        default,
-        alias = "target_pid",
-        skip_serializing_if = "Option::is_none"
-    )]
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub target_pid: Option<u32>,
-    #[serde(
-        default,
-        alias = "eval_result",
-        skip_serializing_if = "Option::is_none"
-    )]
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub eval_result: Option<Value>,
-    #[serde(
-        default,
-        alias = "console_errors",
-        alias = "afterConsoleErrors",
-        alias = "after_console_errors"
-    )]
+    #[serde(default)]
     pub console_errors: Vec<ConsoleMessage>,
-    #[serde(
-        default,
-        alias = "failed_requests",
-        alias = "afterFailedRequests",
-        alias = "after_failed_requests"
-    )]
+    #[serde(default)]
     pub failed_requests: Vec<NetworkFailure>,
-    #[serde(
-        default,
-        alias = "snapshot_id",
-        skip_serializing_if = "Option::is_none"
-    )]
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub snapshot_id: Option<String>,
-    #[serde(
-        default,
-        alias = "screenshot_png_base64",
-        skip_serializing_if = "Option::is_none"
-    )]
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub screenshot_png_base64: Option<String>,
-    #[serde(
-        default,
-        alias = "screenshot_sha256",
-        skip_serializing_if = "Option::is_none"
-    )]
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub screenshot_sha256: Option<String>,
-    #[serde(
-        default,
-        alias = "screenshot_width",
-        skip_serializing_if = "Option::is_none"
-    )]
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub screenshot_width: Option<u32>,
-    #[serde(
-        default,
-        alias = "screenshot_height",
-        skip_serializing_if = "Option::is_none"
-    )]
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub screenshot_height: Option<u32>,
+}
+
+impl<'de> Deserialize<'de> for UiActionResult {
+    fn deserialize<D>(deserializer: D) -> Result<Self, D::Error>
+    where
+        D: Deserializer<'de>,
+    {
+        #[derive(Deserialize)]
+        #[serde(rename_all = "camelCase")]
+        struct RawUiActionResult {
+            ok: bool,
+            #[serde(default, deserialize_with = "deserialize_null_default")]
+            detail: String,
+            #[serde(default, alias = "final_url")]
+            final_url: Option<String>,
+            #[serde(default, alias = "target_pid")]
+            target_pid: Option<u32>,
+            #[serde(default, alias = "eval_result")]
+            eval_result: Option<Value>,
+            #[serde(default, alias = "console_errors")]
+            console_errors: Option<Vec<ConsoleMessage>>,
+            #[serde(default, alias = "after_console_errors")]
+            after_console_errors: Option<Vec<ConsoleMessage>>,
+            #[serde(default, alias = "failed_requests")]
+            failed_requests: Option<Vec<NetworkFailure>>,
+            #[serde(default, alias = "after_failed_requests")]
+            after_failed_requests: Option<Vec<NetworkFailure>>,
+            #[serde(default, alias = "snapshot_id")]
+            snapshot_id: Option<String>,
+            #[serde(default, alias = "screenshot_png_base64")]
+            screenshot_png_base64: Option<String>,
+            #[serde(default, alias = "screenshot_sha256")]
+            screenshot_sha256: Option<String>,
+            #[serde(default, alias = "screenshot_width")]
+            screenshot_width: Option<u32>,
+            #[serde(default, alias = "screenshot_height")]
+            screenshot_height: Option<u32>,
+        }
+
+        let raw = RawUiActionResult::deserialize(deserializer)?;
+        Ok(Self {
+            ok: raw.ok,
+            detail: raw.detail,
+            final_url: raw.final_url,
+            target_pid: raw.target_pid,
+            eval_result: raw.eval_result,
+            console_errors: raw
+                .console_errors
+                .or(raw.after_console_errors)
+                .unwrap_or_default(),
+            failed_requests: raw
+                .failed_requests
+                .or(raw.after_failed_requests)
+                .unwrap_or_default(),
+            snapshot_id: raw.snapshot_id,
+            screenshot_png_base64: raw.screenshot_png_base64,
+            screenshot_sha256: raw.screenshot_sha256,
+            screenshot_width: raw.screenshot_width,
+            screenshot_height: raw.screenshot_height,
+        })
+    }
 }
 
 /// Visual regression verdict attached to a snapshot timeline item.
@@ -1356,90 +1518,125 @@ pub struct UiActionResult {
 pub enum SnapshotVerdict {
     Pass,
     Fail,
+    Warning,
     Info,
 }
 
 /// Single entry in the session visual regression snapshot timeline.
-#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+///
+/// Tolerantly coalesces dual compatibility keys (`snapshotId` + `id`, `imageUrl` + `imagePath`,
+/// `note` + `summary`, `sha256` + `screenshotSha256`, `width` + `screenshotWidth`,
+/// `height` + `screenshotHeight`, `kind` + `sourceKind`, `title` + `windowTitle`).
+#[derive(Clone, Debug, PartialEq, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct SnapshotRecord {
-    #[serde(alias = "snapshot_id", alias = "id")]
     pub snapshot_id: String,
-    #[serde(
-        default,
-        alias = "process_id",
-        skip_serializing_if = "Option::is_none"
-    )]
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub process_id: Option<String>,
-    #[serde(
-        default,
-        alias = "sourceKind",
-        alias = "source_kind",
-        skip_serializing_if = "Option::is_none"
-    )]
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub kind: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub label: Option<String>,
-    #[serde(
-        default,
-        alias = "summary",
-        skip_serializing_if = "Option::is_none"
-    )]
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub note: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub verdict: Option<SnapshotVerdict>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub url: Option<String>,
-    #[serde(
-        default,
-        alias = "windowTitle",
-        alias = "window_title",
-        skip_serializing_if = "Option::is_none"
-    )]
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub title: Option<String>,
-    #[serde(
-        default,
-        alias = "screenshotSha256",
-        alias = "screenshot_sha256",
-        skip_serializing_if = "Option::is_none"
-    )]
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub sha256: Option<String>,
-    #[serde(
-        default,
-        alias = "screenshotWidth",
-        alias = "screenshot_width",
-        skip_serializing_if = "Option::is_none"
-    )]
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub width: Option<u32>,
-    #[serde(
-        default,
-        alias = "screenshotHeight",
-        alias = "screenshot_height",
-        skip_serializing_if = "Option::is_none"
-    )]
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub height: Option<u32>,
-    #[serde(
-        default,
-        alias = "captured_at",
-        skip_serializing_if = "Option::is_none"
-    )]
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub captured_at: Option<String>,
-    #[serde(
-        default,
-        alias = "created_at_ms",
-        alias = "timestampMs",
-        alias = "timestamp_ms",
-        skip_serializing_if = "Option::is_none"
-    )]
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub created_at_ms: Option<i64>,
-    #[serde(
-        default,
-        alias = "image_url",
-        alias = "imagePath",
-        alias = "image_path",
-        skip_serializing_if = "Option::is_none"
-    )]
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub image_url: Option<String>,
+}
+
+impl<'de> Deserialize<'de> for SnapshotRecord {
+    fn deserialize<D>(deserializer: D) -> Result<Self, D::Error>
+    where
+        D: Deserializer<'de>,
+    {
+        #[derive(Deserialize)]
+        #[serde(rename_all = "camelCase")]
+        struct RawSnapshotRecord {
+            #[serde(default, alias = "snapshot_id")]
+            snapshot_id: Option<String>,
+            #[serde(default)]
+            id: Option<String>,
+            #[serde(default, alias = "process_id")]
+            process_id: Option<String>,
+            #[serde(default)]
+            kind: Option<String>,
+            #[serde(default, alias = "source_kind")]
+            source_kind: Option<String>,
+            #[serde(default)]
+            label: Option<String>,
+            #[serde(default)]
+            note: Option<String>,
+            #[serde(default)]
+            summary: Option<String>,
+            #[serde(default)]
+            verdict: Option<SnapshotVerdict>,
+            #[serde(default)]
+            url: Option<String>,
+            #[serde(default)]
+            title: Option<String>,
+            #[serde(default, alias = "window_title")]
+            window_title: Option<String>,
+            #[serde(default)]
+            sha256: Option<String>,
+            #[serde(default, alias = "screenshot_sha256")]
+            screenshot_sha256: Option<String>,
+            #[serde(default)]
+            width: Option<u32>,
+            #[serde(default, alias = "screenshot_width")]
+            screenshot_width: Option<u32>,
+            #[serde(default)]
+            height: Option<u32>,
+            #[serde(default, alias = "screenshot_height")]
+            screenshot_height: Option<u32>,
+            #[serde(default, alias = "captured_at")]
+            captured_at: Option<String>,
+            #[serde(default, alias = "created_at_ms")]
+            created_at_ms: Option<i64>,
+            #[serde(default, alias = "timestamp_ms")]
+            timestamp_ms: Option<i64>,
+            #[serde(default, alias = "image_url")]
+            image_url: Option<String>,
+            #[serde(default, alias = "image_path")]
+            image_path: Option<String>,
+        }
+
+        let raw = RawSnapshotRecord::deserialize(deserializer)?;
+        let snapshot_id = raw
+            .snapshot_id
+            .or(raw.id)
+            .ok_or_else(|| serde::de::Error::missing_field("snapshotId"))?;
+        Ok(Self {
+            snapshot_id,
+            process_id: raw.process_id,
+            kind: raw.kind.or(raw.source_kind),
+            label: raw.label,
+            note: raw.note.or(raw.summary),
+            verdict: raw.verdict,
+            url: raw.url,
+            title: raw.title.or(raw.window_title),
+            sha256: raw.sha256.or(raw.screenshot_sha256),
+            width: raw.width.or(raw.screenshot_width),
+            height: raw.height.or(raw.screenshot_height),
+            captured_at: raw.captured_at,
+            created_at_ms: raw.created_at_ms.or(raw.timestamp_ms),
+            image_url: raw.image_url.or(raw.image_path),
+        })
+    }
 }
 
 /// Aggregated web/native diagnostics stored for the session.
@@ -1456,35 +1653,86 @@ pub struct SessionDiagnostics {
 
 /// Wire-compatible representation of `warpin_os_permissions::PermissionGuide`
 /// (pure serde struct with zero native FFI build dependency).
-#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+///
+/// Tolerantly coalesces dual keys (`permission` + `kind`, `summary` + `message`).
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct OsPermissionGuide {
     #[serde(default)]
     pub platform: String,
-    #[serde(default, alias = "kind")]
+    #[serde(default)]
     pub permission: String,
     #[serde(default)]
     pub status: String,
-    #[serde(default, alias = "action_kind")]
+    #[serde(default)]
     pub action_kind: String,
-    #[serde(default, alias = "can_open_settings")]
+    #[serde(default)]
     pub can_open_settings: bool,
-    #[serde(default, alias = "requires_app_restart")]
+    #[serde(default)]
     pub requires_app_restart: bool,
-    #[serde(
-        default,
-        alias = "settings_uri",
-        skip_serializing_if = "Option::is_none"
-    )]
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub settings_uri: Option<String>,
     #[serde(default)]
     pub title: String,
-    #[serde(default, alias = "message")]
+    #[serde(default)]
     pub summary: String,
     #[serde(default)]
     pub steps: Vec<String>,
-    #[serde(default, alias = "fallback_tips")]
+    #[serde(default)]
     pub fallback_tips: Vec<String>,
+}
+
+impl<'de> Deserialize<'de> for OsPermissionGuide {
+    fn deserialize<D>(deserializer: D) -> Result<Self, D::Error>
+    where
+        D: Deserializer<'de>,
+    {
+        #[derive(Deserialize)]
+        #[serde(rename_all = "camelCase")]
+        struct RawGuide {
+            #[serde(default)]
+            platform: String,
+            #[serde(default)]
+            permission: Option<String>,
+            #[serde(default)]
+            kind: Option<String>,
+            #[serde(default)]
+            status: String,
+            #[serde(default, alias = "action_kind")]
+            action_kind: String,
+            #[serde(default, alias = "can_open_settings")]
+            can_open_settings: bool,
+            #[serde(default, alias = "requires_app_restart")]
+            requires_app_restart: bool,
+            #[serde(default, alias = "settings_uri")]
+            settings_uri: Option<String>,
+            #[serde(default)]
+            title: String,
+            #[serde(default)]
+            summary: Option<String>,
+            #[serde(default)]
+            message: Option<String>,
+            #[serde(default)]
+            steps: Vec<String>,
+            #[serde(default, alias = "fallback_tips")]
+            fallback_tips: Vec<String>,
+        }
+
+        let raw = RawGuide::deserialize(deserializer)?;
+        Ok(Self {
+            platform: raw.platform,
+            permission: raw.permission.or(raw.kind).unwrap_or_default(),
+            status: raw.status,
+            action_kind: raw.action_kind,
+            can_open_settings: raw.can_open_settings,
+            requires_app_restart: raw.requires_app_restart,
+            settings_uri: raw.settings_uri,
+            title: raw.title,
+            summary: raw.summary.or(raw.message).unwrap_or_default(),
+            steps: raw.steps,
+            fallback_tips: raw.fallback_tips,
+        })
+    }
 }
 
 /// Response payload for `GET /v1/sessions/{sid}/snapshots`.
@@ -1636,42 +1884,88 @@ pub struct WindowCloseRequest {
 }
 
 /// Response payload for `POST /v1/sessions/{sid}/window/close`.
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+///
+/// Tolerantly coalesces dual keys (`stoppedProcessesCount` + `stoppedCount`).
+#[derive(Clone, Debug, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct WindowCloseResult {
     pub closed: bool,
-    #[serde(default, alias = "stopped_processes")]
+    #[serde(default)]
     pub stopped_processes: bool,
-    #[serde(
-        default,
-        alias = "stopped_processes_count",
-        alias = "stoppedCount",
-        alias = "stopped_count",
-        skip_serializing_if = "Option::is_none"
-    )]
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub stopped_processes_count: Option<usize>,
 }
 
+impl<'de> Deserialize<'de> for WindowCloseResult {
+    fn deserialize<D>(deserializer: D) -> Result<Self, D::Error>
+    where
+        D: Deserializer<'de>,
+    {
+        #[derive(Deserialize)]
+        #[serde(rename_all = "camelCase")]
+        struct RawWindowCloseResult {
+            closed: bool,
+            #[serde(default, alias = "stopped_processes")]
+            stopped_processes: bool,
+            #[serde(default, alias = "stopped_processes_count")]
+            stopped_processes_count: Option<usize>,
+            #[serde(default, alias = "stopped_count")]
+            stopped_count: Option<usize>,
+        }
+
+        let raw = RawWindowCloseResult::deserialize(deserializer)?;
+        Ok(Self {
+            closed: raw.closed,
+            stopped_processes: raw.stopped_processes,
+            stopped_processes_count: raw.stopped_processes_count.or(raw.stopped_count),
+        })
+    }
+}
+
 /// Response payload for `DELETE /v1/sessions/{sid}`.
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+///
+/// Tolerantly coalesces dual keys (`cleaned` + `deleted`, `stoppedProcessesCount` + `stoppedProcesses`).
+#[derive(Clone, Debug, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct SessionCleanupResult {
-    #[serde(
-        default,
-        alias = "session_id",
-        skip_serializing_if = "Option::is_none"
-    )]
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub session_id: Option<String>,
-    #[serde(alias = "deleted")]
     pub cleaned: bool,
-    #[serde(
-        default,
-        alias = "stopped_processes_count",
-        alias = "stoppedProcesses",
-        alias = "stopped_processes",
-        skip_serializing_if = "Option::is_none"
-    )]
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub stopped_processes_count: Option<usize>,
+}
+
+impl<'de> Deserialize<'de> for SessionCleanupResult {
+    fn deserialize<D>(deserializer: D) -> Result<Self, D::Error>
+    where
+        D: Deserializer<'de>,
+    {
+        #[derive(Deserialize)]
+        #[serde(rename_all = "camelCase")]
+        struct RawSessionCleanupResult {
+            #[serde(default, alias = "session_id")]
+            session_id: Option<String>,
+            #[serde(default)]
+            cleaned: Option<bool>,
+            #[serde(default)]
+            deleted: Option<bool>,
+            #[serde(default, alias = "stopped_processes_count")]
+            stopped_processes_count: Option<usize>,
+            #[serde(default, alias = "stopped_processes")]
+            stopped_processes: Option<usize>,
+        }
+
+        let raw = RawSessionCleanupResult::deserialize(deserializer)?;
+        let cleaned = raw
+            .cleaned
+            .or(raw.deleted)
+            .ok_or_else(|| serde::de::Error::missing_field("cleaned"))?;
+        Ok(Self {
+            session_id: raw.session_id,
+            cleaned,
+            stopped_processes_count: raw.stopped_processes_count.or(raw.stopped_processes),
+        })
+    }
 }
 
 /// Recognized SSE event types emitted by `GET /v1/sessions/{sid}/events`.

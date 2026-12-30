@@ -555,6 +555,113 @@ async fn rejects_tar_traversal_escaping_symlinks_hardlinks_and_gzip_bomb() {
     .unwrap();
     let err = extract_tar_gz_safe(&bomb_tar, &tmp.path().join("t6"), 8 * 1024).unwrap_err();
     assert_eq!(err.code(), "UNSAFE_ARCHIVE");
+
+    // 7. Chained symlink escape PoC (a/b/sub -> ../.. then a/b/escape -> sub/../../etc/passwd)
+    let chained_escape_tar = create_tar_gz(&[
+        TarInputEntry::Symlink {
+            path: "a/b/sub".to_string(),
+            target: "../..".to_string(),
+        },
+        TarInputEntry::Symlink {
+            path: "a/b/escape".to_string(),
+            target: "sub/../../etc/passwd".to_string(),
+        },
+    ])
+    .unwrap();
+    let dest_t7 = tmp.path().join("t7");
+    let err = extract_tar_gz_safe(&chained_escape_tar, &dest_t7, 1024 * 1024).unwrap_err();
+    assert_eq!(err.code(), "UNSAFE_ARCHIVE");
+    // Ensure no escaping symlink was materialized on disk before validation failed.
+    assert!(!dest_t7.join("a/b/escape").exists());
+
+    // 8. Reverse-order chained symlink escape PoC (escape appears BEFORE sub)
+    let reverse_chained_tar = create_tar_gz(&[
+        TarInputEntry::Symlink {
+            path: "a/b/escape".to_string(),
+            target: "sub/../../etc/passwd".to_string(),
+        },
+        TarInputEntry::Symlink {
+            path: "a/b/sub".to_string(),
+            target: "../..".to_string(),
+        },
+    ])
+    .unwrap();
+    let err =
+        extract_tar_gz_safe(&reverse_chained_tar, &tmp.path().join("t8"), 1024 * 1024).unwrap_err();
+    assert_eq!(err.code(), "UNSAFE_ARCHIVE");
+
+    // 9. Cyclic symlink chain rejected
+    let cyclic_tar = create_tar_gz(&[
+        TarInputEntry::Symlink {
+            path: "a/x".to_string(),
+            target: "y".to_string(),
+        },
+        TarInputEntry::Symlink {
+            path: "a/y".to_string(),
+            target: "x".to_string(),
+        },
+    ])
+    .unwrap();
+    let err = extract_tar_gz_safe(&cyclic_tar, &tmp.path().join("t9"), 1024 * 1024).unwrap_err();
+    assert_eq!(err.code(), "UNSAFE_ARCHIVE");
+
+    // 10. Duplicate file entry and overwriting existing file with symlink rejected
+    let dup_file_tar = create_tar_gz(&[
+        TarInputEntry::File {
+            path: "bin/app".to_string(),
+            content: b"v1".to_vec(),
+            mode: 0o755,
+        },
+        TarInputEntry::File {
+            path: "bin/app".to_string(),
+            content: b"v2".to_vec(),
+            mode: 0o755,
+        },
+    ])
+    .unwrap();
+    let err = extract_tar_gz_safe(&dup_file_tar, &tmp.path().join("t10"), 1024 * 1024).unwrap_err();
+    assert_eq!(err.code(), "UNSAFE_ARCHIVE");
+
+    let overwrite_with_symlink_tar = create_tar_gz(&[
+        TarInputEntry::File {
+            path: "bin/app".to_string(),
+            content: b"real".to_vec(),
+            mode: 0o755,
+        },
+        TarInputEntry::Symlink {
+            path: "bin/app".to_string(),
+            target: "other".to_string(),
+        },
+    ])
+    .unwrap();
+    let err = extract_tar_gz_safe(
+        &overwrite_with_symlink_tar,
+        &tmp.path().join("t11"),
+        1024 * 1024,
+    )
+    .unwrap_err();
+    assert_eq!(err.code(), "UNSAFE_ARCHIVE");
+
+    // 11. Valid multi-hop internal macOS .app symlink chain MUST still succeed!
+    let valid_chained_tar = create_tar_gz(&[
+        TarInputEntry::File {
+            path: "Warpin Sandbox.app/Contents/Frameworks/Helper.framework/Versions/A/Helper"
+                .to_string(),
+            content: b"ok".to_vec(),
+            mode: 0o755,
+        },
+        TarInputEntry::Symlink {
+            path: "Warpin Sandbox.app/Contents/Frameworks/Helper.framework/Current".to_string(),
+            target: "Versions/A".to_string(),
+        },
+        TarInputEntry::Symlink {
+            path: "Warpin Sandbox.app/Contents/Frameworks/Helper.framework/Helper".to_string(),
+            target: "Current/Helper".to_string(),
+        },
+    ])
+    .unwrap();
+    let ok = extract_tar_gz_safe(&valid_chained_tar, &tmp.path().join("t12"), 1024 * 1024).unwrap();
+    assert_eq!(ok.symlinks.len(), 2);
 }
 
 #[tokio::test]
@@ -756,6 +863,60 @@ fn supports_pax_long_paths_and_windows_target_aliases() {
     // Ensure both "win32-x64" and "windows-x64" resolve to PlatformTarget::Win32X64.
     assert_eq!(PlatformTarget::parse("win32-x64").unwrap(), PlatformTarget::Win32X64);
     assert_eq!(PlatformTarget::parse("windows-x64").unwrap(), PlatformTarget::Win32X64);
+}
+
+#[test]
+fn pax_size_override_does_not_affect_following_metadata_headers() {
+    use flate2::Compression;
+    use flate2::write::GzEncoder;
+    use std::io::Write;
+
+    fn header_block(name: &str, size: u64, type_flag: u8) -> [u8; 512] {
+        let mut h = [0u8; 512];
+        h[..name.len()].copy_from_slice(name.as_bytes());
+        let mode = b"0000644\0";
+        h[100..108].copy_from_slice(mode);
+        let sz = format!("{size:011o}\0");
+        h[124..136].copy_from_slice(sz.as_bytes());
+        h[148..156].copy_from_slice(b"        ");
+        h[156] = type_flag;
+        h[257..263].copy_from_slice(b"ustar\0");
+        h[263..265].copy_from_slice(b"00");
+        let sum: u64 = h.iter().map(|&b| b as u64).sum();
+        h[148..156].copy_from_slice(format!("{sum:06o}\0 ").as_bytes());
+        h
+    }
+
+    // Build a tar stream with:
+    // 1. PAX 'x' header setting size=5 (for the upcoming regular file)
+    // 2. GNU 'L' longname metadata header whose own length is 14 ("nested/ok.txt\0")
+    //    — must read 14 bytes (header_size), NOT 5 bytes (pax_next["size"])!
+    // 3. Regular file with 5-byte payload "hello".
+    let mut tar = Vec::new();
+    let pax_payload = b"9 size=5\n";
+    tar.extend_from_slice(&header_block("PaxHeader/1", pax_payload.len() as u64, b'x'));
+    tar.extend_from_slice(pax_payload);
+    tar.resize(tar.len() + (512 - pax_payload.len()), 0);
+
+    let gnu_name = b"nested/ok.txt\0";
+    tar.extend_from_slice(&header_block("././@LongLink", gnu_name.len() as u64, b'L'));
+    tar.extend_from_slice(gnu_name);
+    tar.resize(tar.len() + (512 - gnu_name.len()), 0);
+
+    let content = b"hello";
+    tar.extend_from_slice(&header_block("placeholder", 0, b'0'));
+    tar.extend_from_slice(content);
+    tar.resize(tar.len() + (512 - content.len()), 0);
+    tar.resize(tar.len() + 1024, 0);
+
+    let mut enc = GzEncoder::new(Vec::new(), Compression::default());
+    enc.write_all(&tar).unwrap();
+    let gz = enc.finish().unwrap();
+
+    let tmp = TempDir::new().unwrap();
+    let extracted = extract_tar_gz_safe(&gz, tmp.path(), 1024 * 1024).unwrap();
+    assert_eq!(extracted.files, vec!["nested/ok.txt".to_string()]);
+    assert_eq!(fs::read_to_string(tmp.path().join("nested/ok.txt")).unwrap(), "hello");
 }
 
 #[tokio::test]

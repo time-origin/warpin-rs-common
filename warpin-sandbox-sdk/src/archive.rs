@@ -3,11 +3,14 @@
 //! Security guarantees:
 //! - Anti-gzip-bomb cap on total decompressed stream bytes AND total extracted file bytes (default 512 MiB).
 //! - Rejects `..`, `.`, empty segments, NUL bytes, backslashes, absolute paths, and drive prefixes.
-//! - Rejects hardlinks, device nodes, FIFOs, and any symlink escaping the extraction root.
+//! - Rejects duplicate entry paths, hardlinks, device nodes, FIFOs, and overwriting files/dirs with symlinks.
+//! - Full POSIX segment-by-segment symlink chain resolution rejecting any direct, chained, reverse-order,
+//!   or cyclic symlink that escapes the extraction root (deferred until after validation so no escaping
+//!   symlink is ever written to disk).
 //! - Rejects writing files or creating directories through symlink ancestors (anti-symlink-pivot).
 //! - Preserves Unix executable mode bits and strictly-contained macOS `.app` internal symlinks.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::fs::{self, File};
 use std::io::{self, Cursor, Read, Write};
 use std::path::{Component, Path, PathBuf};
@@ -22,7 +25,7 @@ use crate::error::SandboxSdkError;
 pub const MAX_ARCHIVE_ENTRIES: usize = 65_536;
 const MAX_PAX_HEADER_BYTES: usize = 1024 * 1024;
 const MAX_GNU_LONG_PATH_BYTES: usize = 64 * 1024;
-const MAX_SYMLINK_CHAIN_DEPTH: usize = 32;
+const MAX_SYMLINK_EXPANSIONS: usize = 40;
 
 /// Summary of safely extracted archive contents.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
@@ -88,23 +91,14 @@ pub fn sanitize_archive_entry_path(raw_path: &str) -> Result<String, SandboxSdkE
     Ok(parts.join("/"))
 }
 
-/// Resolves a symlink target relative to `link_rel_path`'s parent inside the extraction root.
-/// Rejects absolute targets, Windows drive prefixes, backslashes, NUL bytes, and any `..`
-/// that escapes above the extraction root.
+/// Resolves a single symlink target lexically relative to `link_rel_path`'s parent inside the
+/// extraction root. Rejects absolute targets, Windows drive prefixes, backslashes, NUL bytes,
+/// and any `..` that escapes above the extraction root.
 pub fn resolve_contained_symlink_target(
     link_rel_path: &str,
     raw_target: &str,
 ) -> Result<String, SandboxSdkError> {
-    if raw_target.is_empty() || raw_target.contains('\0') || raw_target.contains('\\') {
-        return Err(SandboxSdkError::UnsafeArchive(format!(
-            "invalid symlink target for '{link_rel_path}': {raw_target:?}"
-        )));
-    }
-    if raw_target.starts_with('/') || has_windows_drive_prefix(raw_target) {
-        return Err(SandboxSdkError::UnsafeArchive(format!(
-            "absolute symlink target is forbidden for '{link_rel_path}': {raw_target:?}"
-        )));
-    }
+    validate_raw_symlink_target(link_rel_path, raw_target)?;
 
     let mut stack: Vec<&str> = match link_rel_path.rsplit_once('/') {
         Some((parent, _)) => parent.split('/').filter(|s| !s.is_empty()).collect(),
@@ -126,6 +120,20 @@ pub fn resolve_contained_symlink_target(
     }
 
     Ok(stack.join("/"))
+}
+
+fn validate_raw_symlink_target(link_rel_path: &str, raw_target: &str) -> Result<(), SandboxSdkError> {
+    if raw_target.is_empty() || raw_target.contains('\0') || raw_target.contains('\\') {
+        return Err(SandboxSdkError::UnsafeArchive(format!(
+            "invalid symlink target for '{link_rel_path}': {raw_target:?}"
+        )));
+    }
+    if raw_target.starts_with('/') || has_windows_drive_prefix(raw_target) {
+        return Err(SandboxSdkError::UnsafeArchive(format!(
+            "absolute symlink target is forbidden for '{link_rel_path}': {raw_target:?}"
+        )));
+    }
+    Ok(())
 }
 
 fn has_windows_drive_prefix(s: &str) -> bool {
@@ -173,8 +181,15 @@ impl<R: Read> Read for BoundedReader<R> {
     }
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum SeenKind {
+    Directory,
+    File,
+    Symlink,
+}
+
 /// Safely extracts a `.tar.gz` byte slice into `dest_dir` with strict decompression-bomb,
-/// path-traversal, and symlink-escape guards.
+/// path-traversal, duplicate-entry, and full segment-by-segment chained-symlink-escape guards.
 pub fn extract_tar_gz_safe(
     archive_bytes: &[u8],
     dest_dir: &Path,
@@ -191,7 +206,11 @@ pub fn extract_tar_gz_safe(
     let mut pax_next: HashMap<String, String> = HashMap::new();
     let mut gnu_long_name: Option<String> = None;
     let mut gnu_long_link: Option<String> = None;
-    let mut extracted_symlinks: HashMap<String, String> = HashMap::new();
+    let mut seen_paths: HashMap<String, SeenKind> = HashMap::new();
+    let mut dir_prefixes: HashSet<String> = HashSet::new();
+    // Maps symlink relative path -> RAW (uncollapsed) relative symlink target for exact POSIX expansion.
+    let mut symlink_raw_targets: HashMap<String, String> = HashMap::new();
+    let mut deferred_symlinks: Vec<(String, String)> = Vec::new();
 
     let mut header = [0u8; 512];
     loop {
@@ -214,21 +233,17 @@ pub fn extract_tar_gz_safe(
         let raw_linkname = read_tar_string(&header[157..257]);
         let prefix = read_tar_string(&header[345..500]);
 
-        let effective_size = pax_next
-            .get("size")
-            .or_else(|| pax_global.get("size"))
-            .and_then(|s| s.parse::<u64>().ok())
-            .unwrap_or(header_size);
-        let pad_len = (512 - (effective_size % 512)) % 512;
-
+        // Metadata headers (`x`, `g`, `L`, `K`) MUST always use their own `header_size`,
+        // NEVER `pax_next["size"]` or `pax_global["size"]`.
         match type_flag {
             b'x' | b'g' => {
-                if effective_size as usize > MAX_PAX_HEADER_BYTES {
+                if header_size as usize > MAX_PAX_HEADER_BYTES {
                     return Err(SandboxSdkError::UnsafeArchive(
                         "PAX extended header exceeds safety limit".to_string(),
                     ));
                 }
-                let data = read_exact_vec(&mut reader, effective_size as usize)?;
+                let pad_len = (512 - (header_size % 512)) % 512;
+                let data = read_exact_vec(&mut reader, header_size as usize)?;
                 skip_exact(&mut reader, pad_len)?;
                 let text = String::from_utf8(data).map_err(|err| {
                     SandboxSdkError::UnsafeArchive(format!("invalid UTF-8 in PAX header: {err}"))
@@ -242,17 +257,15 @@ pub fn extract_tar_gz_safe(
                 continue;
             }
             b'L' | b'K' => {
-                if effective_size as usize > MAX_GNU_LONG_PATH_BYTES {
+                if header_size as usize > MAX_GNU_LONG_PATH_BYTES {
                     return Err(SandboxSdkError::UnsafeArchive(
                         "GNU long path header exceeds safety limit".to_string(),
                     ));
                 }
-                let data = read_exact_vec(&mut reader, effective_size as usize)?;
+                let pad_len = (512 - (header_size % 512)) % 512;
+                let data = read_exact_vec(&mut reader, header_size as usize)?;
                 skip_exact(&mut reader, pad_len)?;
-                let trimmed = data
-                    .split(|&b| b == 0)
-                    .next()
-                    .unwrap_or_default();
+                let trimmed = data.split(|&b| b == 0).next().unwrap_or_default();
                 let text = String::from_utf8(trimmed.to_vec()).map_err(|err| {
                     SandboxSdkError::UnsafeArchive(format!(
                         "invalid UTF-8 in GNU long path header: {err}"
@@ -267,6 +280,13 @@ pub fn extract_tar_gz_safe(
             }
             _ => {}
         }
+
+        let effective_size = pax_next
+            .get("size")
+            .or_else(|| pax_global.get("size"))
+            .and_then(|s| s.parse::<u64>().ok())
+            .unwrap_or(header_size);
+        let pad_len = (512 - (effective_size % 512)) % 512;
 
         entry_count += 1;
         if entry_count > MAX_ARCHIVE_ENTRIES {
@@ -304,6 +324,17 @@ pub fn extract_tar_gz_safe(
                 if safe_rel.is_empty() {
                     continue;
                 }
+                ensure_no_symlink_in_ancestors(&safe_rel, &symlink_raw_targets)?;
+                if let Some(prev) = seen_paths.get(&safe_rel)
+                    && *prev != SeenKind::Directory
+                {
+                    return Err(SandboxSdkError::UnsafeArchive(format!(
+                        "directory entry collides with existing non-directory entry: {safe_rel}"
+                    )));
+                }
+                seen_paths.insert(safe_rel.clone(), SeenKind::Directory);
+                record_dir_prefixes(&safe_rel, true, &mut dir_prefixes);
+
                 let target_path = ensure_real_ancestors_and_join(dest_dir, &safe_rel, true)?;
                 fs::create_dir_all(&target_path)?;
                 #[cfg(unix)]
@@ -320,6 +351,12 @@ pub fn extract_tar_gz_safe(
                         "regular file entry has empty path".to_string(),
                     ));
                 }
+                ensure_no_symlink_in_ancestors(&safe_rel, &symlink_raw_targets)?;
+                if seen_paths.contains_key(&safe_rel) || dir_prefixes.contains(&safe_rel) {
+                    return Err(SandboxSdkError::UnsafeArchive(format!(
+                        "duplicate or colliding archive entry path rejected: {safe_rel}"
+                    )));
+                }
                 let new_total = extracted
                     .total_written_bytes
                     .saturating_add(effective_size);
@@ -329,12 +366,13 @@ pub fn extract_tar_gz_safe(
                     )));
                 }
 
+                seen_paths.insert(safe_rel.clone(), SeenKind::File);
+                record_dir_prefixes(&safe_rel, false, &mut dir_prefixes);
+
                 let target_path = ensure_real_ancestors_and_join(dest_dir, &safe_rel, false)?;
-                if let Ok(meta) = fs::symlink_metadata(&target_path)
-                    && meta.file_type().is_symlink()
-                {
+                if fs::symlink_metadata(&target_path).is_ok() {
                     return Err(SandboxSdkError::UnsafeArchive(format!(
-                        "refusing to overwrite symlink with regular file: {safe_rel}"
+                        "refusing to overwrite existing path while extracting file: {safe_rel}"
                     )));
                 }
 
@@ -354,30 +392,26 @@ pub fn extract_tar_gz_safe(
                 extracted.files.push(safe_rel);
             }
             b'2' => {
-                // Symlink — strictly contained within extraction root (for macOS .app bundles)
+                // Symlink — strictly validated (including full segment-by-segment chains)
+                // before any symlink is materialized on disk.
                 skip_exact(&mut reader, effective_size.saturating_add(pad_len))?;
                 if safe_rel.is_empty() {
                     return Err(SandboxSdkError::UnsafeArchive(
                         "symlink entry has empty path".to_string(),
                     ));
                 }
-                let resolved_target = resolve_contained_symlink_target(&safe_rel, &combined_link)?;
-                let target_path = ensure_real_ancestors_and_join(dest_dir, &safe_rel, false)?;
-
-                #[cfg(unix)]
-                {
-                    if fs::symlink_metadata(&target_path).is_ok() {
-                        let _ = fs::remove_file(&target_path);
-                    }
-                    std::os::unix::fs::symlink(&combined_link, &target_path)?;
+                ensure_no_symlink_in_ancestors(&safe_rel, &symlink_raw_targets)?;
+                if seen_paths.contains_key(&safe_rel) || dir_prefixes.contains(&safe_rel) {
+                    return Err(SandboxSdkError::UnsafeArchive(format!(
+                        "refusing to create duplicate or colliding symlink entry: {safe_rel}"
+                    )));
                 }
-                #[cfg(not(unix))]
-                {
-                    let _ = &target_path;
-                }
+                let _ = resolve_contained_symlink_target(&safe_rel, &combined_link)?;
 
-                extracted_symlinks.insert(safe_rel.clone(), resolved_target);
-                extracted.symlinks.push((safe_rel, combined_link));
+                seen_paths.insert(safe_rel.clone(), SeenKind::Symlink);
+                record_dir_prefixes(&safe_rel, false, &mut dir_prefixes);
+                symlink_raw_targets.insert(safe_rel.clone(), combined_link.clone());
+                deferred_symlinks.push((safe_rel, combined_link));
             }
             b'1' => {
                 return Err(SandboxSdkError::UnsafeArchive(format!(
@@ -401,26 +435,123 @@ pub fn extract_tar_gz_safe(
         }
     }
 
-    // Post-extraction pass: validate every symlink chain stays contained and acyclic.
-    validate_symlink_chains(&extracted_symlinks)?;
+    // Full POSIX segment-by-segment symlink chain & cycle validation BEFORE creating symlinks on disk.
+    validate_symlink_chains(&symlink_raw_targets)?;
+
+    for (safe_rel, raw_target) in deferred_symlinks {
+        let target_path = ensure_real_ancestors_and_join(dest_dir, &safe_rel, false)?;
+        if fs::symlink_metadata(&target_path).is_ok() {
+            return Err(SandboxSdkError::UnsafeArchive(format!(
+                "refusing to overwrite existing path with symlink: {safe_rel}"
+            )));
+        }
+        #[cfg(unix)]
+        {
+            std::os::unix::fs::symlink(&raw_target, &target_path)?;
+        }
+        #[cfg(not(unix))]
+        {
+            let _ = &target_path;
+        }
+        extracted.symlinks.push((safe_rel, raw_target));
+    }
 
     extracted.total_decompressed_bytes = reader.read_total;
     Ok(extracted)
 }
 
-fn validate_symlink_chains(symlinks: &HashMap<String, String>) -> Result<(), SandboxSdkError> {
-    for (link, target) in symlinks {
-        let mut current = target.clone();
-        for depth in 0..=MAX_SYMLINK_CHAIN_DEPTH {
-            if depth == MAX_SYMLINK_CHAIN_DEPTH {
-                return Err(SandboxSdkError::UnsafeArchive(format!(
-                    "symlink chain depth exceeded for '{link}'"
-                )));
-            }
-            if let Some(next_target) = symlinks.get(&current) {
-                current = next_target.clone();
-            } else {
-                break;
+fn ensure_no_symlink_in_ancestors(
+    safe_rel: &str,
+    symlink_raw_targets: &HashMap<String, String>,
+) -> Result<(), SandboxSdkError> {
+    let mut prefix = String::new();
+    let segments: Vec<&str> = safe_rel.split('/').collect();
+    for seg in &segments[..segments.len().saturating_sub(1)] {
+        if !prefix.is_empty() {
+            prefix.push('/');
+        }
+        prefix.push_str(seg);
+        if symlink_raw_targets.contains_key(&prefix) {
+            return Err(SandboxSdkError::UnsafeArchive(format!(
+                "refusing to traverse symlink ancestor '{prefix}' while extracting '{safe_rel}'"
+            )));
+        }
+    }
+    Ok(())
+}
+
+fn record_dir_prefixes(safe_rel: &str, include_self: bool, dir_prefixes: &mut HashSet<String>) {
+    let segments: Vec<&str> = safe_rel.split('/').collect();
+    let count = if include_self {
+        segments.len()
+    } else {
+        segments.len().saturating_sub(1)
+    };
+    let mut prefix = String::new();
+    for seg in &segments[..count] {
+        if !prefix.is_empty() {
+            prefix.push('/');
+        }
+        prefix.push_str(seg);
+        dir_prefixes.insert(prefix.clone());
+    }
+}
+
+/// Performs full POSIX segment-by-segment symlink resolution for every symlink in the archive.
+/// Expands intermediate symlink prefixes (e.g. `a/b/sub -> ../..` followed by
+/// `a/b/escape -> sub/../../etc/passwd`) and rejects any escape above root or symlink cycle.
+fn validate_symlink_chains(
+    symlink_raw_targets: &HashMap<String, String>,
+) -> Result<(), SandboxSdkError> {
+    for (link_rel, raw_target) in symlink_raw_targets {
+        validate_raw_symlink_target(link_rel, raw_target)?;
+
+        let mut resolved: Vec<String> = match link_rel.rsplit_once('/') {
+            Some((parent, _)) => parent
+                .split('/')
+                .filter(|s| !s.is_empty())
+                .map(ToOwned::to_owned)
+                .collect(),
+            None => Vec::new(),
+        };
+
+        let mut pending: VecDeque<String> = raw_target
+            .split('/')
+            .filter(|s| !s.is_empty())
+            .map(ToOwned::to_owned)
+            .collect();
+
+        let mut expansions: usize = 0;
+        while let Some(seg) = pending.pop_front() {
+            match seg.as_str() {
+                "" | "." => continue,
+                ".." => {
+                    if resolved.pop().is_none() {
+                        return Err(SandboxSdkError::UnsafeArchive(format!(
+                            "chained symlink '{link_rel}' -> '{raw_target}' escapes extraction root"
+                        )));
+                    }
+                }
+                other => {
+                    resolved.push(other.to_owned());
+                    let candidate = resolved.join("/");
+                    if let Some(next_raw_target) = symlink_raw_targets.get(&candidate) {
+                        expansions += 1;
+                        if expansions > MAX_SYMLINK_EXPANSIONS {
+                            return Err(SandboxSdkError::UnsafeArchive(format!(
+                                "symlink cycle or chain depth exceeded while resolving '{link_rel}'"
+                            )));
+                        }
+                        validate_raw_symlink_target(&candidate, next_raw_target)?;
+                        // Replace the symlink segment with its target segments relative to its parent.
+                        resolved.pop();
+                        for target_seg in next_raw_target.split('/').rev() {
+                            if !target_seg.is_empty() {
+                                pending.push_front(target_seg.to_owned());
+                            }
+                        }
+                    }
+                }
             }
         }
     }
@@ -620,7 +751,9 @@ fn read_tar_number(slice: &[u8]) -> Result<u64, SandboxSdkError> {
         return Ok(0);
     }
     u64::from_str_radix(trimmed, 8).map_err(|err| {
-        SandboxSdkError::UnsafeArchive(format!("malformed octal tar header value '{trimmed}': {err}"))
+        SandboxSdkError::UnsafeArchive(format!(
+            "malformed octal tar header value '{trimmed}': {err}"
+        ))
     })
 }
 
@@ -688,14 +821,7 @@ pub fn create_tar_gz(entries: &[TarInputEntry]) -> Result<Vec<u8>, SandboxSdkErr
                 mode,
             } => {
                 write_pax_if_needed(&mut tar_bytes, Some(path.as_str()), None);
-                write_ustar_header(
-                    &mut tar_bytes,
-                    path,
-                    *mode,
-                    content.len() as u64,
-                    b'0',
-                    "",
-                );
+                write_ustar_header(&mut tar_bytes, path, *mode, content.len() as u64, b'0', "");
                 tar_bytes.extend_from_slice(content);
                 let rem = content.len() % 512;
                 if rem != 0 {
