@@ -1,0 +1,37 @@
+[package]
+name = "warpin-billing-ledger"
+version = "0.1.0"
+edition.workspace = true
+license.workspace = true
+authors.workspace = true
+repository.workspace = true
+description = "Immutable double-entry billing ledger, FEFO credit buckets, turn budget reservations, subject-scoped multi-timezone quotas, concurrent redemption codes, and dual-approval adjustments"
+readme = "README.md"
+keywords = ["billing", "ledger", "credits", "postgres", "quota"]
+categories = ["finance", "database"]
+include = ["src/**", "migrations/**", "tests/**", "Cargo.toml", "LICENSE", "README.md"]
+
+[features]
+default = ["postgres"]
+postgres = ["dep:sqlx"]
+
+[dependencies]
+async-trait.workspace = true
+chrono.workspace = true
+chrono-tz.workspace = true
+hex.workspace = true
+hmac.workspace = true
+rand.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+sha2.workspace = true
+sqlx = { workspace = true, optional = true }
+thiserror.workspace = true
+tokio.workspace = true
+tracing.workspace = true
+uuid.workspace = true
+warpin-metering.workspace = true
+
+[dev-dependencies]
+futures.workspace = true
+tokio.workspace = true

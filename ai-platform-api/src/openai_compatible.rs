@@ -171,6 +171,28 @@ impl ChatMessage {
     }
 }
 
+/// Breakdown of prompt tokens reported in `usage.prompt_tokens_details`.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PromptTokensDetails {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cached_tokens: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub audio_tokens: Option<u64>,
+}
+
+/// Breakdown of completion tokens reported in `usage.completion_tokens_details`.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct CompletionTokensDetails {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reasoning_tokens: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub audio_tokens: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub accepted_prediction_tokens: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub rejected_prediction_tokens: Option<u64>,
+}
+
 /// Token usage reported by an OpenAI-compatible provider.
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct TokenUsage {
@@ -180,18 +202,44 @@ pub struct TokenUsage {
     pub completion_tokens: u64,
     #[serde(default)]
     pub total_tokens: u64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub prompt_tokens_details: Option<PromptTokensDetails>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub completion_tokens_details: Option<CompletionTokensDetails>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub prompt_cache_hit_tokens: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub prompt_cache_miss_tokens: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cache_creation_input_tokens: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cache_read_input_tokens: Option<u64>,
+}
+
+fn default_true() -> bool {
+    true
 }
 
 /// Chat completion request parameters.
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct ChatCompletionRequest {
     pub model: String,
     pub messages: Vec<ChatMessage>,
+    #[serde(default)]
     pub tools: Vec<ToolDefinition>,
+    #[serde(default)]
     pub temperature: Option<f32>,
+    #[serde(default)]
     pub max_tokens: Option<u32>,
+    #[serde(default)]
     pub response_format: Option<Value>,
+    /// When `true` (default), streaming requests automatically include
+    /// `"stream_options": {"include_usage": true}` unless `extra_body` explicitly
+    /// sets `"stream_options"`.
+    #[serde(default = "default_true")]
+    pub include_usage_in_stream: bool,
     /// Additional provider-specific top-level fields (e.g. `enable_thinking: false`).
+    #[serde(default)]
     pub extra_body: Map<String, Value>,
 }
 
@@ -204,6 +252,7 @@ impl ChatCompletionRequest {
             temperature: None,
             max_tokens: None,
             response_format: None,
+            include_usage_in_stream: true,
             extra_body: Map::new(),
         }
     }
@@ -216,6 +265,11 @@ pub struct ChatCompletionResponse {
     pub tool_calls: Vec<ToolCall>,
     pub finish_reason: Option<String>,
     pub usage: Option<TokenUsage>,
+    /// Verbatim `usage` JSON object returned by the upstream provider (preserving
+    /// provider-specific cache, reasoning, and custom fields for downstream billing).
+    pub raw_usage: Option<Value>,
+    /// Actual model identifier reported by the upstream provider in the response.
+    pub model: Option<String>,
     pub request_id: Option<String>,
 }
 
@@ -809,6 +863,12 @@ fn build_chat_request_body(
     body.insert("messages".to_string(), Value::Array(wire_messages));
     if stream {
         body.insert("stream".to_string(), Value::Bool(true));
+        if req.include_usage_in_stream && !req.extra_body.contains_key("stream_options") {
+            body.insert(
+                "stream_options".to_string(),
+                json!({ "include_usage": true }),
+            );
+        }
     }
     if let Some(temp) = req.temperature {
         body.insert("temperature".to_string(), json!(temp));
@@ -929,8 +989,16 @@ pub(crate) fn parse_chat_completion_json(
         .map(ToOwned::to_owned)
         .or(header_request_id);
 
-    let usage = val
-        .get("usage")
+    let model = val
+        .get("model")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(ToOwned::to_owned);
+
+    let raw_usage = val.get("usage").filter(|v| !v.is_null()).cloned();
+    let usage = raw_usage
+        .as_ref()
         .and_then(|u| serde_json::from_value::<TokenUsage>(u.clone()).ok());
 
     let choice = val
@@ -995,6 +1063,8 @@ pub(crate) fn parse_chat_completion_json(
         tool_calls,
         finish_reason,
         usage,
+        raw_usage,
+        model,
         request_id,
     })
 }
@@ -1258,5 +1328,342 @@ mod tests {
             .expect_err("must 401");
         assert_eq!(err.kind(), FailureKind::Unauthorized);
         assert!(err.is_unauthorized());
+    }
+
+    #[test]
+    fn build_chat_request_body_handles_stream_options_and_overrides() {
+        // 1. Default request (include_usage_in_stream = true) with stream = true
+        let req = ChatCompletionRequest::new("deepseek-chat", vec![ChatMessage::user("hi")]);
+        assert!(req.include_usage_in_stream);
+        let (stream_body, _) = build_chat_request_body(&req, true).expect("stream body");
+        assert_eq!(stream_body.get("stream"), Some(&json!(true)));
+        assert_eq!(
+            stream_body.get("stream_options"),
+            Some(&json!({ "include_usage": true }))
+        );
+
+        // 2. Non-streaming request does not inject stream_options
+        let (non_stream_body, _) = build_chat_request_body(&req, false).expect("non-stream body");
+        assert!(non_stream_body.get("stream").is_none());
+        assert!(non_stream_body.get("stream_options").is_none());
+
+        // 3. Explicit include_usage_in_stream = false omits stream_options
+        let mut no_usage_req = req.clone();
+        no_usage_req.include_usage_in_stream = false;
+        let (no_usage_body, _) = build_chat_request_body(&no_usage_req, true).expect("no usage");
+        assert_eq!(no_usage_body.get("stream"), Some(&json!(true)));
+        assert!(no_usage_body.get("stream_options").is_none());
+
+        // 4. Explicit extra_body["stream_options"] override is respected even when include_usage_in_stream = true
+        let mut override_req = req.clone();
+        override_req.extra_body.insert(
+            "stream_options".to_string(),
+            json!({ "include_usage": false, "continuous_usage_stats": true }),
+        );
+        let (override_body, _) = build_chat_request_body(&override_req, true).expect("override");
+        assert_eq!(
+            override_body.get("stream_options"),
+            Some(&json!({ "include_usage": false, "continuous_usage_stats": true }))
+        );
+
+        // 5. Deserializing ChatCompletionRequest without include_usage_in_stream defaults to true
+        let deserialized: ChatCompletionRequest = serde_json::from_value(json!({
+            "model": "gpt-4o",
+            "messages": [{"role": "user", "content": "hello"}]
+        }))
+        .expect("deserialize request");
+        assert!(deserialized.include_usage_in_stream);
+    }
+
+    #[test]
+    fn parse_chat_completion_json_preserves_provider_usage_raw_usage_and_model() {
+        let codec = WireToolCodec::default();
+
+        // 1. DeepSeek (cache hit/miss + prompt_tokens_details + reasoning_tokens + unknown vendor field)
+        let deepseek_usage = json!({
+            "prompt_tokens": 1200,
+            "completion_tokens": 350,
+            "total_tokens": 1550,
+            "prompt_cache_hit_tokens": 800,
+            "prompt_cache_miss_tokens": 400,
+            "prompt_tokens_details": {
+                "cached_tokens": 800,
+                "future_prompt_field": 7
+            },
+            "completion_tokens_details": {
+                "reasoning_tokens": 210,
+                "future_completion_field": "kept-in-raw"
+            },
+            "deepseek_custom_metric": 42
+        });
+        let deepseek_payload = json!({
+            "id": "ds-chatcmpl-1",
+            "model": "deepseek-reasoner",
+            "choices": [{
+                "finish_reason": "stop",
+                "message": {"role": "assistant", "content": "answer"}
+            }],
+            "usage": deepseek_usage
+        })
+        .to_string();
+        let ds_resp = parse_chat_completion_json(&deepseek_payload, &codec, None).expect("ds");
+        assert_eq!(ds_resp.model.as_deref(), Some("deepseek-reasoner"));
+        assert_eq!(ds_resp.request_id.as_deref(), Some("ds-chatcmpl-1"));
+        assert_eq!(ds_resp.raw_usage.as_ref(), Some(&deepseek_usage));
+        let ds_u = ds_resp.usage.expect("deepseek usage");
+        assert_eq!(ds_u.prompt_tokens, 1200);
+        assert_eq!(ds_u.completion_tokens, 350);
+        assert_eq!(ds_u.total_tokens, 1550);
+        assert_eq!(ds_u.prompt_cache_hit_tokens, Some(800));
+        assert_eq!(ds_u.prompt_cache_miss_tokens, Some(400));
+        assert_eq!(
+            ds_u.prompt_tokens_details
+                .as_ref()
+                .and_then(|d| d.cached_tokens),
+            Some(800)
+        );
+        assert_eq!(
+            ds_u.completion_tokens_details
+                .as_ref()
+                .and_then(|d| d.reasoning_tokens),
+            Some(210)
+        );
+
+        // 2. OpenAI (prompt_tokens_details.cached_tokens & completion_tokens_details)
+        let openai_usage = json!({
+            "prompt_tokens": 2048,
+            "completion_tokens": 128,
+            "total_tokens": 2176,
+            "prompt_tokens_details": {
+                "cached_tokens": 1024,
+                "audio_tokens": 0
+            },
+            "completion_tokens_details": {
+                "reasoning_tokens": 0,
+                "audio_tokens": 0,
+                "accepted_prediction_tokens": 16,
+                "rejected_prediction_tokens": 4
+            }
+        });
+        let openai_payload = json!({
+            "id": "chatcmpl-openai-1",
+            "model": "gpt-4o-2024-08-06",
+            "choices": [{
+                "finish_reason": "stop",
+                "message": {"role": "assistant", "content": "ok"}
+            }],
+            "usage": openai_usage
+        })
+        .to_string();
+        let oa_resp = parse_chat_completion_json(&openai_payload, &codec, None).expect("openai");
+        assert_eq!(oa_resp.model.as_deref(), Some("gpt-4o-2024-08-06"));
+        assert_eq!(oa_resp.raw_usage.as_ref(), Some(&openai_usage));
+        let oa_u = oa_resp.usage.expect("openai usage");
+        assert_eq!(
+            oa_u.prompt_tokens_details,
+            Some(PromptTokensDetails {
+                cached_tokens: Some(1024),
+                audio_tokens: Some(0),
+            })
+        );
+        assert_eq!(
+            oa_u.completion_tokens_details,
+            Some(CompletionTokensDetails {
+                reasoning_tokens: Some(0),
+                audio_tokens: Some(0),
+                accepted_prediction_tokens: Some(16),
+                rejected_prediction_tokens: Some(4),
+            })
+        );
+
+        // 3. Anthropic-compatible cache fields (cache_creation_input_tokens / cache_read_input_tokens)
+        let anthropic_usage = json!({
+            "prompt_tokens": 500,
+            "completion_tokens": 100,
+            "total_tokens": 600,
+            "input_tokens": 500,
+            "output_tokens": 100,
+            "cache_creation_input_tokens": 300,
+            "cache_read_input_tokens": 150
+        });
+        let anthropic_payload = json!({
+            "id": "msg_01abc",
+            "model": "claude-3-7-sonnet-20250219",
+            "choices": [{
+                "finish_reason": "stop",
+                "message": {"role": "assistant", "content": "done"}
+            }],
+            "usage": anthropic_usage
+        })
+        .to_string();
+        let an_resp =
+            parse_chat_completion_json(&anthropic_payload, &codec, None).expect("anthropic");
+        assert_eq!(an_resp.model.as_deref(), Some("claude-3-7-sonnet-20250219"));
+        assert_eq!(an_resp.raw_usage.as_ref(), Some(&anthropic_usage));
+        let an_u = an_resp.usage.expect("anthropic usage");
+        assert_eq!(an_u.cache_creation_input_tokens, Some(300));
+        assert_eq!(an_u.cache_read_input_tokens, Some(150));
+
+        // 4. Backward compatibility: minimal legacy usage and explicit null usage
+        let minimal_payload = json!({
+            "id": "legacy-1",
+            "choices": [{
+                "finish_reason": "stop",
+                "message": {"role": "assistant", "content": "legacy"}
+            }],
+            "usage": {"prompt_tokens": 10, "completion_tokens": 5, "total_tokens": 15}
+        })
+        .to_string();
+        let min_resp = parse_chat_completion_json(&minimal_payload, &codec, None).expect("legacy");
+        assert_eq!(min_resp.model, None);
+        assert_eq!(
+            min_resp.raw_usage,
+            Some(json!({"prompt_tokens": 10, "completion_tokens": 5, "total_tokens": 15}))
+        );
+        let min_u = min_resp.usage.expect("legacy usage");
+        assert_eq!(
+            serde_json::to_value(&min_u).expect("serialize legacy usage"),
+            json!({"prompt_tokens": 10, "completion_tokens": 5, "total_tokens": 15})
+        );
+
+        let null_usage_payload = json!({
+            "id": "null-usage-1",
+            "model": "vllm-local",
+            "choices": [{
+                "finish_reason": "stop",
+                "message": {"role": "assistant", "content": "hi"}
+            }],
+            "usage": null
+        })
+        .to_string();
+        let null_resp =
+            parse_chat_completion_json(&null_usage_payload, &codec, None).expect("null usage");
+        assert_eq!(null_resp.model.as_deref(), Some("vllm-local"));
+        assert!(null_resp.usage.is_none());
+        assert!(null_resp.raw_usage.is_none());
+    }
+
+    #[tokio::test]
+    async fn sse_stream_sends_include_usage_and_captures_trailing_usage_only_frame() {
+        let captured_body = Arc::new(Mutex::new(Option::<Value>::None));
+        let captured_body_cl = captured_body.clone();
+
+        let expected_usage = json!({
+            "prompt_tokens": 900,
+            "completion_tokens": 180,
+            "total_tokens": 1080,
+            "prompt_cache_hit_tokens": 640,
+            "prompt_cache_miss_tokens": 260,
+            "prompt_tokens_details": { "cached_tokens": 640 },
+            "completion_tokens_details": { "reasoning_tokens": 120 },
+            "provider_extra_flag": true
+        });
+        let expected_usage_for_srv = expected_usage.clone();
+
+        let app = Router::new().route(
+            "/v1/chat/completions",
+            post(move |axum::Json(body): axum::Json<Value>| {
+                let captured_body = captured_body_cl.clone();
+                let usage_val = expected_usage_for_srv.clone();
+                async move {
+                    *captured_body.lock().expect("lock") = Some(body);
+                    let usage_chunk = json!({
+                        "id": "chatcmpl-stream-99",
+                        "object": "chat.completion.chunk",
+                        "model": "deepseek-reasoner",
+                        "choices": [],
+                        "usage": usage_val
+                    });
+                    let sse = format!(
+                        concat!(
+                            "data: {{\"id\":\"chatcmpl-stream-99\",\"model\":\"deepseek-reasoner\",\"choices\":[{{\"index\":0,\"delta\":{{\"content\":\"Hello \"}},\"finish_reason\":null}}],\"usage\":null}}\n\n",
+                            "data: {{\"id\":\"chatcmpl-stream-99\",\"model\":\"deepseek-reasoner\",\"choices\":[{{\"index\":0,\"delta\":{{\"content\":\"billing!\"}},\"finish_reason\":\"stop\"}}],\"usage\":null}}\n\n",
+                            "data: {}\n\n",
+                            "data: [DONE]\n\n"
+                        ),
+                        usage_chunk
+                    );
+                    Response::builder()
+                        .status(StatusCode::OK)
+                        .header(header::CONTENT_TYPE, "text/event-stream")
+                        .body(Body::from(sse))
+                        .expect("sse response")
+                }
+            }),
+        );
+
+        let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind");
+        let addr = listener.local_addr().expect("addr");
+        tokio::spawn(async move {
+            let _ = axum::serve(listener, app).await;
+        });
+
+        let mut cfg = OpenAiCompatibleConfig::new(
+            format!("http://{addr}/v1"),
+            ProviderAuth::bearer("sk-test"),
+        );
+        cfg.tls = TlsOptions::allow_plaintext();
+        let client = OpenAiCompatibleClient::new(cfg).expect("client");
+
+        let req = ChatCompletionRequest::new(
+            "deepseek-reasoner",
+            vec![ChatMessage::user("compute billing")],
+        );
+        let deltas = Arc::new(Mutex::new(Vec::<String>::new()));
+        let deltas_cl = deltas.clone();
+        let on_delta: DeltaCallback = Arc::new(move |chunk| {
+            deltas_cl.lock().expect("lock").push(chunk);
+        });
+        let cancel = CancellationToken::new();
+
+        let resp = client
+            .chat_completion_stream(&req, on_delta, &cancel)
+            .await
+            .expect("stream response");
+
+        // Verify wire request automatically included stream_options.include_usage = true
+        let sent = captured_body
+            .lock()
+            .expect("lock")
+            .clone()
+            .expect("captured body");
+        assert_eq!(sent.get("stream"), Some(&json!(true)));
+        assert_eq!(
+            sent.get("stream_options"),
+            Some(&json!({ "include_usage": true }))
+        );
+
+        // Verify response captured content, model, finish_reason, structured usage, and verbatim raw_usage
+        assert_eq!(resp.content.as_deref(), Some("Hello billing!"));
+        assert_eq!(resp.finish_reason.as_deref(), Some("stop"));
+        assert_eq!(resp.model.as_deref(), Some("deepseek-reasoner"));
+        assert_eq!(resp.request_id.as_deref(), Some("chatcmpl-stream-99"));
+        assert_eq!(resp.raw_usage.as_ref(), Some(&expected_usage));
+        let u = resp.usage.expect("structured usage");
+        assert_eq!(u.prompt_tokens, 900);
+        assert_eq!(u.completion_tokens, 180);
+        assert_eq!(u.total_tokens, 1080);
+        assert_eq!(u.prompt_cache_hit_tokens, Some(640));
+        assert_eq!(u.prompt_cache_miss_tokens, Some(260));
+        assert_eq!(
+            u.prompt_tokens_details
+                .as_ref()
+                .and_then(|d| d.cached_tokens),
+            Some(640)
+        );
+        assert_eq!(
+            u.completion_tokens_details
+                .as_ref()
+                .and_then(|d| d.reasoning_tokens),
+            Some(120)
+        );
+        assert_eq!(deltas.lock().expect("lock").concat(), "Hello billing!");
+    }
+
+    #[test]
+    fn chat_completion_response_and_token_usage_implement_eq() {
+        fn assert_eq_trait<T: Eq>() {}
+        assert_eq_trait::<ChatCompletionResponse>();
+        assert_eq_trait::<TokenUsage>();
     }
 }

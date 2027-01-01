@@ -1,0 +1,30 @@
+{
+  "id": "ds-reasoner-002",
+  "object": "chat.completion",
+  "created": 1767225800,
+  "model": "deepseek-reasoner",
+  "choices": [
+    {
+      "index": 0,
+      "message": {
+        "role": "assistant",
+        "reasoning_content": "Step-by-step derivation...",
+        "content": "Final answer."
+      },
+      "finish_reason": "stop"
+    }
+  ],
+  "usage": {
+    "prompt_tokens": 2048,
+    "completion_tokens": 1150,
+    "total_tokens": 3198,
+    "prompt_tokens_details": {
+      "cached_tokens": 1536
+    },
+    "completion_tokens_details": {
+      "reasoning_tokens": 850
+    },
+    "prompt_cache_hit_tokens": 1536,
+    "prompt_cache_miss_tokens": 512
+  }
+}

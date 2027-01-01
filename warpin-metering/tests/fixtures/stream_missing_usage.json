@@ -1,0 +1,14 @@
+{
+  "id": "chatcmpl-stream-aborted-001",
+  "object": "chat.completion.chunk",
+  "created": 1767225900,
+  "model": "deepseek-chat",
+  "choices": [
+    {
+      "index": 0,
+      "delta": {},
+      "finish_reason": "cancelled"
+    }
+  ],
+  "usage": null
+}

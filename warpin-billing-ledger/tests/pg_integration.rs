@@ -1,0 +1,19 @@
+#[cfg(feature = "postgres")]
+mod pg_integration {
+    pub mod adjustment_approval;
+    pub mod bucket_expiry;
+    pub mod common;
+    pub mod concurrency_budget;
+    pub mod cross_tenant_fk;
+    pub mod deficit_clawback;
+    pub mod idempotency;
+    pub mod ingest_decoupling;
+    pub mod ledger_immutability;
+    pub mod orders_and_reports;
+    pub mod price_immutability;
+    pub mod quota_isolation;
+    pub mod quota_timezone_window;
+    pub mod redemption_concurrency;
+    pub mod reservation_lifecycle;
+    pub mod tx_atomicity_and_retry;
+}
